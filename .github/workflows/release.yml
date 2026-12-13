@@ -1,0 +1,84 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create or update (for example: v1.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ath10kmac-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build App and KEXT (macOS x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+          clang --version
+
+      - name: Build macOS application
+        run: make app
+
+      - name: Verify application output
+        run: |
+          test -d "build/Ath10k Connectivity.app"
+          test -x "build/Ath10k Connectivity.app/Contents/MacOS/Ath10kConnectivity"
+          plutil -lint "build/Ath10k Connectivity.app/Contents/Info.plist"
+
+      - name: Build kernel extension
+        run: make kext
+
+      - name: Verify KEXT output
+        run: |
+          test -d "build/out/Ath10kMac.kext"
+          test -x "build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac"
+          plutil -lint "build/out/Ath10kMac.kext/Contents/Info.plist"
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+          mkdir -p build/release
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build/Ath10k Connectivity.app" \
+            "build/release/Ath10kConnectivity-macos-x86_64.zip"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build/out/Ath10kMac.kext" \
+            "build/release/Ath10kMac-kext-macos-x86_64.zip"
+          shasum -a 256 build/release/*.zip | tee build/release/SHA256SUMS.txt
+          ls -lh build/release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: Ath10kMac ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            build/release/Ath10kConnectivity-macos-x86_64.zip
+            build/release/Ath10kMac-kext-macos-x86_64.zip
+            build/release/SHA256SUMS.txt
