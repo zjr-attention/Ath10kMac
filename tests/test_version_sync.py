@@ -26,11 +26,11 @@ class VersionSyncTests(unittest.TestCase):
     def test_kext_sources_use_the_same_version(self):
         cases = [
             (KMOD, r'KMOD_EXPLICIT_DECL\([^,]+,\s*"([^"]+)"'),
-            (USERCLIENT, r'strlcpy\(reinterpret_cast<char \*>\(o\.data\+68\),"([^"]+)"'),
-            (PCIDEVICE, r'ATH10K_LOG_RAW_AT\(Ath10k::LogLevel::Warn, \"Ath10kMac: start v([0-9.]+)'),
-            (PCIDEVICE, r'services in ([0-9.]+)\\n'),
+            (USERCLIENT, r'strlcpy\(reinterpret_cast<char \*>\(o\.data \+ 68\), "([^"]+)"'),
+            (PCIDEVICE, r"ATH10K_LOG_RAW_AT\(Ath10k::LogLevel::Warn, \"Ath10kMac: start v([0-9.]+)"),
+            (PCIDEVICE, r"services in ([0-9.]+)\\n"),
             (PCIDEVICE, r'setProperty\("Ath10kDriverVersion", "([^"]+)"\)'),
-            (RECOVERY, r'response\.data\+68\),"([^"]+)"'),
+            (RECOVERY, r'response\.data \+ 68\), "([^"]+)"'),
         ]
         for path, pattern in cases:
             matches = re.findall(pattern, path.read_text(encoding="utf-8"))

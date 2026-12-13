@@ -180,7 +180,7 @@ sudo dmesg | grep -i 'Ath10kMac' | tail -100
 
 部分系统不会把第三方 kext 的 `IOLog` 写入统一日志；如果 `dmesg` 有输出而 `log show` 没有，直接以 `dmesg` 为准。
 
-GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip；发布流程带宿主回归门禁（`tests/run-review-fixes.sh` 的 Python 与 C++ 测试未通过时 workflow 直接失败）。
+GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip；发布流程带宿主回归门禁（`scripts/run-tests.sh` 与 `scripts/run-maintenance-tests.sh` 未通过时 workflow 直接失败）。
 
 固件源目录按芯片/硬件版本组织：
 
@@ -422,7 +422,7 @@ sudo dmesg | grep -i 'Ath10kMac' | tail -100
 
 Some systems do not route third-party kext `IOLog` records into unified logging; if `dmesg` has output while `log show` does not, use `dmesg`.
 
-GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both. Releases are gated by the host regression suite (`tests/run-review-fixes.sh`): the workflow fails when its Python or C++ tests fail.
+GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both. Releases are gated by the host regression suites (`scripts/run-tests.sh` and `scripts/run-maintenance-tests.sh`): the workflow fails when either suite fails.
 
 Firmware source directories are organized by chip/hardware revision:
 

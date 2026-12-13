@@ -80,7 +80,7 @@ inline void htcZero(UInt8 *p, UInt32 bytes)
 }
 
 inline UInt32 buildHTCSetupCompleteExFrame(UInt8 *frame, UInt32 capacity,
-                                            UInt8 maxBundleMessages = 0)
+                                           UInt8 maxBundleMessages = 0)
 {
     if (!frame || capacity < kHTCSetupCompleteExFrameBytes)
         return 0;
@@ -97,7 +97,7 @@ inline UInt32 buildHTCSetupCompleteExFrame(UInt8 *frame, UInt32 capacity,
 }
 
 inline UInt32 buildHTCConnectServiceFrame(UInt8 *frame, UInt32 capacity,
-                                           UInt16 serviceId, UInt16 flags)
+                                          UInt16 serviceId, UInt16 flags)
 {
     if (!frame || capacity < kHTCConnectServiceFrameBytes)
         return 0;
@@ -116,12 +116,12 @@ inline UInt32 buildHTCConnectServiceFrame(UInt8 *frame, UInt32 capacity,
 // fields; HTC's declared payload includes any trailer. Accept extensions only
 // inside the declared frame, never an unexplained extra word or second frame.
 inline const char *parseHTCConnectServiceResponse(const UInt8 *frame,
-                                                   UInt32 bytes,
-                                                   UInt16 expectedServiceId,
-                                                   UInt8 maxEndpoints,
-                                                   HTCServiceInfo &out)
+                                                  UInt32 bytes,
+                                                  UInt16 expectedServiceId,
+                                                  UInt8 maxEndpoints,
+                                                  HTCServiceInfo &out)
 {
-    out = HTCServiceInfo{};
+    out = HTCServiceInfo {};
     out.serviceId = expectedServiceId;
     if (!frame || bytes < kHTCHeaderBytes || bytes > kHTCControlMaxBytes)
         return "invalid-service-response-size";
@@ -185,7 +185,7 @@ inline const char *parseHTCConnectServiceResponse(const UInt8 *frame,
 // updated here. Reject bundles: none has been negotiated at this boot stage.
 inline const char *parseHTCReady(const UInt8 *frame, UInt32 bytes, HTCReadyInfo &out)
 {
-    out = HTCReadyInfo{};
+    out = HTCReadyInfo {};
     if (!frame || bytes < kHTCHeaderBytes || bytes > kHTCReadyBufferBytes)
         return "invalid-frame-size";
     if (frame[0] != 0)
@@ -224,7 +224,7 @@ inline const char *parseHTCReady(const UInt8 *frame, UInt32 bytes, HTCReadyInfo 
     const UInt8 *msg = frame + kHTCHeaderBytes;
     if (htcReadLE16(msg) != 1)
         return "unexpected-message-id";
-    HTCReadyInfo info{};
+    HTCReadyInfo info {};
     info.credits = htcReadLE16(msg + 2);
     info.creditSize = htcReadLE16(msg + 4);
     info.maxEndpoints = msg[6];

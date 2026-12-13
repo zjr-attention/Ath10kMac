@@ -48,7 +48,9 @@ class AppLocalizationTests(unittest.TestCase):
         self.assertTrue(errors)
         for path in (EN, ZH):
             entries = parse_strings(path)
-            self.assertFalse(errors - entries.keys(), f"missing supplicant errors in {path}: {sorted(errors - entries.keys())}")
+            self.assertFalse(
+                errors - entries.keys(), f"missing supplicant errors in {path}: {sorted(errors - entries.keys())}"
+            )
 
     def test_bundle_declares_and_copies_localizations(self):
         script = BUILD_SCRIPT.read_text(encoding="utf-8")

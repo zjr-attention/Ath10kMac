@@ -9,7 +9,7 @@ echo
 echo "== Ath10kMac logs =="
 date
 log show --last "${ATH10K_LOG_WINDOW:-1d}" --style compact --info --debug \
-  --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' || true
+    --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "Ath10kMac:"' || true
 
 echo
 echo "== kernel message buffer =="

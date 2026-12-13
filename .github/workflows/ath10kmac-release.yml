@@ -49,10 +49,10 @@ jobs:
           python3 --version
 
       - name: Run full host regression suite
-        run: sh tests/run-tests.sh
+        run: sh scripts/run-tests.sh
 
       - name: Run maintenance regression suite
-        run: sh tests/run-maintenance-tests.sh
+        run: sh scripts/run-maintenance-tests.sh
 
   build:
     # Keep this job name stable; branch protection may require this check.

@@ -4,7 +4,7 @@
 
 int main()
 {
-    UInt8 frame[Ath10k::kHTCControlMaxBytes]{};
+    UInt8 frame[Ath10k::kHTCControlMaxBytes] {};
     UInt32 bytes = Ath10k::buildHTCSetupCompleteExFrame(frame, sizeof(frame), 8);
     assert(bytes == Ath10k::kHTCSetupCompleteExFrameBytes);
     assert(frame[0] == 0 && frame[1] == 0 && Ath10k::htcReadLE16(frame + 2) == 12);
@@ -21,16 +21,30 @@ int main()
     assert(Ath10k::htcReadLE16(frame + 12) == Ath10k::kHTCConnFlagDisableCreditFlow);
 
     const UInt8 response[] = {
-        0, 0, 8, 0, 0, 0, 0, 0,
-        3, 0, 0, 1, 0, 2, 0x00, 0x04,
+        0,
+        0,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        0,
+        0,
+        1,
+        0,
+        2,
+        0x00,
+        0x04,
     };
-    Ath10k::HTCServiceInfo info{};
+    Ath10k::HTCServiceInfo info {};
     assert(!Ath10k::parseHTCConnectServiceResponse(
         response, sizeof(response), 0x0100, 4, info));
     assert(info.serviceId == 0x0100 && info.status == 0 && info.endpoint == 2);
     assert(info.maxMessageSize == 0x0400 && info.connected);
 
-    Ath10k::HTCServiceInfo rejected{};
+    Ath10k::HTCServiceInfo rejected {};
     UInt8 bad[sizeof(response)];
     for (UInt32 i = 0; i < sizeof(response); ++i)
         bad[i] = response[i];
@@ -55,8 +69,9 @@ int main()
     // Synthetic 20-byte variants: the hardware log gave a length, not raw bytes.
     // Exercise both a declared extension and a trailer, without assuming which
     // one the QCA6174 actually returned.
-    UInt8 extended[20]{};
-    for (UInt32 i = 0; i < sizeof(response); ++i) extended[i] = response[i];
+    UInt8 extended[20] {};
+    for (UInt32 i = 0; i < sizeof(response); ++i)
+        extended[i] = response[i];
     extended[2] = 12;
     extended[16] = 0xab; // Unknown extension fields need not be zero.
     assert(!Ath10k::parseHTCConnectServiceResponse(extended, 20, 0x100, 4, info));
@@ -80,12 +95,21 @@ int main()
     extended[4] = 3; // Trailer shorter than record header.
     assert(Ath10k::parseHTCConnectServiceResponse(extended, 20, 0x100, 4, info));
     extended[4] = 8; // Trailer overlaps the mandatory response body.
-    extended[12] = 0; extended[13] = 0; extended[14] = 0; extended[15] = 0;
+    extended[12] = 0;
+    extended[13] = 0;
+    extended[14] = 0;
+    extended[15] = 0;
     assert(Ath10k::parseHTCConnectServiceResponse(extended, 20, 0x100, 4, info));
-    UInt8 credits[24]{};
-    for (UInt32 i = 0; i < sizeof(response); ++i) credits[i] = response[i];
-    credits[1] = Ath10k::kHTCTrailerPresent; credits[2] = 16; credits[4] = 8;
-    credits[16] = 1; credits[17] = 4; credits[20] = 2; credits[21] = 1;
+    UInt8 credits[24] {};
+    for (UInt32 i = 0; i < sizeof(response); ++i)
+        credits[i] = response[i];
+    credits[1] = Ath10k::kHTCTrailerPresent;
+    credits[2] = 16;
+    credits[4] = 8;
+    credits[16] = 1;
+    credits[17] = 4;
+    credits[20] = 2;
+    credits[21] = 1;
     assert(!Ath10k::parseHTCConnectServiceResponse(credits, 24, 0x100, 4, info));
     credits[17] = 3;
     assert(Ath10k::parseHTCConnectServiceResponse(credits, 24, 0x100, 4, info));
@@ -95,10 +119,10 @@ int main()
 
     UInt8 uplink = 0xff, downlink = 0xff;
     assert(Ath10k::mapQCA6174ServiceToPipes(Ath10k::kSvcWMIControl,
-                                             uplink, downlink));
+                                            uplink, downlink));
     assert(uplink == 3 && downlink == 2);
     assert(Ath10k::mapQCA6174ServiceToPipes(Ath10k::kSvcHTTData,
-                                             uplink, downlink));
+                                            uplink, downlink));
     assert(uplink == 4 && downlink == 1);
     return 0;
 }

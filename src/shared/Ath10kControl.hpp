@@ -2,34 +2,70 @@
 #include <stdint.h>
 // Fixed-width, pointer-free ABI; all callers are x86_64, version checked per call.
 namespace AthControl {
-constexpr uint32_t version=1, clientType=0xa7100057;
-enum Operation:uint32_t { Status, BSS, Connect, ReceiveEAPOL, SendEAPOL, InstallKeys, Authorize, Abort, Disconnect, Scan, Cancel, RekeyGroup, RekeyPair, Info, Restart, SecurityHold, RadioOptions, WiFiEnabled };
+constexpr uint32_t version = 1, clientType = 0xa7100057;
+enum Operation : uint32_t { Status,
+                            BSS,
+                            Connect,
+                            ReceiveEAPOL,
+                            SendEAPOL,
+                            InstallKeys,
+                            Authorize,
+                            Abort,
+                            Disconnect,
+                            Scan,
+                            Cancel,
+                            RekeyGroup,
+                            RekeyPair,
+                            Info,
+                            Restart,
+                            SecurityHold,
+                            RadioOptions,
+                            WiFiEnabled };
 struct Request {
- uint32_t version=AthControl::version,operation=0,index=0,length=0;
- uint8_t data[512]{};
+    uint32_t version = AthControl::version, operation = 0, index = 0, length = 0;
+    uint8_t data[512] {};
 };
 // Validate wire shape without accessing data beyond the declared length.
 // Keep ABI 1 and ignore bytes beyond length (legacy callers may reuse buffers).
-inline bool validRequestShape(const Request &r){
- if(r.version!=version || r.length>sizeof(r.data))return false;
- switch(r.operation){
- case Status: case Info: case Restart: case ReceiveEAPOL: case Authorize:
- case Abort: case Disconnect: case Cancel:
-  return r.index==0 && r.length==0;
- case BSS: return r.length==0;
- case Scan: return r.index<=2 && (r.length==0 || (r.index!=1 && r.length==2));
- case Connect: return r.index<=1 && r.length>=9 && r.length<=40;
- case SecurityHold: case RadioOptions: case WiFiEnabled: return r.index<=1 && r.length==0;
- case SendEAPOL: return r.index==0 && r.length>=18;
- case InstallKeys: case RekeyGroup: case RekeyPair: return r.index==0 && r.length==56;
- default: return false;
- }
+inline bool validRequestShape(const Request &r)
+{
+    if (r.version != version || r.length > sizeof(r.data))
+        return false;
+    switch (r.operation) {
+    case Status:
+    case Info:
+    case Restart:
+    case ReceiveEAPOL:
+    case Authorize:
+    case Abort:
+    case Disconnect:
+    case Cancel:
+        return r.index == 0 && r.length == 0;
+    case BSS:
+        return r.length == 0;
+    case Scan:
+        return r.index <= 2 && (r.length == 0 || (r.index != 1 && r.length == 2));
+    case Connect:
+        return r.index <= 1 && r.length >= 9 && r.length <= 40;
+    case SecurityHold:
+    case RadioOptions:
+    case WiFiEnabled:
+        return r.index <= 1 && r.length == 0;
+    case SendEAPOL:
+        return r.index == 0 && r.length >= 18;
+    case InstallKeys:
+    case RekeyGroup:
+    case RekeyPair:
+        return r.index == 0 && r.length == 56;
+    default:
+        return false;
+    }
 }
 struct Response {
- uint32_t version=AthControl::version,stage=0,phase=0,flags=0,count=0,length=0;
- uint8_t local[6]{},bssid[6]{};
- char error[96]{};
- uint8_t data[512]{};
+    uint32_t version = AthControl::version, stage = 0, phase = 0, flags = 0, count = 0, length = 0;
+    uint8_t local[6] {}, bssid[6] {};
+    char error[96] {};
+    uint8_t data[512] {};
 };
 // Connect: data[0]=SSID length, [1]=WPA2(1)/open(0), [2..7]=BSSID, [8..]=SSID.
 // BSS: same prefix, [40]=channel, [41]=supported WPA2, [42..43]=RSN length, [44..]=RSN.
@@ -60,5 +96,5 @@ struct Response {
 // Disconnect: asynchronous, completed association only. Wait for flag 64 to clear.
 // Flag 128 advertises reusable disconnect support; 64 means teardown in progress.
 // Flags: 1 runtime, 2 scan done, 4 link, 8 TX busy, 16 secure, 32 EAPOL TX failed.
-static_assert(sizeof(Request)==528 && sizeof(Response)==644,"control ABI");
-}
+static_assert(sizeof(Request) == 528 && sizeof(Response) == 644, "control ABI");
+} // namespace AthControl

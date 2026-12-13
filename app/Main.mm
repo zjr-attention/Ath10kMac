@@ -73,12 +73,12 @@ static BOOL ReadTrafficCounter(io_service_t service, CFStringRef key, uint64_t* 
 	return ok;
 }
 static NSString* DownloadRateText(double bytes) {
-    if (bytes < 10000.0) {
+	if (bytes < 10000.0) {
 		return [NSString stringWithFormat:@"%.1fK/s", bytes / 1000.0];
-    }
-    if (bytes < 1000000.0) {
-        return [NSString stringWithFormat:@"%.0fK/s", bytes / 1000.0];
-    }
+	}
+	if (bytes < 1000000.0) {
+		return [NSString stringWithFormat:@"%.0fK/s", bytes / 1000.0];
+	}
 	return [NSString stringWithFormat:@"%.1fM/s", bytes / 1000000.0];
 }
 
@@ -94,12 +94,12 @@ static NSImage* TrafficStatusImage(NSImage* wifi, NSString* down) {
 	CGFloat textHeight = [text sizeWithAttributes:attrs].height;
 	CGFloat textY = (height - textHeight) / 2.0;
 	BOOL (^drawBlock)(NSRect) = ^BOOL(NSRect rect) {
-		(void)rect;
-		if (wifi && wifi.size.width > 0 && wifi.size.height > 0) {
-			[wifi drawInRect:NSMakeRect(0, (height - iconHeight) / 2.0, iconWidth, iconHeight)];
-		}
-		[text drawAtPoint:NSMakePoint(iconWidth + gap, textY) withAttributes:attrs];
-		return YES;
+	  (void)rect;
+	  if (wifi && wifi.size.width > 0 && wifi.size.height > 0) {
+		  [wifi drawInRect:NSMakeRect(0, (height - iconHeight) / 2.0, iconWidth, iconHeight)];
+	  }
+	  [text drawAtPoint:NSMakePoint(iconWidth + gap, textY) withAttributes:attrs];
+	  return YES;
 	};
 	NSImage* image = [NSImage imageWithSize:NSMakeSize(iconWidth + gap + textWidth, height) flipped:NO drawingHandler:drawBlock];
 	[image setTemplate:YES];
@@ -220,10 +220,10 @@ static NSImage* SavedWiFiIcon(double signal, BOOL connected) {
 // Menu rows are custom views so their accessory icons line up with the
 // submenu arrow column at the trailing edge of the menu.
 @interface WiFiMenuRowView : NSView
-@property (strong) NSTextField* label;
-@property (strong) NSImageView *iconView, *accessoryView;
-@property (strong) NSImage *wifiWhite, *accessoryWhite;
-@property (assign) BOOL connected;
+@property(strong) NSTextField* label;
+@property(strong) NSImageView *iconView, *accessoryView;
+@property(strong) NSImage *wifiWhite, *accessoryWhite;
+@property(assign) BOOL connected;
 - (instancetype)initWithName:(NSString*)name signal:(double)signal connected:(BOOL)connected accessory:(NSInteger)accessory width:(CGFloat)width;
 @end
 @implementation WiFiMenuRowView
@@ -353,8 +353,8 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 // A native AppKit switch gives the status menu the same compact Wi-Fi row
 // used by macOS settings: label on the leading edge, switch on the trailing edge.
 @interface WiFiToggleMenuRowView : NSView
-@property (strong) NSTextField* label;
-@property (strong) NSSwitch* toggle;
+@property(strong) NSTextField* label;
+@property(strong) NSSwitch* toggle;
 - (instancetype)initWithEnabled:(BOOL)enabled known:(BOOL)known controlEnabled:(BOOL)controlEnabled target:(id)target action:(SEL)action width:(CGFloat)width;
 - (void)updateEnabledState:(BOOL)enabled known:(BOOL)known controlEnabled:(BOOL)controlEnabled;
 @end
@@ -402,7 +402,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 @end
 
 @interface MenuTextRowView : NSView
-@property (strong) NSTextField* label;
+@property(strong) NSTextField* label;
 - (instancetype)initWithTitle:(NSString*)title width:(CGFloat)width;
 @end
 @implementation MenuTextRowView
@@ -1042,7 +1042,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (void)workspaceDidWake:(NSNotification*)note {
 	if (!NSThread.isMainThread) {
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[self workspaceDidWake:note];
+		  [self workspaceDidWake:note];
 		});
 		return;
 	}
@@ -1918,7 +1918,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	NSString* security =
 		b[1] ? (b[41] ? [NSString stringWithFormat:L(@"driver accepts %@"), [self securityForRow:b length:data.length]] : L(@"driver rejects this protected network")) : L(@"open network");
 	NSString* details = [NSString stringWithFormat:L(@"Ath10k selected-network security details\nSSID: %@\nBSSID: %@\nChannel: %u\nPrivacy: %@\nDriver classification: %@\nRSN IE length: %u\nRSN IE (hex): %@\n\nThis report contains no Wi-Fi password."),
-		ssid, bssid, (unsigned)b[40], b[1] ? L(@"protected") : L(@"open"), security, (unsigned)rsnLength, rsnLength ? rsn : L(@"(none)")];
+												   ssid, bssid, (unsigned)b[40], b[1] ? L(@"protected") : L(@"open"), security, (unsigned)rsnLength, rsnLength ? rsn : L(@"(none)")];
 	NSPasteboard* pasteboard = NSPasteboard.generalPasteboard;
 	[pasteboard clearContents];
 	[pasteboard setString:details forType:NSPasteboardTypeString];
@@ -1934,7 +1934,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[defaults setBool:enabled forKey:@"Ath10kRememberAndReconnect"];
 	if (!enabled) {
 		NSArray<NSData*>* retained = SSIDProfilesAfterDeletion([self savedNetworks], ^OSStatus(NSData* ssid) {
-			return [self deleteSavedPasswordForSSID:ssid];
+		  return [self deleteSavedPasswordForSSID:ssid];
 		});
 		[self storeSavedNetworks:retained];
 		_statusHeading.stringValue = L(@"Automatic reconnect off");
@@ -2315,10 +2315,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		++_panelScanRetries;
 		_panelScanRetryAt = now + 0.75;
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 750 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-			if (!_panelScanRetryAt)
-				return;
-			_panelScanRetryAt = 0;
-			[self autoScanForPanel];
+		  if (!_panelScanRetryAt)
+			  return;
+		  _panelScanRetryAt = 0;
+		  [self autoScanForPanel];
 		});
 		return;
 	}
@@ -2552,7 +2552,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (_switchPreferredSSID.length && [_switchPreferredUntil compare:NSDate.date] == NSOrderedDescending)
 		preferred = _switchPreferredSSID;
 	_switchPreferredSSID = nil;
-	NSData* bestSSID = nil, * bestRow = nil;
+	NSData *bestSSID = nil, *bestRow = nil;
 	auto bestSecurity = AthApp::Unknown;
 	uint32_t bestSnr = 0;
 	BOOL nearby = NO;
@@ -2802,7 +2802,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 }
 - (void)scheduleConnectRetry {
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		[self checkConnectRetry];
+	  [self checkConnectRetry];
 	});
 }
 - (void)checkConnectRetry {
@@ -3004,7 +3004,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		// Do not run WPA2 negotiation or report a normal intentional shutdown as
 		// an association failure. Kext owns cancellation and DMA/peer teardown.
 		const BOOL changed = _session || _menuShowsConnected || _scanInProgress || _waitingForInitialScan ||
-			(![_statusHeading.stringValue isEqualToString:L(@"Wi-Fi unavailable")] && ![_statusHeading.stringValue isEqualToString:L(@"Ath10k Wi-Fi disabled")]);
+							 (![_statusHeading.stringValue isEqualToString:L(@"Wi-Fi unavailable")] && ![_statusHeading.stringValue isEqualToString:L(@"Ath10k Wi-Fi disabled")]);
 		_session = NO;
 		_secure = NO;
 		_disconnecting = NO;

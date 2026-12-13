@@ -5,13 +5,17 @@
 
 // Audited BAR0/MMIO abstraction. All target-facing code must pass through
 // this class so alignment and BAR bounds remain checked in one place.
-class Ath10kRegisterIO
-{
+class Ath10kRegisterIO {
 public:
-    using AccessHook=bool(*)(void *,UInt32,UInt64 &);
-    using AccessEnd=void(*)(void *,UInt32,UInt64);
+    using AccessHook = bool (*)(void *, UInt32, UInt64 &);
+    using AccessEnd = void (*)(void *, UInt32, UInt64);
     // Install/remove only while provider interrupts and the work loop are drained.
-    void setAccessHook(AccessHook hook,AccessEnd end,void *context){_context=context;_end=end;_hook=hook;}
+    void setAccessHook(AccessHook hook, AccessEnd end, void *context)
+    {
+        _context = context;
+        _end = end;
+        _hook = hook;
+    }
     void attach(volatile UInt8 *base, UInt64 length)
     {
         _base = base;
@@ -20,7 +24,7 @@ public:
 
     void detach()
     {
-        setAccessHook(nullptr,nullptr,nullptr);
+        setAccessHook(nullptr, nullptr, nullptr);
         _base = nullptr;
         _length = 0;
     }
@@ -39,14 +43,16 @@ public:
 
     bool read32(UInt32 offset, UInt32 &value) const
     {
-        UInt64 token=0;
-        if(!valid32(offset) || (_hook && !_hook(_context,offset,token)))return false;
-        const bool ok=read32Direct(offset,value);
-        if(_hook && _end)_end(_context,offset,token);
+        UInt64 token = 0;
+        if (!valid32(offset) || (_hook && !_hook(_context, offset, token)))
+            return false;
+        const bool ok = read32Direct(offset, value);
+        if (_hook && _end)
+            _end(_context, offset, token);
         return ok;
     }
     // Wake/RTC access only: same bounds and ordering without recursive wake.
-    bool read32Direct(UInt32 offset,UInt32 &value) const
+    bool read32Direct(UInt32 offset, UInt32 &value) const
     {
         if (!valid32(offset))
             return false;
@@ -58,13 +64,15 @@ public:
 
     bool write32(UInt32 offset, UInt32 value) const
     {
-        UInt64 token=0;
-        if(!valid32(offset) || (_hook && !_hook(_context,offset,token)))return false;
-        const bool ok=write32Direct(offset,value);
-        if(_hook && _end)_end(_context,offset,token);
+        UInt64 token = 0;
+        if (!valid32(offset) || (_hook && !_hook(_context, offset, token)))
+            return false;
+        const bool ok = write32Direct(offset, value);
+        if (_hook && _end)
+            _end(_context, offset, token);
         return ok;
     }
-    bool write32Direct(UInt32 offset,UInt32 value) const
+    bool write32Direct(UInt32 offset, UInt32 value) const
     {
         if (!valid32(offset))
             return false;
@@ -74,7 +82,9 @@ public:
     }
 
 private:
-    AccessHook _hook=nullptr;AccessEnd _end=nullptr;void *_context=nullptr;
+    AccessHook _hook = nullptr;
+    AccessEnd _end = nullptr;
+    void *_context = nullptr;
     volatile UInt8 *_base = nullptr;
     UInt64 _length = 0;
 };

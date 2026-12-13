@@ -6,24 +6,28 @@ namespace Ath10k {
 
 // Linux ath10k BMI transport constants for PCI/QCA6174.
 static constexpr UInt32 kBMICENumToTarget = 0;
-static constexpr UInt32 kBMICENumToHost   = 1;
-static constexpr UInt32 kBMIDone          = 1;
-static constexpr UInt32 kBMIReadMemory    = 2;
-static constexpr UInt32 kBMIWriteMemory   = 3;
-static constexpr UInt32 kBMIExecute       = 4;
-static constexpr UInt32 kBMIReadSOCRegister=6,kBMIWriteSOCRegister=7;
-struct BMIReadSOCRequest {UInt32 id,address;};
-struct BMIWriteSOCRequest {UInt32 id,address,value;};
-static_assert(sizeof(BMIReadSOCRequest)==8 && sizeof(BMIWriteSOCRequest)==12,"BMI SOC ABI");
+static constexpr UInt32 kBMICENumToHost = 1;
+static constexpr UInt32 kBMIDone = 1;
+static constexpr UInt32 kBMIReadMemory = 2;
+static constexpr UInt32 kBMIWriteMemory = 3;
+static constexpr UInt32 kBMIExecute = 4;
+static constexpr UInt32 kBMIReadSOCRegister = 6, kBMIWriteSOCRegister = 7;
+struct BMIReadSOCRequest {
+    UInt32 id, address;
+};
+struct BMIWriteSOCRequest {
+    UInt32 id, address, value;
+};
+static_assert(sizeof(BMIReadSOCRequest) == 8 && sizeof(BMIWriteSOCRequest) == 12, "BMI SOC ABI");
 static constexpr UInt32 kBMILZStreamStart = 13;
-static constexpr UInt32 kBMILZData        = 14;
+static constexpr UInt32 kBMILZData = 14;
 // Linux hw.h QCA6174_HW_3_0_PATCH_LOAD_ADDR, also used for hw3.2.
 // Use with LZ/EXECUTE, not as a guessed address for WRITE_MEMORY.
 static constexpr UInt32 kQCA6174OTPLoadAddress = 0x1234;
 static constexpr UInt32 kQCA6174OTPExecuteParam = 0;
 static constexpr UInt32 kQCA6174FirmwareLoadAddress = 0x1234;
 static constexpr UInt32 kBMIGetTargetInfo = 8;
-static constexpr UInt32 kBMIMaxDataSize   = 256;
+static constexpr UInt32 kBMIMaxDataSize = 256;
 static constexpr UInt32 kBMIResponseBufferSize = 256;
 static constexpr UInt32 kBMICommunicationTimeoutUs = 3000000;
 static constexpr UInt32 kBMIPollIntervalUs = 1000;
@@ -52,17 +56,28 @@ struct BMIWriteMemoryRequest {
 };
 static_assert(sizeof(BMIWriteMemoryRequest) == 256, "BMI write command ABI");
 
-struct BMILZStreamStartRequest { UInt32 id; UInt32 address; };
-struct BMIExecuteRequest { UInt32 id; UInt32 address; UInt32 parameter; };
+struct BMILZStreamStartRequest {
+    UInt32 id;
+    UInt32 address;
+};
+struct BMIExecuteRequest {
+    UInt32 id;
+    UInt32 address;
+    UInt32 parameter;
+};
 static constexpr UInt32 kBMILZPayloadSize = kBMIMaxDataSize - 8;
-struct BMILZDataRequest { UInt32 id; UInt32 length; UInt8 payload[kBMILZPayloadSize]; };
+struct BMILZDataRequest {
+    UInt32 id;
+    UInt32 length;
+    UInt8 payload[kBMILZPayloadSize];
+};
 static_assert(sizeof(BMILZStreamStartRequest) == 8, "BMI LZ start ABI");
 static_assert(sizeof(BMIExecuteRequest) == 12, "BMI execute ABI");
 static_assert(sizeof(BMILZDataRequest) == 256, "BMI LZ data ABI");
 
 inline UInt32 buildBMILZDataRequest(BMILZDataRequest &request,
-                                  const UInt8 *data, UInt32 remaining,
-                                  UInt32 &consumed)
+                                    const UInt8 *data, UInt32 remaining,
+                                    UInt32 &consumed)
 {
     consumed = 0;
     if (!data || remaining == 0 || (remaining & 3u))
@@ -87,8 +102,8 @@ inline bool bmiMemoryRangeValid(UInt32 address, UInt32 length)
 }
 
 inline UInt32 buildBMIWriteRequest(BMIWriteMemoryRequest &request,
-                                  UInt32 address, const UInt8 *data,
-                                  UInt32 remaining, UInt32 &consumed)
+                                   UInt32 address, const UInt8 *data,
+                                   UInt32 remaining, UInt32 &consumed)
 {
     consumed = 0;
     if (!data || (address & 3u) || !bmiMemoryRangeValid(address, remaining))

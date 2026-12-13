@@ -7,7 +7,8 @@ public:
     bool duplicate = false, reject = false, noResponse = false;
     bool crash = false, badService = false;
     bool extended = false, trailer = false, malformed = false;
-    HTCDriver() {
+    HTCDriver()
+    {
         _boot.readyValidated = true;
         _boot.ready.credits = 2;
         _boot.ready.maxEndpoints = 4;
@@ -28,8 +29,12 @@ public:
             assert(Ath10k::htcReadLE16(packet + 10) == service);
             assert(Ath10k::htcReadLE16(packet + 12) == (requests == 0 ? 8 : 0x200));
             ++requests;
-            if (crash) { _regs.fwIndicator = 3; return; }
-            if (noResponse) return;
+            if (crash) {
+                _regs.fwIndicator = 3;
+                return;
+            }
+            if (noResponse)
+                return;
             auto *response = static_cast<UInt8 *>(_htcReadyBuffer.virtualAddress());
             bzero(response, 16);
             response[2] = 8;
@@ -54,7 +59,8 @@ public:
         };
     }
 };
-int main() {
+int main()
+{
     HTCDriver good;
     assert(good.runHTCServiceSetup());
     assert(good.requests == 2 && good._htcControlTxCount == 2 && good._htcControlRxCount == 2);
@@ -63,41 +69,54 @@ int main() {
     assert(good._htcWMIControl.endpoint == 2 && good._htcHTTData.endpoint == 1);
     assert(good._runtimeRxPostedCount == 3 && !good._htcControlExchangeUncertain);
     assert(!good.runHTCServiceSetup() && good.requests == 2);
-    HTCDriver extension; extension.extended = true;
+    HTCDriver extension;
+    extension.extended = true;
     assert(extension.runHTCServiceSetup() && extension.requests == 2);
     assert(extension._htcControlLastRxBytes == 20);
-    HTCDriver trailing; trailing.trailer = true;
+    HTCDriver trailing;
+    trailing.trailer = true;
     assert(trailing.runHTCServiceSetup() && trailing.requests == 2);
-    HTCDriver malformed; malformed.trailer = true; malformed.malformed = true;
+    HTCDriver malformed;
+    malformed.trailer = true;
+    malformed.malformed = true;
     assert(!malformed.runHTCServiceSetup() && malformed.requests == 1);
     assert(!malformed._htcHTTData.connected && !malformed._htcSetupCompleteSent);
-    HTCDriver timeout; timeout.noResponse = true;
+    HTCDriver timeout;
+    timeout.noResponse = true;
     assert(!timeout.runHTCServiceSetup());
     assert(!strcmp(timeout._htcStatus, "control-response-timeout"));
     assert(timeout._htcControlLastWaitMs == Ath10k::kHTCServiceTimeoutMs);
     assert(timeout._htcControlExchangeUncertain);
     assert(!timeout.runHTCServiceSetup() && timeout._htcControlExchangeUncertain);
-    HTCDriver crash; crash.crash = true;
+    HTCDriver crash;
+    crash.crash = true;
     assert(!crash.runHTCServiceSetup());
     assert(!strcmp(crash._htcStatus, "firmware-crash-indicated"));
     assert(crash._boot.firmwareCrash && crash._htcControlExchangeUncertain);
-    HTCDriver submit; submit._regs.doorbellFailure = true;
+    HTCDriver submit;
+    submit._regs.doorbellFailure = true;
     assert(!submit.runHTCServiceSetup());
     assert(!strcmp(submit._htcStatus, "control-submit-failed") && submit._htcControlExchangeUncertain);
-    HTCDriver stalled; stalled._regs.timeout = true;
+    HTCDriver stalled;
+    stalled._regs.timeout = true;
     assert(!stalled.runHTCServiceSetup());
     assert(!strcmp(stalled._htcStatus, "control-tx-timeout"));
-    HTCDriver dup; dup.duplicate = true;
+    HTCDriver dup;
+    dup.duplicate = true;
     assert(!dup.runHTCServiceSetup());
     assert(!strcmp(dup._htcStatus, "duplicate-service-endpoint"));
-    HTCDriver rejected; rejected.reject = true;
+    HTCDriver rejected;
+    rejected.reject = true;
     assert(!rejected.runHTCServiceSetup() && rejected.requests == 1);
-    HTCDriver mismatch; mismatch.badService = true;
+    HTCDriver mismatch;
+    mismatch.badService = true;
     assert(!mismatch.runHTCServiceSetup() && mismatch.requests == 1);
-    HTCDriver repost; repost._regs.rxDoorbellFails = true;
+    HTCDriver repost;
+    repost._regs.rxDoorbellFails = true;
     assert(!repost.runHTCServiceSetup());
     assert(!strcmp(repost._htcStatus, "control-rx-repost-failed"));
     assert(repost._htcControlExchangeUncertain);
-    HTCDriver credits; credits._boot.ready.credits = 256;
+    HTCDriver credits;
+    credits._boot.ready.credits = 256;
     assert(!credits.runHTCServiceSetup() && credits.requests == 0);
 }

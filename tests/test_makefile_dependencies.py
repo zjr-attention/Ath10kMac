@@ -20,8 +20,9 @@ class MakefileDependencyTests(unittest.TestCase):
         self.assertGreaterEqual(len(compile_lines), 2)
         self.assertTrue(all("$(DEPFLAGS)" in line for line in compile_lines), compile_lines)
 
-    @unittest.skipUnless(shutil.which("make") and shutil.which(os.environ.get("CXX", "clang++")),
-                         "make and a C++ compiler are required")
+    @unittest.skipUnless(
+        shutil.which("make") and shutil.which(os.environ.get("CXX", "clang++")), "make and a C++ compiler are required"
+    )
     def test_generated_header_change_rebuilds_and_missing_header_is_make_safe(self):
         compiler = shutil.which(os.environ.get("CXX", "clang++"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -47,8 +48,13 @@ class MakefileDependencyTests(unittest.TestCase):
             )
 
             def run_make(*args):
-                return subprocess.run(["make", "-f", str(makefile), *args], cwd=root,
-                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return subprocess.run(
+                    ["make", "-f", str(makefile), *args],
+                    cwd=root,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
 
             first = run_make("all")
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)

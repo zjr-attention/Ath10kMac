@@ -68,7 +68,7 @@ def ies(data, magic=None):
         padded = (size + 3) & ~3
         if padded > len(data) - pos:
             raise ValueError("IE length exceeds container")
-        yield tag, data[pos:pos + size]
+        yield tag, data[pos : pos + size]
         pos += padded
 
 
@@ -108,13 +108,15 @@ def parse_board_entries(data, device):
                         raise ValueError(f"duplicate board subsystem: {key}")
                     seen_keys.add(normalized)
                     seen_pairs.add(pair)
-                    entries.append({
-                        "key": key,
-                        "subvendor": pair[0],
-                        "subdevice": pair[1],
-                        "data": value,
-                        "sha256": sha(value),
-                    })
+                    entries.append(
+                        {
+                            "key": key,
+                            "subvendor": pair[0],
+                            "subdevice": pair[1],
+                            "data": value,
+                            "sha256": sha(value),
+                        }
+                    )
                 names = []
     if not entries:
         raise ValueError(f"no exact API2 board entries for device {device}")
@@ -131,11 +133,13 @@ def dedupe_board_entries(entries):
         if index is None:
             index = len(unique)
             indexes[entry["sha256"]] = index
-            unique.append({
-                "index": index,
-                "sha256": entry["sha256"],
-                "data": entry["data"],
-            })
+            unique.append(
+                {
+                    "index": index,
+                    "sha256": entry["sha256"],
+                    "data": entry["data"],
+                }
+            )
         entry["board_index"] = index
     return unique
 
@@ -188,7 +192,7 @@ def parse_segments(image):
     """
     if len(image) < 8 or len(image) > 2 * 1024 * 1024:
         raise ValueError("unsupported SGMT image size")
-    if struct.unpack_from("<II", image) != (0x544d4753, 0):
+    if struct.unpack_from("<II", image) != (0x544D4753, 0):
         raise ValueError("expected uncompressed SGMT firmware image")
     pos, entry, segments = 8, None, []
     while pos < len(image):
@@ -196,13 +200,13 @@ def parse_segments(image):
             raise ValueError("truncated SGMT metadata")
         address, size = struct.unpack_from("<II", image, pos)
         pos += 8
-        if size == 0xffffffff:
+        if size == 0xFFFFFFFF:
             if pos != len(image) or entry is None or not segments:
                 raise ValueError("invalid SGMT end / missing entry point")
-            if not any(s['address'] <= entry < s['address'] + s['length'] for s in segments):
+            if not any(s["address"] <= entry < s["address"] + s["length"] for s in segments):
                 raise ValueError("SGMT entry point is outside data segments")
             return segments, entry
-        if size == 0xfffffffd:
+        if size == 0xFFFFFFFD:
             if entry is not None or (address & 3):
                 raise ValueError("duplicate/unaligned SGMT entry point")
             entry = address
@@ -216,19 +220,19 @@ def parse_segments(image):
             raise ValueError("invalid SGMT target address range")
         if len(segments) >= 64:
             raise ValueError("too many SGMT segments")
-        if any(address < s['address'] + s['length'] and s['address'] < address + size for s in segments):
+        if any(address < s["address"] + s["length"] and s["address"] < address + size for s in segments):
             raise ValueError("overlapping SGMT segments cannot be verified independently")
         # Protect the boot configuration and board area used by this milestone.
         if address < 0x404000 and address + size > 0x400800:
             raise ValueError("SGMT data overlaps Host Interest / board RAM")
-        segments.append({'address': address, 'offset': pos, 'length': size})
+        segments.append({"address": address, "offset": pos, "length": size})
         pos += size
     raise ValueError("SGMT DONE marker missing")
 
 
 def append_bytes(lines, data):
     for pos in range(0, len(data), 16):
-        lines.append("    " + ", ".join(f"0x{x:02x}" for x in data[pos:pos + 16]) + ",")
+        lines.append("    " + ", ".join(f"0x{x:02x}" for x in data[pos : pos + 16]) + ",")
 
 
 def profile_line(spec):
@@ -238,11 +242,11 @@ def profile_line(spec):
         f'{spec["chip"]}, {spec["target"]}, true, '
         f'{ns}::{spec["key_const"]}, "board-api2-exact", {ns}::{spec["sha_const"]}, '
         f'{ns}::{spec["board_const"]}, {BOARD_SIZE}u, '
-        f'{ns}::kFirmwareVersion, {ns}::kFirmwareSize, {ns}::kFirmwareSHA256, {ns}::kFirmware, '
-        f'{ns}::kOTPSize, {ns}::kOTPSHA256, {ns}::kOTP, '
-        f'{ns}::kOTPIgnoreResult, {ns}::kSupportsSkipClockInit, '
-        f'{ns}::kFirmwareSegments, {ns}::kFirmwareSegmentCount, '
-        f'{ns}::kFirmwareSegmentDataBytes, {ns}::kFirmwareEntryAddress}},'
+        f"{ns}::kFirmwareVersion, {ns}::kFirmwareSize, {ns}::kFirmwareSHA256, {ns}::kFirmware, "
+        f"{ns}::kOTPSize, {ns}::kOTPSHA256, {ns}::kOTP, "
+        f"{ns}::kOTPIgnoreResult, {ns}::kSupportsSkipClockInit, "
+        f"{ns}::kFirmwareSegments, {ns}::kFirmwareSegmentCount, "
+        f"{ns}::kFirmwareSegmentDataBytes, {ns}::kFirmwareEntryAddress}},"
     )
 
 
@@ -307,21 +311,23 @@ def build_chip(root, cfg):
 
     specs = []
     for index, entry_value in enumerate(entries):
-        specs.append({
-            "namespace": ns,
-            "device": f"0x{cfg['device']}",
-            "subvendor": entry_value["subvendor"],
-            "subdevice": entry_value["subdevice"],
-            "chip": cfg["chip"],
-            "target": cfg["target"],
-            "profile": cfg["profile"],
-            "key": entry_value["key"],
-            "sha256": entry_value["sha256"],
-            "board_index": entry_value["board_index"],
-            "key_const": f"kBoardKey{index}",
-            "sha_const": f"kBoardSHA{entry_value['board_index']}",
-            "board_const": f"kBoard{entry_value['board_index']}",
-        })
+        specs.append(
+            {
+                "namespace": ns,
+                "device": f"0x{cfg['device']}",
+                "subvendor": entry_value["subvendor"],
+                "subdevice": entry_value["subdevice"],
+                "chip": cfg["chip"],
+                "target": cfg["target"],
+                "profile": cfg["profile"],
+                "key": entry_value["key"],
+                "sha256": entry_value["sha256"],
+                "board_index": entry_value["board_index"],
+                "key_const": f"kBoardKey{index}",
+                "sha_const": f"kBoardSHA{entry_value['board_index']}",
+                "board_const": f"kBoard{entry_value['board_index']}",
+            }
+        )
 
     chip_report = {
         "profile": cfg["profile"],
@@ -369,14 +375,16 @@ def build_outputs(root):
 
     boards = []
     for spec in specs:
-        boards.append({
-            "profile": spec["profile"],
-            "key": spec["key"],
-            "subvendor": f"0x{spec['subvendor']:04x}",
-            "subdevice": f"0x{spec['subdevice']:04x}",
-            "sha256": spec["sha256"],
-            "board_index": spec["board_index"],
-        })
+        boards.append(
+            {
+                "profile": spec["profile"],
+                "key": spec["key"],
+                "subvendor": f"0x{spec['subvendor']:04x}",
+                "subdevice": f"0x{spec['subdevice']:04x}",
+                "sha256": spec["sha256"],
+                "board_index": spec["board_index"],
+            }
+        )
     report = {
         "profiles": len(specs),
         "unique_boards": sum(chip["unique_boards"] for chip in chips),
@@ -398,11 +406,12 @@ def prepare(root):
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for chip in report["chips"]:
-        print(f"Prepared {chip['profile']}: {chip['board_keys']} board keys, "
-              f"{chip['unique_boards']} unique payloads; firmware {chip['firmware_version']}; "
-              f"OTP {chip['otp_bytes']} bytes")
-    print(f"Embedded profiles: {report['profiles']}; unique boards: {report['unique_boards']}; "
-          f"header: {path}")
+        print(
+            f"Prepared {chip['profile']}: {chip['board_keys']} board keys, "
+            f"{chip['unique_boards']} unique payloads; firmware {chip['firmware_version']}; "
+            f"OTP {chip['otp_bytes']} bytes"
+        )
+    print(f"Embedded profiles: {report['profiles']}; unique boards: {report['unique_boards']}; " f"header: {path}")
 
 
 if __name__ == "__main__":

@@ -9,8 +9,7 @@ enum class Ath10kCERingDirection : UInt8 {
     Destination = 1,
 };
 
-class Ath10kCERing
-{
+class Ath10kCERing {
 public:
     bool allocate(UInt32 ceId, Ath10kCERingDirection direction, UInt32 entries,
                   IOMapper *mapper)

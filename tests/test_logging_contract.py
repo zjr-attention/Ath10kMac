@@ -21,23 +21,37 @@ class LoggingContractTests(unittest.TestCase):
         self.assertRegex(debug, r"(?s)#define ATH10K_LOG_RAW_AT\(level, fmt, \.\.\.\).*?IOLog\(fmt, ##__VA_ARGS__\)")
 
     def test_connection_events_use_one_category_and_stable_event_names(self):
-        kext = "\n".join((ROOT / p).read_text(encoding="utf-8") for p in (
-            "src/kext/Ath10kNetwork.cpp", "src/kext/Ath10kUserClient.cpp", "src/kext/Ath10kPCIDevice.cpp"))
+        kext = "\n".join(
+            (ROOT / p).read_text(encoding="utf-8")
+            for p in ("src/kext/Ath10kNetwork.cpp", "src/kext/Ath10kUserClient.cpp", "src/kext/Ath10kPCIDevice.cpp")
+        )
         app = (ROOT / "app/Main.mm").read_text(encoding="utf-8")
         required = (
-            "[connection] ap-mlme", "[connection] eapol-tx-complete",
-            "[connection] rollback", "[connection] disconnect-begin",
-            "[connection] port-authorized", "[connection] timeout",
-            "[connection] association-complete", "[connection] channel-switch-drain",
-            "[connection] channel-switch-complete", "[connection] disconnect-complete",
-            "[connection] tx-watchdog", "[connection] app-cancel",
-            "[connection] app-disconnect", "[connection] eapol-tx-submit",
-            "[connection] peer-state", "[connection] security-indication",
+            "[connection] ap-mlme",
+            "[connection] eapol-tx-complete",
+            "[connection] rollback",
+            "[connection] disconnect-begin",
+            "[connection] port-authorized",
+            "[connection] timeout",
+            "[connection] association-complete",
+            "[connection] channel-switch-drain",
+            "[connection] channel-switch-complete",
+            "[connection] disconnect-complete",
+            "[connection] tx-watchdog",
+            "[connection] app-cancel",
+            "[connection] app-disconnect",
+            "[connection] eapol-tx-submit",
+            "[connection] peer-state",
+            "[connection] security-indication",
         )
         for event in required:
             self.assertIn(event, kext, event)
-        for event in ("[connection] wake-start", "[connection] wake-disconnect",
-                      "[connection] wake-scan-complete", "[connection] wake-scan-attempt"):
+        for event in (
+            "[connection] wake-start",
+            "[connection] wake-disconnect",
+            "[connection] wake-scan-complete",
+            "[connection] wake-scan-attempt",
+        ):
             self.assertIn(event, app, event)
 
 

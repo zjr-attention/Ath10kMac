@@ -43,23 +43,24 @@ static constexpr HwCandidate kCandidates[] = {
 inline const char *chipNameForDevice(UInt16 deviceId)
 {
     switch (deviceId) {
-        case kQCA6174Device: return "Qualcomm Atheros QCA6174";
-        case kQCA9377Device: return "Qualcomm Atheros QCA9377";
-        default: return "Qualcomm Atheros ath10k";
+    case kQCA6174Device:
+        return "Qualcomm Atheros QCA6174";
+    case kQCA9377Device:
+        return "Qualcomm Atheros QCA9377";
+    default:
+        return "Qualcomm Atheros ath10k";
     }
 }
 
 inline bool isSupportedDevice(UInt16 vendorId, UInt16 deviceId)
 {
-    return vendorId == kAtherosVendor &&
-           (deviceId == kQCA6174Device || deviceId == kQCA9377Device);
+    return vendorId == kAtherosVendor && (deviceId == kQCA6174Device || deviceId == kQCA9377Device);
 }
 
 inline const HwCandidate *findCandidate(UInt16 deviceId, UInt8 chipRevision)
 {
     for (const auto &candidate : kCandidates) {
-        if (candidate.deviceId == deviceId &&
-            candidate.chipRevision == chipRevision)
+        if (candidate.deviceId == deviceId && candidate.chipRevision == chipRevision)
             return &candidate;
     }
     return nullptr;
@@ -72,25 +73,25 @@ inline UInt32 targetIRAMBanks(UInt16 deviceId, UInt8 chipRevision)
 {
     if (deviceId == kQCA6174Device) {
         switch (chipRevision) {
-            case kQCA6174Hw21ChipRev:
-            case kQCA6174Hw22ChipRev:
-                return 3;
-            case kQCA6174Hw30ChipRev:
-            case kQCA6174Hw31ChipRev:
-            case kQCA6174Hw32ChipRev:
-                return 9;
-            default:
-                return 0;
+        case kQCA6174Hw21ChipRev:
+        case kQCA6174Hw22ChipRev:
+            return 3;
+        case kQCA6174Hw30ChipRev:
+        case kQCA6174Hw31ChipRev:
+        case kQCA6174Hw32ChipRev:
+            return 9;
+        default:
+            return 0;
         }
     }
 
     if (deviceId == kQCA9377Device) {
         switch (chipRevision) {
-            case kQCA9377Hw10ChipRev:
-            case kQCA9377Hw11ChipRev:
-                return 9;
-            default:
-                return 0;
+        case kQCA9377Hw10ChipRev:
+        case kQCA9377Hw11ChipRev:
+            return 9;
+        default:
+            return 0;
         }
     }
 
