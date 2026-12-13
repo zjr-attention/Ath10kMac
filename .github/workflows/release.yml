@@ -1,33 +1,31 @@
 name: Build and Release
 
 on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Release tag to create or update (for example: v1.2.0)"
-        required: true
-        type: string
+  pull_request:
+    branches:
+      - main
+    types:
+      - closed
 
 permissions:
   contents: write
 
 concurrency:
-  group: ath10kmac-release-${{ github.ref }}
+  group: ath10kmac-release-${{ github.event.pull_request.merge_commit_sha }}
   cancel-in-progress: false
 
 jobs:
   build-and-release:
+    if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main'
     name: Build App and KEXT (macOS x86_64)
     runs-on: macos-15-intel
     timeout-minutes: 45
 
     steps:
-      - name: Checkout repository and submodules
+      - name: Checkout merged commit
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
           submodules: recursive
           fetch-depth: 0
 
@@ -72,9 +70,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          target_commitish: ${{ github.sha }}
-          name: Ath10kMac ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          tag_name: main-${{ github.event.pull_request.merge_commit_sha }}
+          target_commitish: ${{ github.event.pull_request.merge_commit_sha }}
+          name: Ath10kMac main-${{ github.event.pull_request.merge_commit_sha }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           overwrite_files: true
