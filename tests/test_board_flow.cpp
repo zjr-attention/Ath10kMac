@@ -322,6 +322,8 @@ public:
     // persistent RF cache off the host test's main() stack as well.
     std::unique_ptr<Ath10k::WMIBSSCache> _bssStorage=std::make_unique<Ath10k::WMIBSSCache>();
     Ath10k::WMIBSSCache &_wmiBSS=*_bssStorage;
+    std::unique_ptr<Ath10k::WMIBSSCache> _bssPendingStorage=std::make_unique<Ath10k::WMIBSSCache>();
+    Ath10k::WMIBSSCache &_wmiScanPending=*_bssPendingStorage;
     Ath10k::WMIEchoState _wmiEcho{};
     const char *drainWMIRuntime();
     Ath10k::WMIRuntimeState _wmiLive{};

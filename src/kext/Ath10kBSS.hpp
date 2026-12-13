@@ -60,6 +60,7 @@ struct WMIBSSCache {
     UInt32 rejects[BSSRejectCount]{},lastReject=BSSRejectCount;
     WMIBSS entries[kWMIBSSMax]{};
     UInt32 count=0, accepted=0, malformed=0, rxErrors=0, ignored=0, overflow=0, hiddenDropped=0;
+    UInt32 unsupportedDropped=0;
     UInt32 beacons=0, probeResponses=0, lastStatus=0, lastChannel=0, lastBytes=0;
 };
 inline void rejectBSS(WMIBSSCache &c,BSSReject reason){
@@ -175,6 +176,18 @@ inline void recordWMIBSS(WMIBSSCache &cache, const UInt8 *f, UInt32 bytes,
         ++cache.hiddenDropped;
         ATH10K_LOG_INFO_RL("bss",64,"hidden-dropped channel=%u snr=%u total=%u",
             candidate.rxChannel,candidate.snr,cache.hiddenDropped);
+        return;
+    }
+    // Connectable security only: open, or WPA2-Personal with CCMP/TKIP group —
+    // exactly validateBSSSelection's acceptance rules. Anything else (WPA3,
+    // enterprise, required PMF, TKIP pairwise, WPA1) never enters the live
+    // cache, the pending scan list, or the connected-scan merge, so no
+    // unsupported entry can ever reach a connect decision or the UI.
+    const bool openNetwork=!candidate.privacy&&!candidate.rsnPresent&&!candidate.wpaPresent;
+    if(!openNetwork && !AthSecurity::supportsWPA2(candidate.rsn,candidate.rsnLength)){
+        ++cache.unsupportedDropped;
+        ATH10K_LOG_INFO_RL("bss",64,"unsupported-security-dropped channel=%u snr=%u total=%u",
+            candidate.rxChannel,candidate.snr,cache.unsupportedDropped);
         return;
     }
     UInt32 slot=cache.count;bool existing=false;

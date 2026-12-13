@@ -210,7 +210,12 @@ private:
     Ath10kDMABuffer _httTxBuffer{},_httRxIndex{},_httRxRing{},_httRxPool{};
     const char *serviceWMIScan(UInt64 nowMs);
     Ath10k::WMIScanState _wmiScan{};
+    // Live cache: keeps the previous scan's list during a sweep (entries merge
+    // in as beacons arrive) and is replaced by the pending list on completion.
     Ath10k::WMIBSSCache _wmiBSS{};
+    // Per-sweep accumulation list: every heard beacon lands here; a completed
+    // scan swaps it into _wmiBSS, a cancelled one just discards it.
+    Ath10k::WMIBSSCache _wmiScanPending{};
     Ath10k::WMIEchoState _wmiEcho{};
     bool prepareWMIRuntime();
     const char *drainWMIRuntime();

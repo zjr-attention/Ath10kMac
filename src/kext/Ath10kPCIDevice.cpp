@@ -32,6 +32,11 @@ static constexpr UInt16 kMSIControlEnable = 0x0001;
 static constexpr UInt16 kMSIControl64Bit = 0x0080;
 static constexpr UInt16 kMSIControlPerVectorMask = 0x0100;
 
+// Last endWMIRuntime() reason, kept at kext scope so it survives a device
+// restart: the adapter restart recreates the instance and would otherwise
+// wipe the only forensic trace of why the WMI runtime stopped.
+static const char *g_wmiRuntimeLastStopReason = "none";
+
 static void ath10kSetRecoveryStatus(IOService *provider, const char *phase, const char *detail)
 {
     if (!provider)
@@ -1156,6 +1161,7 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
 {
     // Called only under the work-loop gate, including stop/PM/shutdown paths.
     if (!_wmiLive.prepared && !_wmiLive.active) return;
+    g_wmiRuntimeLastStopReason = reason;
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: RUNTIME STOP context reason=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u first-error=%s\n",
         reason,static_cast<UInt32>(_connection.stage),_connection.securityPhase,static_cast<UInt32>(_connection.disconnect),
         _connection.peerCount,_connection.diagnostics.lastCommand,_connection.wmiOwned,_wmi.credits.outstanding,_connection.txOwned,_connection.error);
@@ -1417,6 +1423,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kBSSIgnored",_wmiBSS.ignored,32);
     setProperty("Ath10kBSSOverflow",_wmiBSS.overflow,32);
     setProperty("Ath10kBSSHiddenDropped",_wmiBSS.hiddenDropped,32);
+    setProperty("Ath10kBSSUnsupportedDropped",_wmiBSS.unsupportedDropped,32);
     setProperty("Ath10kBSSBeacons",_wmiBSS.beacons,32);
     setProperty("Ath10kBSSProbeResponses",_wmiBSS.probeResponses,32);
     setProperty("Ath10kBSSLastStatus",_wmiBSS.lastStatus,32);
@@ -1447,6 +1454,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIRuntimePrepared",_wmiLive.prepared);
     setProperty("Ath10kWMIRuntimeActive",_wmiLive.active);
     setProperty("Ath10kWMIRuntimeStatus",_wmiLive.status);
+    setProperty("Ath10kWMIRuntimeLastStopReason",g_wmiRuntimeLastStopReason);
     setProperty("Ath10kWMIRuntimeMode",_wmiLive.active?(_runtimeIRQArmed?
         (_irqMessaged?"msi-worker-with-timer":"intx-worker-with-timer"):"polling"):"inactive");
     setProperty("Ath10kRuntimeStatus",_runtimeStatus);
@@ -2904,6 +2912,21 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         (!state.stopSubmitted || (state.stopConsumed && state.stopCreditReturned));
     if(transportComplete){
         state.completed=true;
+        // A finished cancellation is a completed scan, not a pending one.
+        // The Connect gate rejects on a lingering cancelRequested flag; a
+        // disconnect that cancelled an in-flight scan would otherwise block
+        // the next connect forever until some later scan reset the state.
+        const bool cancelled=state.cancelRequested;
+        state.cancelRequested=false;
+        if(!cancelled && !state.failed){
+            // Completed sweep: replace the live cache with this sweep's list
+            // (the pending list already holds the connected BSS when online).
+            _wmiBSS=_wmiScanPending;
+        }
+        // A cancelled or failed sweep keeps the live cache as-is: it still
+        // holds the previous scan's list merged with whatever was heard, so
+        // the next Connect finds the configured BSS.
+        Ath10k::resetInPlace(_wmiScanPending);
         if(state.failed){
             // A well-formed terminal failure is a failed scan, not a failed
             // WMI runtime. CE3 and HTC ownership are already fully returned.
@@ -2913,7 +2936,7 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
                 static_cast<unsigned long long>(state.visitedMask),
                 static_cast<unsigned long long>(state.elapsedMs));
         }else{
-            state.status="scan-completed";
+            state.status=cancelled?"scan-cancelled":"scan-completed";
             ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: WMI START_SCAN PASS id=0x%x mode=%s planned=%u visited=%u coverage=%u%% coverage-status=%s dwell=%u passive=%s started=%s completed=yes reason=%u tx-consumed=yes credit-returned=yes elapsed=%llu ms\n",
                   state.id,quick?"connected-fast":(fast?"initial-fast":"manual-full"),
                   Ath10k::wmiScanMaskCount(state.plannedMask),
@@ -3003,8 +3026,8 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
             const char *error=isHTT?
                 Ath10k::parseHTTSetup(raw,bytes,_htcHTTData.endpoint,_wmi.credits,_rxSetup,&_connection):
                 Ath10k::parseWMIInitResponse(raw,bytes,_htcWMIControl.endpoint,_wmi.credits,_wmiEvents,
-                    (_connection.stats.step==2 || _connection.maintenance.step==8 || _connection.radio.step==8 || _connection.csa.phase==Ath10k::ChannelSwitchPhase::Barrier || _connection.disconnect==Ath10k::DisconnectStage::Barrier || _connection.stage==Ath10k::LinkStage::Barrier || (_connection.secure && _connection.securityPhase==4))?&_connectionEcho:((_rxSetup.attempted && _rxSetup.stage==2)?&_filterEcho:&_wmiEcho),&_wmiScan,&_wmiBSS,
-                    _rxSetup.attempted && (_rxSetup.stage>1 || (_rxSetup.stage==1 && _rxSetup.submitted)),&_connection);
+                    (_connection.stats.step==2 || _connection.maintenance.step==8 || _connection.radio.step==8 || _connection.csa.phase==Ath10k::ChannelSwitchPhase::Barrier || _connection.disconnect==Ath10k::DisconnectStage::Barrier || _connection.stage==Ath10k::LinkStage::Barrier || (_connection.secure && _connection.securityPhase==4))?&_connectionEcho:((_rxSetup.attempted && _rxSetup.stage==2)?&_filterEcho:&_wmiEcho),&_wmiScan,&_wmiScanPending,
+                    _rxSetup.attempted && (_rxSetup.stage>1 || (_rxSetup.stage==1 && _rxSetup.submitted)),&_connection,&_wmiBSS);
             const bool httMessage=isHTT && bytes>=12 && payload>=trailer+4;
             if(httMessage && !error && _rxSetup.messages<=16)
                 ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: HTT RX type=0x%x bytes=%u version=%u.%u\n",_rxSetup.lastType,bytes,_rxSetup.major,_rxSetup.minor);

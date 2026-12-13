@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstring>
 #include <cstdint>
+#include <memory>
 #include "Ath10kWMI.hpp"
 #include "../src/shared/Ath10kControl.hpp"
 // Native IOKit logger; the extracted handler now records protocol metadata.
@@ -14,7 +15,13 @@ static void clock_get_uptime(uint64_t *p){*p=100;}
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *p){*p=t;}
 class Ath10kPCIDevice:public OSObject {
 public:
- Ath10k::ConnectionState _connection{};Ath10k::WMIBSSCache _wmiBSS{};
+ Ath10k::ConnectionState _connection{};
+ // IOKit allocates the production device on the heap. Keep its large
+ // persistent RF caches off the host test's main() stack as well.
+ std::unique_ptr<Ath10k::WMIBSSCache> _bssStorage=std::make_unique<Ath10k::WMIBSSCache>();
+ Ath10k::WMIBSSCache &_wmiBSS=*_bssStorage;
+ std::unique_ptr<Ath10k::WMIBSSCache> _bssPendingStorage=std::make_unique<Ath10k::WMIBSSCache>();
+ Ath10k::WMIBSSCache &_wmiScanPending=*_bssPendingStorage;
  Ath10k::RegulatoryPolicy _regulatory{};
  struct {bool active=true,prepared=false;} _wmiLive;
  Ath10k::WMIScanState _wmiScan{};
@@ -148,7 +155,11 @@ int main(){
  // Binding a supplied SSID to a hidden BSSID is explicit and preserves RSN/security checks.
  ap.hidden=true;ap.ssidLength=0;r.index=1;r.length=9;r.data[0]=1;memcpy(r.data+2,ap.bssid,6);r.data[8]='T';
  d._wmiScan.failed=true;assert(call(Connect)==kIOReturnNotReady);d._wmiScan.failed=false;
- d._wmiScan.cancelRequested=true;assert(call(Connect)==kIOReturnNotReady);d._wmiScan.cancelRequested=false;
+ // V8.23: the connect request preempts an in-flight or cancel-pending sweep
+ // (Busy + cancel issued); the app's busy-retry loop re-issues Connect.
+ d._wmiScan.cancelRequested=true;assert(call(Connect)==kIOReturnBusy);d._wmiScan.cancelRequested=false;
+ d._wmiScan.completed=false;assert(call(Connect)==kIOReturnBusy && d._wmiScan.cancelRequested);
+ d._wmiScan.cancelRequested=false;d._wmiScan.completed=true;
  assert(call(Connect)==0 && d._connection.hiddenSSID);
  d._controlOwner=nullptr;Ath10k::resetDisconnected(d._connection);ap.hidden=false;ap.ssidLength=1;r.index=0;
  r.length=9;r.data[0]=1;memcpy(r.data+2,ap.bssid,6);r.data[8]='T';

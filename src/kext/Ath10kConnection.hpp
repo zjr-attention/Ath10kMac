@@ -295,6 +295,11 @@ inline void resetDisconnected(ConnectionState &s) {
     const auto securityDiagnostics=s.rxSecurity;
     const auto securityInd=s.securityInd;
     const auto diagnostics=s.diagnostics;
+    // Keep the failure cause across the teardown: the AP's deauth sets
+    // s.error and tears the link down within the same instant, and the app's
+    // next Status poll must still see it to classify the failure. The next
+    // Connect acceptance clears it (UserClient sets s.error="none").
+    const char *error=s.error;
     UInt8 mac[6];for(unsigned i=0;i<6;++i)mac[i]=s.local[i];
     AthSecurity::wipe(&s,sizeof(s));resetInPlace(s);
     s.regulatory=regulatory;s.csa.completed=csaCompleted;s.csa.rejected=csaRejected;
@@ -309,6 +314,7 @@ inline void resetDisconnected(ConnectionState &s) {
     s.rxSecurity=securityDiagnostics;
     s.securityInd=securityInd;
     s.diagnostics=diagnostics;s.diagnostics.cancelOrigin="none";
+    s.error=error;
     for(unsigned i=0;i<6;++i)s.local[i]=mac[i];
 }
 inline bool supportedLegacyRate(UInt8 value,bool five) {
@@ -1244,7 +1250,11 @@ inline void receiveStationManagement(ConnectionState &s,const UInt8 *f,UInt32 by
     if((subtype==0xc0 || subtype==0xa0) && bytes>=26){
         ++s.diagnostics.mlmeCount;s.diagnostics.mlmeSubtype=static_cast<UInt8>(subtype);
         s.diagnostics.mlmeReason=htcReadLE16(f+24);s.diagnostics.mlmeChannel=rxChannel;
-        connectionFailure(s,"ap-disconnected");s.portAuthorized=false;s.cancelRequested=true;return;
+        // Reason 15 (4-way handshake timeout) is the AP's wrong-password
+        // fingerprint: the handshake MIC failed, so this is not a generic AP
+        // kick — the app must open the password panel for the network.
+        connectionFailure(s,s.diagnostics.mlmeReason==15?"handshake-rejected":"ap-disconnected");
+        s.portAuthorized=false;s.cancelRequested=true;return;
     }
     if((subtype==0x80 || (subtype==0x50 && s.probe.active)) && bytes>=36){
         if(!channelSwitchIEs(s,f+36,bytes-36,false,rxChannel,subtype==0x50))return;

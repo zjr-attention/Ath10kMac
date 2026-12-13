@@ -57,7 +57,9 @@ class MakefileDependencyTests(unittest.TestCase):
             self.assertTrue(depfile.is_file())
             self.assertIn("config.hpp", depfile.read_text(encoding="utf-8"))
             old_mtime = obj.stat().st_mtime_ns
-            time.sleep(0.03)
+            # Some filesystems quantify timestamps coarsely; a full second
+            # guarantees the edited header sorts newer than the first object.
+            time.sleep(1.0)
             header.write_text("#define CONFIG_VALUE 2\n", encoding="utf-8")
             second = run_make("all")
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)

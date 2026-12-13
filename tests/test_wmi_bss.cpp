@@ -3,7 +3,11 @@
 static std::vector<UInt8> beacon(std::vector<UInt8> ssid={'T','e','s','t'},UInt8 id=1) {
     std::vector<UInt8> f(36);f[0]=0x80;f[16]=2;f[21]=id;f[34]=0x10;
     f.push_back(0);f.push_back(ssid.size());f.insert(f.end(),ssid.begin(),ssid.end());
-    f.insert(f.end(),{3,1,1,48,2,1,0,221,4,0,0x50,0xf2,1});return f;
+    // A connectable WPA2-Personal RSN: CCMP pairwise, PSK AKM. The record
+    // filter drops entries whose security the driver cannot connect.
+    f.insert(f.end(),{3,1,1});
+    f.insert(f.end(),{48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0});
+    f.insert(f.end(),{221,4,0,0x50,0xf2,1});return f;
 }
 static std::vector<UInt8> wrapMgmt(const std::vector<UInt8> &f,UInt32 status=0,bool credit=false) {
     std::vector<UInt8> p(60+f.size());p[0]=2;Ath10k::htcWriteLE16(p.data()+2,p.size()-8);
@@ -133,6 +137,20 @@ int main(){
     auto tooWeak=beacon({'Q'},98);
     Ath10k::recordWMIBSS(evict,tooWeak.data(),tooWeak.size(),1,1,0);
     assert(evict.count==64 && evict.overflow==2);
+    // Security the driver cannot connect never reaches the cache lists:
+    // the version-only RSN fixture fails supportsWPA2, and an open frame
+    // must not carry protected-network IEs either.
+    auto unusable=beacon({'U'});
+    unusable.erase(unusable.begin()+46,unusable.begin()+64); // shrink RSN IE to {48,2,1,0}
+    Ath10k::WMIBSSCache unsupported;
+    Ath10k::recordWMIBSS(unsupported,unusable.data(),unusable.size(),1,1,0);
+    assert(!unsupported.count && unsupported.unsupportedDropped==1 && unsupported.malformed==0);
+    auto open=beacon({'O'});
+    open[34]=0; // clear the privacy bit
+    open.erase(open.begin()+42,open.begin()+70); // drop the RSN and WPA1 IEs
+    Ath10k::WMIBSSCache openCache;
+    Ath10k::recordWMIBSS(openCache,open.data(),open.size(),1,1,0);
+    assert(openCache.count==1 && !openCache.entries[0].privacy && openCache.unsupportedDropped==0);
     // A malformed RF frame still returns valid transport credits, but no network.
     Ath10k::HTCCreditState credits;credits.initialize(2,1792,2);credits.reserve(184);
     Ath10k::WMIInitState events;Ath10k::WMIScanState scan;scan.submitted=true;

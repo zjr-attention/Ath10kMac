@@ -107,10 +107,16 @@ static void firstCauseAndMetadata(){
     UInt8 deauth[26]{};deauth[0]=0xc0;memcpy(deauth+4,s.local,6);memcpy(deauth+10,ap,6);memcpy(deauth+16,ap,6);
     Ath10k::htcWriteLE16(deauth+24,15);Ath10k::receiveStationManagement(s,deauth,sizeof(deauth),0,11);
     f[8]=4;Ath10k::commitConnectionHTT(s,f);
-    assert(!strcmp(s.error,"ap-disconnected") && s.diagnostics.mlmeReason==15 && s.stage==LinkStage::Failed);
+    assert(!strcmp(s.error,"handshake-rejected") && s.diagnostics.mlmeReason==15 && s.stage==LinkStage::Failed);
     assert(s.diagnostics.peerBefore==1 && s.diagnostics.peerAfter==0 && s.diagnostics.unmaps==1);
     f[10]=99;Ath10k::commitConnectionHTT(s,f);assert(s.diagnostics.unknownUnmaps==1 && !s.peerCount);
     Ath10k::resetDisconnected(s);assert(s.diagnostics.mlmeReason==15 && s.diagnostics.unmaps==2);
+    // Reason 1 (unspecified) stays a generic AP kick; only the handshake
+    // timeout fingerprint maps to the password-class error.
+    s.stage=LinkStage::Connected;s.error="none";
+    UInt8 kick[26]{};kick[0]=0xa0;memcpy(kick+4,s.local,6);memcpy(kick+10,ap,6);memcpy(kick+16,ap,6);
+    Ath10k::htcWriteLE16(kick+24,1);Ath10k::receiveStationManagement(s,kick,sizeof(kick),0,11);
+    assert(!strcmp(s.error,"ap-disconnected") && s.diagnostics.mlmeReason==1);
 }
 static void keyLossThenUnmapKeepsRuntime(){
     ConnectionDriver d;d.connect();auto &s=d._connection;s.secure=true;s.securityPhase=5;

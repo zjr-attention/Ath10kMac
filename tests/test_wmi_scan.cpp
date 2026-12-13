@@ -73,9 +73,43 @@ public:
     assert(d._wmiLive.active && d._wmiScan.submitted && !d._wmiScan.terminal && !d._wmiScan.eventCount);
     auto start=scanPacket(1);Ath10k::htcWriteLE32(start.data()+32,0xa037);d.deliver(2,start);d.tick(1070);
     assert(d._wmiScan.started && !d._wmiScan.txOwned && starts==1);
+    // Sweep lifecycle: the live cache keeps the previous list while scanning
+    // (heard beacons merge in), the pending list accumulates the sweep, a
+    // completed scan swaps pending into the live cache, a cancelled one
+    // discards pending but keeps the live cache. The cache is large: keep it
+    // off the stack, like the mock's own storage.
+    auto savedBSS=std::make_unique<Ath10k::WMIBSSCache>();
+    const UInt8 savedMAC[6]={0x10,0x11,0x12,0x13,0x14,0x15};
+    savedBSS->count=1;
+    for(unsigned i=0;i<6;++i)savedBSS->entries[0].bssid[i]=savedMAC[i];
+    savedBSS->entries[0].ssidLength=5;
+    memcpy(savedBSS->entries[0].ssid,"saved",5);
+    d._wmiBSS=*savedBSS;                               // previous scan's list
+    Ath10k::resetInPlace(d._wmiScanPending);           // sweep just started
     d._wmiScan.cancelRequested=true;d.tick(1080);assert(d._wmiScan.stopSubmitted && d._wmiScan.txOwned && stops==1);
     auto canceled=scanPacket(2,1);Ath10k::htcWriteLE32(canceled.data()+32,0xa037);d.deliver(2,canceled);d.tick(1090);
     assert(d._wmiScan.completed && d._wmiScan.stopConsumed && !d._wmiScan.txOwned && !d._wmiScan.failed && d._wmiLive.active);
+    // A finished cancellation must clear the flag: the Connect gate rejects on
+    // a lingering cancelRequested, which would block every connect that follows
+    // a disconnect that cancelled an in-flight scan.
+    assert(!d._wmiScan.cancelRequested && !strcmp(d._wmiScan.status,"scan-cancelled"));
+    // The cancelled sweep discards the pending list but keeps the live cache,
+    // so the next Connect still finds the configured BSS.
+    assert(!d._wmiScanPending.count);
+    assert(d._wmiBSS.count==1 && Ath10k::sameMAC(d._wmiBSS.entries[0].bssid,savedMAC)
+        && d._wmiBSS.entries[0].ssidLength==5 && !memcmp(d._wmiBSS.entries[0].ssid,"saved",5));
+    // A completed sweep swaps the pending list into the live cache.
+    d._wmiScanPending.count=1;
+    for(unsigned i=0;i<6;++i)d._wmiScanPending.entries[0].bssid[i]=savedMAC[i];
+    d._wmiScanPending.entries[0].ssidLength=3;
+    memcpy(d._wmiScanPending.entries[0].ssid,"new",3);
+    d._wmiScan={};d._wmiScan.generation=2;
+    d._wmiScan.attempted=true;d._wmiScan.submitted=true;d._wmiScan.started=true;d._wmiScan.terminal=true;
+    d._wmiScan.txConsumed=true;d._wmiScan.creditReturned=true;
+    assert(!d._wmiScan.txOwned && !d._wmiScan.stopSubmitted);
+    assert(!d.serviceWMIScan(1100));
+    assert(d._wmiBSS.count==1 && d._wmiBSS.entries[0].ssidLength==3
+        && !memcmp(d._wmiBSS.entries[0].ssid,"new",3) && !d._wmiScanPending.count);
     d.releaseWMIRuntime();
 }
 

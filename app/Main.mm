@@ -30,6 +30,18 @@ static NSString* ErrorText(const char* error) {
 	NSString* key = [NSString stringWithUTF8String:error];
 	return key.length ? L(key) : nil;
 }
+// Errors the driver reports when the AP or its management exchange fails: a
+// deauth/disassociation sent by the AP, an explicit auth/assoc rejection, or
+// unanswered management/probe attempts. None of these implicate the password.
+static BOOL IsAPKickError(const char* error) {
+	static const char* known[] = {"ap-disconnected", "authentication-rejected", "association-rejected", "peer-unmapped", "vdev-start-rejected", "management-tx-failed", "management-response-timeout", "ap-probe-timeout", nullptr};
+	if (!error || !*error)
+		return NO;
+	for (unsigned i = 0; known[i]; ++i)
+		if (!strcmp(error, known[i]))
+			return YES;
+	return NO;
+}
 static NSString* const kShowTrafficRate = @"Ath10kShowTrafficRate";
 static BOOL ReadRegistryBoolean(io_service_t service, CFStringRef key, BOOL* value) {
 	CFTypeRef raw = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
@@ -62,15 +74,15 @@ static BOOL ReadTrafficCounter(io_service_t service, CFStringRef key, uint64_t* 
 }
 static NSString* DownloadRateText(double bytes) {
 	if (bytes >= 1000000000.0)
-		return [NSString stringWithFormat:@"%.1f G/s", bytes / 1000000000.0];
+		return [NSString stringWithFormat:@"%.1fG/s", bytes / 1000000000.0];
 	if (bytes >= 1000000.0)
-		return [NSString stringWithFormat:@"%.1f M/s", bytes / 1000000.0];
-	return [NSString stringWithFormat:@"%.1f K/s", bytes / 1000.0];
+		return [NSString stringWithFormat:@"%.1fM/s", bytes / 1000000.0];
+	return [NSString stringWithFormat:@"%.1fK/s", bytes / 1000.0];
 }
 
 // The native status button retains its menu, hit testing and template tint.
 static NSImage* TrafficStatusImage(NSImage* wifi, NSString* down) {
-	NSFont* font = [NSFont monospacedDigitSystemFontOfSize:kTextFontSize weight:NSFontWeightMedium];
+	NSFont* font = [NSFont monospacedDigitSystemFontOfSize:kTextFontSize weight:NSFontWeightRegular];
 	NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : NSColor.blackColor};
 	NSString* text = down ?: DownloadRateText(0.0);
 	CGFloat textWidth = std::ceil(std::max([@"9.9 G/s" sizeWithAttributes:attrs].width, [text sizeWithAttributes:attrs].width));
@@ -449,7 +461,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[super drawRect:dirtyRect];
 }
 @end
-@interface Controller : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate> {
+@interface Controller : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, NSTextFieldDelegate> {
 	NSWindow* _window;
 	NSStatusItem* _statusItem;
 	NSMenu* _statusMenu;
@@ -460,7 +472,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	NSMenuItem* _wifiToggleMenuItem;
 	AthApp::TrafficRate _trafficRate;
 	NSTimeInterval _lastTrafficSampleAt;
-	BOOL _trafficRateAvailable, _trafficLinkUp, _scanCancelRequested, _wifiEnabled, _wifiEnabledKnown, _wifiEnableScanPending, _wifiRuntimeActive, _wifiNetworkAvailable;
+	BOOL _trafficRateAvailable, _trafficLinkUp, _scanCancelRequested, _wifiEnabled, _wifiEnabledKnown, _wifiEnableScanPending, _wifiRuntimeActive, _wifiNetworkAvailable, _kickRecoveryPending;
 	uint64_t _trafficServiceID;
 	unsigned _trafficReadError;
 	NSProgressIndicator* _networkScanSpinner;
@@ -472,11 +484,38 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	size_t _pendingLength;
 	uint8_t _pendingRekeyKeys[AthSecurity::Supplicant<MacCrypto>::keyPayloadLength];
 	uint32_t _pendingRekeyOperation;
-	NSData *_pendingSSID, *_connectedSSID, *_pendingSwitchSSID;
+	NSData *_pendingSSID, *_connectedSSID, *_pendingSwitchSSID, *_switchPreferredSSID, *_pendingSwitchRow;
 	AthApp::NetworkSecurity _connectedSecurity, _pendingSwitchSecurity;
+	AthControl::Request _pendingConnectRetryRequest;
+	AthApp::NetworkSecurity _connectRetrySecurity;
+	BOOL _connectRetryActive;
+	NSUInteger _connectRetryAttempts;
 	NSString *_passwordForSave, *_pendingSwitchPassword;
+	// An intentional switch stays sticky: if the new AP kicks the device shortly
+	// after the switch, auto-reconnect returns to the switch target instead of
+	// falling back to the best-signal saved network.
+	NSDate* _switchPreferredUntil;
+	// Saved networks an automatic reconnect must not retry: a failed target is
+	// excluded so the recovery can reach the remaining saved networks before
+	// the panel opens. Cleared on a successful authorization.
+	NSMutableArray<NSData*>* _autoConnectExcluded;
+	// YES only while a failure can be attributed to the automatic reconnect
+	// path (set right before connect:nil there, consumed by the next
+	// failConnection or cleared on success/manual entry). A user-initiated
+	// connect failure must always reach the password panel instead.
+	BOOL _connectFromRecovery;
+	// YES while the settings window is showing the wrong-password re-entry
+	// prompt; the panel closes itself once the new password authorizes. A
+	// manual window open clears the attribution so user-opened panels stay.
+	BOOL _promptPanelOpen;
+	// Guards the cached-rows retry after an AP kick: the first kick recovery
+	// reconnects straight from the rows of the last full scan; if that attempt
+	// fails too, the next kick failure falls back to a fresh sweep. Cleared on
+	// the refresh path and on link authorization.
+	BOOL _kickCacheRetryDone;
 	BOOL _stationDFS;
 	NSTimeInterval _scanStartedAt, _pendingEAPOLSince;
+	uint32_t _lastScanResultCount;
 	NSTimeInterval _wakeNextCheckAt, _wakeDeadline;
 	NSTimeInterval _lastPanelScanAt, _panelScanRetryAt;
 	NSTimeInterval _lastSignalQueryAt;
@@ -506,12 +545,15 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (void)workspaceDidWake:(NSNotification*)note;
 - (void)recoverAfterWake;
 - (void)initialScanOrLoad;
+- (void)loadNetworksProgressive:(BOOL)progressive;
 - (void)autoScanForPanel;
 - (void)fillScanCountry:(AthControl::Request&)request;
 - (NSAttributedString*)networkTitleForSSID:(NSString*)ssid needsPassword:(BOOL)needsPassword width:(CGFloat)width;
 - (BOOL)networkData:(NSData*)candidate isBetterThan:(NSData*)current;
 - (NSInteger)rowIndexForSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security;
 - (BOOL)selectNetworkForSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security;
+- (void)scheduleConnectRetry;
+- (void)checkConnectRetry;
 - (void)selectNetworkData:(NSData*)data;
 - (void)copySelectedNetworkDetails:(id)sender;
 - (NSString*)networkDisplayName:(NSData*)data;
@@ -543,6 +585,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_statusHeading.stringValue = L(@"Connection failed");
 	_status.stringValue = message;
 	_failed = YES;
+	_connectRetryActive = NO;
 	_pendingLength = 0;
 	_scanInProgress = NO;
 	_scanCancelRequested = NO;
@@ -587,6 +630,88 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	}
 	[self updateMenuProgress:message];
 	[self rebuildStatusMenu];
+}
+// A saved network that fails to connect usually means the password changed on
+// the AP. Open the panel with that network selected and an empty password
+// field for re-entry. AP-side failures (the AP kicked the client or rejected
+// the re-association) and plain driver failures keep using fail: alone and
+// retry saved networks instead of prompting for a password that did not fail.
+- (void)failConnection:(NSString*)message ssid:(NSData*)ssid security:(AthApp::NetworkSecurity)security apKick:(BOOL)apKick {
+	// A session that reached link authorization was using a working password;
+	// losing it afterwards is the AP dropping the client, never a password
+	// problem. The AP can also drop the client before authorization (a deauth
+	// arriving during a rapid re-association); apKick covers that case.
+	// _authorized must be read before fail: clears it.
+	BOOL wasAuthorized = _authorized;
+	BOOL fromRecovery = _connectFromRecovery;
+	_connectFromRecovery = NO;
+	[self fail:message];
+	// Connection-domain failures leave a healthy driver behind. Do not park the
+	// UI in the terminal failed state (empty list, disabled switch): let tick
+	// resume reading a healthy Status immediately.
+	_failed = NO;
+	[self rebuildStatusMenu];
+	BOOL prompt = !wasAuthorized && !apKick && ssid.length && [self savedPasswordForSSID:ssid].length && [self selectNetworkForSSID:ssid security:security];
+	NSLog(@"Ath10kConnectivity: [connection] connect-failed prompt=%d authorized=%d ap-kick=%d", prompt ? 1 : 0, wasAuthorized ? 1 : 0, apKick ? 1 : 0);
+	// The AP dropped the session before or after authorization. Retry
+	// automatically against the saved network with the best signal; surface
+	// the panel only when no saved network is available (decided in
+	// loadNetworks after the fresh scan). A switch intent stays sticky across
+	// the retry, so the recovery lands back on the requested network.
+	if (wasAuthorized || apKick) {
+		_autoConnectAttempted = NO;
+		[_autoConnectExcluded removeAllObjects];
+		_kickRecoveryPending = YES;
+		// The rows of the last full scan are seconds old: retry the best
+		// candidate immediately instead of waiting a fresh sweep. If this
+		// cached attempt fails too, the next kick failure falls back to the
+		// scan-driven recovery via _kickCacheRetryDone.
+		if (!_kickCacheRetryDone && !_pendingSwitchSSID.length && [self connectBestSavedNetwork:NO]) {
+			_kickCacheRetryDone = YES;
+			return;
+		}
+		_kickCacheRetryDone = NO;
+		[self refresh:nil];
+		return;
+	}
+	// An automatic reconnect that failed before authorization with a
+	// password-class error must not stop the recovery: exclude the failed
+	// target and retry the remaining saved networks after a fresh scan. The
+	// panel opens only when every saved network has been tried (excluded ones
+	// no longer count as nearby) or the user connects manually.
+	if (fromRecovery && ssid.length) {
+		if (!_autoConnectExcluded)
+			_autoConnectExcluded = [NSMutableArray array];
+		if (![_autoConnectExcluded containsObject:ssid])
+			[_autoConnectExcluded addObject:ssid];
+		NSLog(@"Ath10kConnectivity: [connection] auto-reconnect-excluded total=%lu", (unsigned long)_autoConnectExcluded.count);
+		_autoConnectAttempted = NO;
+		_kickRecoveryPending = YES;
+		// Retry the remaining candidates from the same cached rows: the last
+		// full scan is seconds old and a fresh sweep adds nothing but delay.
+		// When every candidate is excluded the exhausted path opens the panel.
+		if (!_pendingSwitchSSID.length)
+			[self connectBestSavedNetwork:YES];
+		return;
+	}
+	if (!prompt)
+		return;
+	_password.stringValue = @"";
+	[self showWindow:nil];
+	_promptPanelOpen = YES;
+	[_window makeFirstResponder:_password];
+	_statusHeading.stringValue = L(@"Password may have changed");
+	_status.stringValue = [NSString stringWithFormat:L(@"Could not connect to %@ with the saved password. Enter the new password, then click Connect."), SSIDDisplay(ssid) ?: L(@"network")];
+	[self updateMenuProgress:_status.stringValue];
+	[self rebuildStatusMenu];
+}
+- (void)controlTextDidChange:(NSNotification*)notification {
+	if (notification.object != _password)
+		return;
+	// The saved-password prompt describes the previous attempt. It becomes
+	// misleading the moment the user starts typing the new password.
+	if ([_statusHeading.stringValue isEqualToString:L(@"Password may have changed")])
+		_status.stringValue = @"";
 }
 - (NSData*)ssidForRow:(const uint8_t*)b {
 	return b[0] ? [NSData dataWithBytes:b + 8 length:b[0]] : nil;
@@ -815,7 +940,25 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	IOObjectRelease(service);
 	return result;
 }
+// The driver publishes its WMI runtime state; when the app decides to restart
+// the adapter the property still holds the stop reason of the dead runtime —
+// the only forensic trace available before the restart overwrites it.
+- (NSString*)runtimeStatusFromRegistry {
+	io_service_t service = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("Ath10kPCIDevice"));
+	if (!service)
+		return nil;
+	CFTypeRef raw = IORegistryEntryCreateCFProperty(service, CFSTR("Ath10kWMIRuntimeStatus"), kCFAllocatorDefault, 0);
+	IOObjectRelease(service);
+	NSString* value = nil;
+	if (raw && CFGetTypeID(raw) == CFStringGetTypeID())
+		value = [NSString stringWithString:(__bridge NSString*)raw];
+	if (raw)
+		CFRelease(raw);
+	return value;
+}
 - (void)beginRecoveryWithHeading:(NSString*)heading message:(NSString*)message {
+	NSString* runtimeStatus = [self runtimeStatusFromRegistry];
+	NSLog(@"Ath10kConnectivity: [connection] recovery-start heading=%@ runtime=%@", heading, runtimeStatus ?: @"unknown");
 	// Stop the restart churn after the cap: every automatic restart reallocates
 	// driver DMA buffers and fragments the IOMMU arena, so repeated cycles make
 	// each new probe fail earlier than the last. Manual Retry resets the counter.
@@ -922,6 +1065,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_connect.enabled = YES;
 		_refresh.enabled = YES;
 		_failed = YES;
+		_scanInProgress = NO;
+		_scanCancelRequested = NO;
+		_waitingForInitialScan = NO;
+		NSLog(@"Ath10kConnectivity: [connection] recovery-deadline restart-attempts=%lu", (unsigned long)_wakeRestartAttempts);
 		_statusHeading.stringValue = L(@"Wi-Fi recovery timed out");
 		_status.stringValue = L(@"The adapter did not return after a safe restart. Restart macOS, then try again.");
 		[self updateMenuProgress:_status.stringValue];
@@ -1001,6 +1148,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (state & 2u) {
 		_wakeRecoveryPending = NO;
 		_failed = YES;
+		_scanInProgress = NO;
+		_scanCancelRequested = NO;
+		_waitingForInitialScan = NO;
+		NSLog(@"Ath10kConnectivity: [connection] recovery-quarantine state=0x%x", state);
 		_statusHeading.stringValue = L(@"Wi-Fi recovery is blocked");
 		_status.stringValue = L(@"The driver reports a DMA safety quarantine. It refused automatic restart; a full system restart may be required.");
 		[self updateMenuProgress:_status.stringValue];
@@ -1084,6 +1235,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 				_passwordForSave = nil;
 				_pendingSwitchSSID = nil;
 				_pendingSwitchPassword = nil;
+				_pendingSwitchRow = nil;
 				_supplicant.reset();
 				AthSecurity::wipe(_pending, sizeof(_pending));
 				[self clearRekeyState];
@@ -1392,7 +1544,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		return;
 	BOOL radioOff = _wifiEnabledKnown && !_wifiEnabled;
 	BOOL connected = _wifiEnabled && _session && _menuShowsConnected && !_disconnecting;
-	BOOL animating = _wifiEnabled && !_failed && (_waitingForDriver || _waitingForInitialScan || _scanInProgress || (_session && !_disconnecting && !connected));
+	// The signal cycle animation marks an in-flight connection attempt only:
+	// scan states render their steady icon so a background sweep never reads
+	// as "connecting".
+	BOOL animating = _wifiEnabled && !_failed && (_waitingForDriver || (_session && !_disconnecting && !connected));
 	BOOL unavailable = _failed || !_driver || !_wifiEnabledKnown || !_wifiRuntimeActive;
 	BOOL animateIcon = animating && !unavailable;
 	if (animateIcon && !_statusIconAnimating) {
@@ -1722,6 +1877,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 }
 - (void)showWindow:(id)sender {
 	(void)sender;
+	// A user-acted open (status button) supersedes the prompt attribution so
+	// manually opened panels are never closed by the connect flow.
+	if (sender)
+		_promptPanelOpen = NO;
 	[_window makeKeyAndOrderFront:nil];
 	[NSApp activateIgnoringOtherApps:YES];
 }
@@ -1925,6 +2084,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_password.cell.scrollable = YES;
 	_password.cell.lineBreakMode = NSLineBreakByClipping;
 	_password.placeholderString = L(@"WPA2 password (8–63 bytes)");
+	_password.delegate = self;
 	[v addSubview:_password];
 	_connect = [NSButton buttonWithTitle:L(@"Connect") target:self action:@selector(connect:)];
 	_connect.frame = NSMakeRect(actionX, networkY + 57, actionWidth, 30);
@@ -2096,6 +2256,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	}
 	AthControl::Request scan{};
 	[self fillScanCountry:scan];
+	// Firmware scans hop back to the home channel between dwell periods, so a
+	// live link stays associated. Keep connected scans on the fast plan
+	// (non-DFS channels, short dwell) so the AP never sees a long absence.
+	scan.index = (st.flags & 4u) ? 2 : 0;
 	kern_return_t result = [self call:AthControl::Scan request:&scan response:nullptr];
 	if (result) {
 		_statusHeading.stringValue = L(@"Scan could not start");
@@ -2107,11 +2271,12 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_scanInProgress = YES;
 	_scanStartedAt = NSProcessInfo.processInfo.systemUptime;
 	_lastPanelScanAt = _scanStartedAt;
-	[_rows removeAllObjects];
-	[_networks removeAllItems];
-	[_networks addItemWithTitle:L(@"Choose a network…")];
-	_password.stringValue = @"";
-	_copyNetworkDetails.enabled = NO;
+	// Progressive refreshes fire only when the sweep grows the cache past the
+	// pre-scan count; the stale live cache must not re-render every tick.
+	_lastScanResultCount = st.count;
+	// Keep the cached list visible while scanning: beacons merge into the
+	// driver's live cache progressively and the finished sweep replaces the
+	// list wholesale, so the user never sees the networks blank out.
 	_refresh.title = L(@"Scan");
 	[self updateScanSpinner];
 	[self rebuildStatusMenu];
@@ -2149,6 +2314,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_scanCancelRequested = NO;
 	_scanInProgress = YES;
 	_scanStartedAt = now;
+	_lastScanResultCount = status.count;
 	_refresh.title = L(@"Scan");
 	[self updateScanSpinner];
 	[self updateStatusIcon];
@@ -2207,10 +2373,15 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	return aSnr > bSnr;
 }
 - (void)loadNetworks {
+	[self loadNetworksProgressive:NO];
+}
+- (void)loadNetworksProgressive:(BOOL)progressive {
+	// progressive=YES runs mid-sweep: the driver's live cache keeps the previous
+	// list and merges heard beacons in, so partial results are shown in place.
 	AthControl::Response st{};
 	if ([self call:AthControl::Status request:nullptr response:&st])
 		return;
-	if (!(st.flags & 2)) {
+	if (!(st.flags & 2) && !progressive) {
 		_status.stringValue = L(@"The scan did not complete. Try Refresh List again.");
 		return;
 	}
@@ -2222,6 +2393,11 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	const BOOL cancelled = _scanCancelRequested || driverCancelled;
 	_scanCancelRequested = NO;
 	if (cancelled || failed) {
+		if (progressive) {
+			// Mid-sweep cancellation is terminal handling for the completion
+			// branch in tick; keep the visible list untouched until then.
+			return;
+		}
 		// A completed scan can now be a recoverable failure. Do not use partial
 		// results for automatic connection or present them as a successful scan.
 		[_rows removeAllObjects];
@@ -2288,6 +2464,13 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		[self selectNetworkForSSID:previousSSID security:previousSecurity];
 	if (![_networks.selectedItem.representedObject isKindOfClass:NSData.class] && _connectedSSID.length)
 		[self selectNetworkForSSID:_connectedSSID security:_connectedSecurity];
+	// A progressive refresh is display-only: connection decisions (switch
+	// intent, auto-reconnect) run once per sweep at completion. Acting here on
+	// the stale pre-scan cache would fire auto-reconnect against a target that
+	// connect: then rejects while the sweep is still running — silently
+	// consuming the one-shot recovery and leaving the device disconnected.
+	if (progressive)
+		return;
 	_refresh.enabled = YES;
 	_refresh.title = L(@"Scan again");
 	const BOOL connectedNow = _session && _menuShowsConnected && !_disconnecting;
@@ -2300,61 +2483,147 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[self updateScanSpinner];
 	[self updateMenuProgress:_status.stringValue];
 	[self rebuildStatusMenu];
-	if (!_manualDisconnect && !_autoConnectAttempted && (st.flags & 1024u) && _remember.state == NSControlStateValueOn) {
-		NSArray<NSData*>* profiles = [self savedNetworks];
-		BOOL nearby = NO;
-		for (NSData* preferredSSID in profiles) {
-			const auto savedSecurity = [self savedSecurity:preferredSSID];
-			for (NSData* row in _rows)
-				if ([[self ssidForRow:(const uint8_t*)row.bytes] isEqualToData:preferredSSID]) {
-					nearby = YES;
-					break;
-				}
-			if (!AthApp::usableSecurity(savedSecurity))
-				continue;
-			NSInteger index = [self rowIndexForSSID:preferredSSID security:savedSecurity];
-			if (index == NSNotFound)
-				continue;
-			NSData* row = _rows[(NSUInteger)index];
-			if (!AthApp::matchesSavedSecurity(savedSecurity, AthApp::networkSecurity((const uint8_t*)row.bytes, row.length)))
-				continue;
-			const uint8_t* b = static_cast<const uint8_t*>(_rows[(NSUInteger)index].bytes);
-			if (!AthApp::channelSupported(b[40], _stationDFS) || (b[1] && !b[41]))
-				continue;
-			if (b[1]) {
-				NSString* saved = [self savedPasswordForSSID:preferredSSID];
-				if (!saved.length)
-					continue;
-				_password.stringValue = saved;
-			}
-			if (![self selectNetworkForSSID:preferredSSID security:savedSecurity])
-				continue;
-			NSLog(@"Ath10kConnectivity: [connection] auto-reconnect-start");
+	// A switch intent re-armed after a disconnect outranks automatic reconnect:
+	// the disconnect cancelled the in-flight scan, so run it once the fresh
+	// scan completes and the target reappears in the list.
+	if (_pendingSwitchSSID.length && !_disconnecting && (st.flags & 1024u)) {
+		NSData* target = _pendingSwitchSSID;
+		const auto targetSecurity = _pendingSwitchSecurity;
+		NSString* targetPassword = _pendingSwitchPassword;
+		NSData* fallbackRow = _pendingSwitchRow;
+		_pendingSwitchSSID = nil;
+		_pendingSwitchPassword = nil;
+		_pendingSwitchRow = nil;
+		const BOOL selected = [self selectNetworkForSSID:target security:targetSecurity];
+		if (!selected && fallbackRow) {
+			// The target dropped out of the fresh scan; retry from the row
+			// captured before the disconnect instead of losing the intent.
+			_pendingSwitchRow = fallbackRow;
+		}
+		if (selected || fallbackRow) {
 			_autoConnectAttempted = YES;
-			_statusHeading.stringValue = L(@"Reconnecting");
-			_status.stringValue = [NSString stringWithFormat:L(@"Reconnecting to %@, your highest-priority available saved network…"), SSIDDisplay(preferredSSID)];
+			_connectFromRecovery = NO;
+			_password.stringValue = targetPassword ?: @"";
+			_switchPreferredSSID = target;
+			_switchPreferredUntil = [NSDate dateWithTimeIntervalSinceNow:120.0];
+			_statusHeading.stringValue = L(@"Connecting");
+			_status.stringValue = [NSString stringWithFormat:L(@"Connecting to %@"), SSIDDisplay(target)];
 			[self updateMenuProgress:_status.stringValue];
+			[self rebuildStatusMenu];
 			[self connect:nil];
 			return;
 		}
+	}
+	if (!_manualDisconnect && !_autoConnectAttempted && (st.flags & 1024u) && _remember.state == NSControlStateValueOn)
+		[self connectBestSavedNetwork:YES];
+	[self updateMenuProgress:_status.stringValue];
+}
+// Choose the saved network with the best cached signal and start the connect.
+// Rows come from the most recent full scan, so this also runs straight after
+// an AP kick without waiting a fresh sweep (~14 s); a scan completes anyway if
+// every cached candidate fails. With exhaustedUI the no-candidate outcomes are
+// surfaced here (needs-attention hint, or the panel once every saved network
+// was tried); without it the caller decides its own fallback.
+- (BOOL)connectBestSavedNetwork:(BOOL)exhaustedUI {
+	if (_manualDisconnect || _autoConnectAttempted || _remember.state != NSControlStateValueOn)
+		return NO;
+	NSArray<NSData*>* profiles = [self savedNetworks];
+	// Connect to the saved network with the best signal, not the first by
+	// priority: after an AP kick any reachable saved network is acceptable.
+	// A recent intentional switch outranks signal strength for two minutes
+	// so a kick right after switching lands back on the requested network.
+	NSData* preferred = nil;
+	if (_switchPreferredSSID.length && [_switchPreferredUntil compare:NSDate.date] == NSOrderedDescending)
+		preferred = _switchPreferredSSID;
+	_switchPreferredSSID = nil;
+	NSData* bestSSID = nil, * bestRow = nil;
+	auto bestSecurity = AthApp::Unknown;
+	uint32_t bestSnr = 0;
+	BOOL nearby = NO;
+	for (NSData* preferredSSID in profiles) {
+		// A saved network whose connect already failed with a password-class
+		// error is skipped entirely: it must not count as nearby either, so
+		// exhausting every candidate opens the panel instead of looping.
+		if ([_autoConnectExcluded containsObject:preferredSSID])
+			continue;
+		const auto savedSecurity = [self savedSecurity:preferredSSID];
+		NSInteger index = [self rowIndexForSSID:preferredSSID security:savedSecurity];
+		if (index != NSNotFound)
+			nearby = YES;
+		if (!AthApp::usableSecurity(savedSecurity))
+			continue;
+		if (index == NSNotFound)
+			continue;
+		NSData* row = _rows[(NSUInteger)index];
+		if (!AthApp::matchesSavedSecurity(savedSecurity, AthApp::networkSecurity((const uint8_t*)row.bytes, row.length)))
+			continue;
+		const uint8_t* b = static_cast<const uint8_t*>(row.bytes);
+		if (!AthApp::channelSupported(b[40], _stationDFS) || (b[1] && !b[41]))
+			continue;
+		if (b[1] && ![self savedPasswordForSSID:preferredSSID].length)
+			continue;
+		AthApp::BSSView view;
+		const uint32_t snr = view.parse((const uint8_t*)row.bytes, row.length) ? view.snr : 0;
+		const uint32_t weight = [preferredSSID isEqualToData:preferred] ? UINT32_MAX : snr;
+		if (bestRow && weight <= bestSnr)
+			continue;
+		bestRow = row;
+		bestSSID = preferredSSID;
+		bestSecurity = savedSecurity;
+		bestSnr = weight;
+	}
+	if (bestRow) {
+		const uint8_t* b = static_cast<const uint8_t*>(bestRow.bytes);
+		if (b[1])
+			_password.stringValue = [self savedPasswordForSSID:bestSSID];
+		if (![self selectNetworkForSSID:bestSSID security:bestSecurity])
+			return NO;
+		const BOOL switchPreferred = bestSSID && [bestSSID isEqualToData:preferred] ? 1 : 0;
+		NSLog(@"Ath10kConnectivity: [connection] auto-reconnect-start snr=%u switch=%d", bestSnr == UINT32_MAX ? 0 : bestSnr, switchPreferred);
+		_autoConnectAttempted = YES;
+		_connectFromRecovery = YES;
+		_kickRecoveryPending = NO;
+		_statusHeading.stringValue = L(@"Reconnecting");
+		_status.stringValue = [NSString stringWithFormat:L(@"Reconnecting to %@, the saved network with the best signal…"), SSIDDisplay(bestSSID)];
+		[self updateMenuProgress:_status.stringValue];
+		[self connect:nil];
+		return YES;
+	}
+	if (exhaustedUI) {
 		if (nearby) {
+			_kickRecoveryPending = NO;
 			_statusHeading.stringValue = L(@"Saved network needs attention");
 			_status.stringValue = L(@"Confirm the saved network security by selecting and connecting manually. Automatic reconnect "
 									@"requires a matching security profile and available password.");
 		} else if (profiles.count) {
 			_statusHeading.stringValue = L(@"Waiting for saved network");
 			_status.stringValue = L(@"None of your saved networks is in range. Scan again to retry automatic reconnect.");
+			if (_kickRecoveryPending) {
+				// Everything saved was dropped or disappeared after the kick.
+				// Hand control back to the user with the panel open.
+				_kickRecoveryPending = NO;
+				_autoConnectAttempted = YES;
+				[self showWindow:nil];
+			}
 		}
 	}
-	[self updateMenuProgress:_status.stringValue];
+	return NO;
 }
 - (void)connect:(id)sender {
 	(void)sender;
+	// A user-acted entry (menu button click) supersedes any stale recovery
+	// attribution; automatic callers pass nil and set the flag themselves.
+	if (sender)
+		_connectFromRecovery = NO;
 	if (_wakeRecoveryPending)
 		return;
-	NSData* selectedData = _networks.selectedItem.representedObject;
-	if (![selectedData isKindOfClass:NSData.class] || [_rows indexOfObjectIdenticalTo:selectedData] == NSNotFound)
-		return;
+	NSData* selectedData = _pendingSwitchRow;
+	_pendingSwitchRow = nil;
+	if (!selectedData) {
+		selectedData = _networks.selectedItem.representedObject;
+		if (![selectedData isKindOfClass:NSData.class] || [_rows indexOfObjectIdenticalTo:selectedData] == NSNotFound)
+			return;
+	}
 	const uint8_t* b = (const uint8_t*)selectedData.bytes;
 	AthApp::BSSView view;
 	if (!view.parse(b, selectedData.length) || !b[0] || (view.flags & 2u))
@@ -2387,6 +2656,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_pendingSwitchSSID = [ssid copy];
 		_pendingSwitchSecurity = selectedSecurity;
 		_pendingSwitchPassword = [_password.stringValue copy];
+		// Keep the BSS row captured before the disconnect: the teardown cancels
+		// the in-flight scan, so reconnecting from this cached row avoids a full
+		// 10+ second scan before the switch can even start.
+		_pendingSwitchRow = selectedData;
 		if (!_disconnecting) {
 			[self disconnect:nil];
 			if (!_disconnecting) {
@@ -2420,6 +2693,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		return;
 	}
 	if (!(status.flags & 2)) {
+		NSLog(@"Ath10kConnectivity: [connection] connect-stalled scan-not-complete flags=0x%x", (unsigned)status.flags);
 		_statusHeading.stringValue = L(@"Still preparing");
 		_status.stringValue = L(@"The initial scan is not complete yet. Wait, then scan again.");
 		return;
@@ -2455,10 +2729,31 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	memcpy(q.data, b, q.length);
 	kern_return_t r = [self call:AthControl::Connect request:&q response:nullptr];
 	NSLog(@"Ath10kConnectivity: [connection] connect-request result=0x%x", (unsigned)r);
+	if (r == kIOReturnBusy) {
+		// The previous link teardown may still be running, or the driver worker
+		// briefly owns the work loop gate — both are transient and the retry
+		// path recovers them. The supplicant already holds the keys derived
+		// from the entered password, so keep the whole prepared state and
+		// re-issue Connect instead of dropping the attempt.
+		AthControl::Response busy{};
+		const BOOL busyFlags = ![self call:AthControl::Status request:nullptr response:&busy];
+		NSLog(@"Ath10kConnectivity: [connection] connect-busy flags=0x%x disconnect=%d", busyFlags ? (unsigned)busy.flags : 0u, busyFlags && (busy.flags & 64u) ? 1 : 0);
+		_pendingConnectRetryRequest = q;
+		_connectRetrySecurity = selectedSecurity;
+		_connectRetryActive = YES;
+		_connectRetryAttempts = 0;
+		_statusHeading.stringValue = L(@"Finishing the previous disconnect…");
+		_status.stringValue = [NSString stringWithFormat:L(@"Will connect to %@ automatically when the disconnect completes."), SSIDDisplay(_pendingSSID) ?: L(@"network")];
+		[self updateMenuProgress:_status.stringValue];
+		[self rebuildStatusMenu];
+		[self scheduleConnectRetry];
+		return;
+	}
 	if (r) {
 		_supplicant.reset();
 		AthControl::Response detail{};
 		kern_return_t query = [self call:AthControl::Status request:nullptr response:&detail];
+		NSLog(@"Ath10kConnectivity: [connection] connect-failed result=0x%x flags=0x%x stage=%u", (unsigned)r, query ? 0u : (unsigned)detail.flags, query ? 0u : (unsigned)detail.stage);
 		if (!query && strcmp(detail.error, "none")) {
 			NSString* reason = ErrorText(detail.error);
 			_status.stringValue = [NSString stringWithFormat:L(@"Could not start: %@ (0x%x). Reload or restart if the runtime has stopped."), reason.length ? reason : L(@"Unknown error"), r];
@@ -2483,6 +2778,88 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_session = YES;
 	_connectedSSID = _pendingSSID;
 	_connectedSecurity = selectedSecurity;
+	[self selectNetworkForSSID:_connectedSSID security:_connectedSecurity];
+	_statusHeading.stringValue = L(@"Connecting");
+	_status.stringValue = L(@"Associating with the selected network…");
+	[self updateMenuProgress:_status.stringValue];
+	[self rebuildStatusMenu];
+}
+- (void)scheduleConnectRetry {
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		[self checkConnectRetry];
+	});
+}
+- (void)checkConnectRetry {
+	if (!_connectRetryActive)
+		return;
+	if (_wakeRecoveryPending || _session || _disconnecting) {
+		_connectRetryActive = NO;
+		_supplicant.reset();
+		_pendingSSID = nil;
+		_passwordForSave = nil;
+		return;
+	}
+	AthControl::Response st{};
+	if ([self call:AthControl::Status request:nullptr response:&st]) {
+		[self scheduleConnectRetry];
+		return;
+	}
+	if (st.flags & 64u) {
+		if (++_connectRetryAttempts >= 60) {
+			_connectRetryActive = NO;
+			_supplicant.reset();
+			_pendingSSID = nil;
+			_passwordForSave = nil;
+			_statusHeading.stringValue = L(@"Could not connect yet");
+			_status.stringValue = L(@"The previous disconnect did not finish in time. Try connecting again.");
+			[self updateMenuProgress:_status.stringValue];
+			[self rebuildStatusMenu];
+			return;
+		}
+		[self scheduleConnectRetry];
+		return;
+	}
+	_connectRetryActive = NO;
+	if (!(st.flags & 1u)) {
+		_supplicant.reset();
+		_pendingSSID = nil;
+		_passwordForSave = nil;
+		[self fail:L(@"The driver stopped before the disconnect finished. Reload it or restart before connecting.")];
+		return;
+	}
+	if (!(st.flags & 1024u)) {
+		_supplicant.reset();
+		_pendingSSID = nil;
+		_passwordForSave = nil;
+		_statusHeading.stringValue = L(@"Wi-Fi unavailable");
+		_status.stringValue = L(@"Enable Wi-Fi and the network interface before scanning or connecting.");
+		[self updateMenuProgress:_status.stringValue];
+		[self rebuildStatusMenu];
+		return;
+	}
+	AthControl::Request q = _pendingConnectRetryRequest;
+	kern_return_t r = [self call:AthControl::Connect request:&q response:nullptr];
+	NSLog(@"Ath10kConnectivity: [connection] connect-retry result=0x%x", (unsigned)r);
+	if (r) {
+		_supplicant.reset();
+		_pendingSSID = nil;
+		_passwordForSave = nil;
+		_status.stringValue = [NSString stringWithFormat:L(@"Could not start (0x%x). Try connecting again."), r];
+		[self updateMenuProgress:_status.stringValue];
+		[self rebuildStatusMenu];
+		return;
+	}
+	_failed = NO;
+	_keysSubmitted = NO;
+	_m4Sent = NO;
+	_authorized = NO;
+	_pendingLength = 0;
+	[self clearRekeyState];
+	[self resetTrafficRate];
+	_manualDisconnect = NO;
+	_session = YES;
+	_connectedSSID = _pendingSSID;
+	_connectedSecurity = _connectRetrySecurity;
 	[self selectNetworkForSSID:_connectedSSID security:_connectedSecurity];
 	_statusHeading.stringValue = L(@"Connecting");
 	_status.stringValue = L(@"Associating with the selected network…");
@@ -2515,7 +2892,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 }
 - (void)tick:(NSTimer*)timer {
 	(void)timer;
-	BOOL animating = !_failed && (_waitingForDriver || _waitingForInitialScan || _scanInProgress || (_session && !_disconnecting && !_menuShowsConnected));
+	BOOL animating = !_failed && (_waitingForDriver || (_session && !_disconnecting && !_menuShowsConnected));
 	if (animating) {
 		++_statusIconCycle;
 		[self updateStatusIcon];
@@ -2526,6 +2903,15 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		return;
 	}
 	if (!_driver || _failed) {
+		// A failed or closed driver can never report scan completion, and this early
+		// return skips the scan timeouts below. Leaving the scan states armed would
+		// spin the Cancel button forever, so disarm them exactly once per cycle.
+		if (_scanInProgress || _scanCancelRequested || _waitingForInitialScan) {
+			_scanInProgress = NO;
+			_scanCancelRequested = NO;
+			_waitingForInitialScan = NO;
+			_refresh.title = L(@"Scan again");
+		}
 		[self updateScanSpinner];
 		[self updateStatusIcon];
 		return;
@@ -2616,6 +3002,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_passwordForSave = nil;
 		_pendingSwitchSSID = nil;
 		_pendingSwitchPassword = nil;
+		_pendingSwitchRow = nil;
 		_supplicant.reset();
 		AthSecurity::wipe(_pending, sizeof(_pending));
 		[self clearRekeyState];
@@ -2660,6 +3047,14 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			[self loadNetworks];
 			return;
 		}
+		// Beacons heard during the sweep merge into the driver's live cache.
+		// Surface new entries as they arrive instead of waiting for completion;
+		// the finished sweep still replaces the list wholesale.
+		if (status.count > _lastScanResultCount) {
+			_lastScanResultCount = status.count;
+			[self loadNetworksProgressive:YES];
+			return;
+		}
 		if (NSProcessInfo.processInfo.systemUptime - _scanStartedAt > 60) {
 			_scanInProgress = NO;
 			_refresh.enabled = YES;
@@ -2699,8 +3094,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		NSData* switchSSID = _pendingSwitchSSID;
 		const auto switchSecurity = _pendingSwitchSecurity;
 		NSString* switchPassword = _pendingSwitchPassword;
+		NSData* switchRow = _pendingSwitchRow;
 		_pendingSwitchSSID = nil;
 		_pendingSwitchPassword = nil;
+		_pendingSwitchRow = nil;
 		_session = NO;
 		_disconnecting = NO;
 		_secure = NO;
@@ -2720,8 +3117,21 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_status.stringValue = L(@"Select a network and connect again. You do not need to reload the driver.");
 		[self updateMenuProgress:_status.stringValue];
 		if (switchSSID.length) {
-			if ([self selectNetworkForSSID:switchSSID security:switchSecurity]) {
+			AthControl::Response st{};
+			const BOOL scanReady = ![self call:AthControl::Status request:nullptr response:&st] && (st.flags & 2u) && (st.flags & 1024u);
+			BOOL selected = scanReady && [self selectNetworkForSSID:switchSSID security:switchSecurity];
+			if (!selected && switchRow) {
+				// Fast path: the disconnect cancelled the in-flight scan, so
+				// connect from the row captured before the teardown instead of
+				// waiting for a fresh full scan to finish.
+				_pendingSwitchRow = switchRow;
+				selected = YES;
+			}
+			if (selected) {
+				NSLog(@"Ath10kConnectivity: [connection] switch-connect scan-ready=%d row-cached=%d", scanReady ? 1 : 0, (switchRow && !scanReady) ? 1 : 0);
 				_password.stringValue = switchPassword ?: @"";
+				_switchPreferredSSID = switchSSID;
+				_switchPreferredUntil = [NSDate dateWithTimeIntervalSinceNow:120.0];
 				_statusHeading.stringValue = L(@"Connecting");
 				_status.stringValue = [NSString stringWithFormat:L(@"Connecting to %@"), SSIDDisplay(switchSSID)];
 				[self updateMenuProgress:_status.stringValue];
@@ -2729,10 +3139,17 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 				[self connect:nil];
 				return;
 			}
-			_statusHeading.stringValue = L(@"No networks found");
-			_status.stringValue = L(@"The selected network is no longer in range. Scan again.");
+			// The disconnect cancels any in-flight scan, so the target may be
+			// missing from a stale list. Keep the switch intent; the next scan
+			// completion re-runs it before automatic reconnect (loadNetworks).
+			_pendingSwitchSSID = switchSSID;
+			_pendingSwitchSecurity = switchSecurity;
+			_pendingSwitchPassword = switchPassword;
+			_statusHeading.stringValue = L(@"Connecting");
+			_status.stringValue = [NSString stringWithFormat:L(@"Connecting to %@"), SSIDDisplay(switchSSID)];
 			[self updateMenuProgress:_status.stringValue];
 			[self rebuildStatusMenu];
+			[self refresh:nil];
 			return;
 		}
 		[self rebuildStatusMenu];
@@ -2743,21 +3160,15 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		return;
 	}
 	if (status.stage == 0 && !(status.flags & 64)) {
-		_session = NO;
-		_secure = NO;
-		_keysSubmitted = NO;
-		_m4Sent = NO;
-		_authorized = NO;
-		_disconnecting = NO;
-		_menuShowsConnected = NO;
-		_connectedSSID = nil;
+		NSLog(@"Ath10kConnectivity: [connection] connect-stage-failed stage=%u error=%s ap-kick=%d", status.stage, status.error, IsAPKickError(status.error) ? 1 : 0);
 		NSString* reason = status.error[0] && strcmp(status.error, "none") ? (ErrorText(status.error) ?: L(@"Unknown error")) : L(@"The driver ended this connection attempt before WPA2 key exchange began. Try the connection once more; if it repeats, collect the Ath10k diagnostics.");
-		[self fail:reason];
+		[self failConnection:reason ssid:_connectedSSID ?: _pendingSSID security:_connectedSecurity apKick:IsAPKickError(status.error)];
 		return;
 	}
 	if (status.stage == 11) {
+		NSLog(@"Ath10kConnectivity: [connection] connect-stage-failed stage=%u error=%s ap-kick=%d", status.stage, status.error, IsAPKickError(status.error) ? 1 : 0);
 		NSString* reason = status.error[0] && strcmp(status.error, "none") ? (ErrorText(status.error) ?: L(@"Unknown error")) : L(@"The access point rejected or timed out the connection.");
-		[self fail:reason];
+		[self failConnection:reason ssid:_connectedSSID ?: _pendingSSID security:_connectedSecurity apKick:IsAPKickError(status.error)];
 		return;
 	}
 	_disconnect.enabled = (status.flags & 128) && (status.flags & 4);
@@ -2776,7 +3187,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			auto result = _supplicant.receiveAt(rx.data, rx.length, securityNowMs);
 			if (result == AthSecurity::Supplicant<MacCrypto>::Fatal) {
 				NSString* reason = ErrorText(_supplicant.error);
-				[self fail:reason.length ? reason : L(@"Unknown error")];
+				[self failConnection:reason.length ? reason : L(@"Unknown error") ssid:_connectedSSID ?: _pendingSSID security:_connectedSecurity apKick:NO];
 				return;
 			}
 			if (result == AthSecurity::Supplicant<MacCrypto>::Keys) {
@@ -2811,7 +3222,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		// Bound a permanently Busy reply or failed hold release. Do not leave the
 		// controlled port's ordinary output stalled forever if firmware cannot drain.
 		if ((_pendingLength || _securityHold) && NSProcessInfo.processInfo.systemUptime - _pendingEAPOLSince >= 15.0) {
-			[self fail:L(@"WPA2 EAPOL response timed out while waiting for the adapter.")];
+			[self failConnection:L(@"WPA2 EAPOL response timed out while waiting for the adapter.") ssid:_connectedSSID ?: _pendingSSID security:_connectedSecurity apKick:NO];
 			return;
 		}
 		// Stop admitting ordinary TX before waiting for CE4 to drain. Otherwise
@@ -2856,7 +3267,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 				else if (_keysSubmitted)
 					_m4Sent = YES;
 			} else if (r != kIOReturnBusy && r != kIOReturnNotReady) {
-				[self fail:L(@"Failed to send the EAPOL response.")];
+				[self failConnection:L(@"Failed to send the EAPOL response.") ssid:_connectedSSID ?: _pendingSSID security:_connectedSecurity apKick:NO];
 				return;
 			}
 		}
@@ -2886,6 +3297,14 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			_signalDbm = INT32_MIN;
 			_lastSignalQueryAt = 0;
 			NSLog(@"Ath10kConnectivity: [connection] link-authorized");
+			_autoConnectExcluded = nil;
+			_connectFromRecovery = NO;
+			_kickCacheRetryDone = NO;
+			// The password-reentry prompt closes itself once the new password authorizes.
+			if (_promptPanelOpen) {
+				_promptPanelOpen = NO;
+				[_window orderOut:nil];
+			}
 		} else {
 			[self resetTrafficRate];
 			NSLog(@"Ath10kConnectivity: [connection] link-down");

@@ -112,6 +112,12 @@
 "The link is up. macOS is requesting network settings; keep this app open while you use the connection." = "链路已建立。macOS 正在请求网络设置；使用连接期间请保持此应用打开。";
 "Connected, but automatic reconnect could not save a password. You can enter it next time." = "已连接，但自动重连无法保存密码。下次可手动输入。";
 "Connected, but Keychain could not save the password. You can enter it next time." = "已连接，但 Keychain 无法保存密码。下次可手动输入。";
+"Finishing the previous disconnect…" = "正在完成上一次断开…";
+"Will connect to %@ automatically when the disconnect completes." = "断开完成后将自动连接 %@。";
+"Could not connect yet" = "暂时无法连接";
+"The previous disconnect did not finish in time. Try connecting again." = "上一次断开未及时完成，请重试连接。";
+"The driver stopped before the disconnect finished. Reload it or restart before connecting." = "断开完成前驱动已停止。请重新加载驱动或重启后再连接。";
+"Could not start (0x%x). Try connecting again." = "无法启动连接（0x%x）。请重试连接。";
 "Connect to a network" = "连接到网络";
 "Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported." = "实验性支持开放网络和采用 AES pairwise 的 WPA2-Personal；支持 TKIP 组密钥。";
 "Network" = "网络";
@@ -147,7 +153,7 @@
 "No networks found" = "未找到网络";
 "The scan finished without finding networks. Try scanning again." = "扫描完成但未找到网络。请重试扫描。";
 "Reconnecting" = "正在重连";
-"Reconnecting to %@, your highest-priority available saved network…" = "正在重新连接 %@，这是当前可用的最高优先级已保存网络…";
+"Reconnecting to %@, the saved network with the best signal…" = "正在重新连接信号最好的已保存网络 %@…";
 "Saved network needs attention" = "已保存网络需要处理";
 "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password." = "附近有一个已保存网络，但其密码不可用，或信道/安全类型不受支持。请选择其他网络或输入密码。";
 "Waiting for saved network" = "等待已保存网络";
@@ -263,3 +269,6 @@
 "Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting." = "Wi-Fi 已打开。扫描或连接前，还必须启用 macOS 网络接口。";
 
 "Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually." = "自动恢复已多次重启适配器仍未成功。请使用菜单栏中的 Retry Wi-Fi 手动重试；频繁重启会碎片化驱动内存。";
+
+"Password may have changed" = "密码可能已更改";
+"Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "无法使用保存的密码连接 %@。请输入新密码，然后点击连接。";

@@ -444,7 +444,7 @@ struct WMIRuntimeState {
 // Accept READY on the negotiated WMI endpoint and trailer-only reports on
 // endpoint 0 or WMI. Credits are committed only after the entire frame validates.
 inline const char *parseWMIInitResponse(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
-                                      HTCCreditState &credits, WMIInitState &out, WMIEchoState *echo=nullptr, WMIScanState *scan=nullptr, WMIBSSCache *bss=nullptr, bool allowVdevDelete=false, ConnectionState *connection=nullptr) {
+                                      HTCCreditState &credits, WMIInitState &out, WMIEchoState *echo=nullptr, WMIScanState *scan=nullptr, WMIBSSCache *bss=nullptr, bool allowVdevDelete=false, ConnectionState *connection=nullptr, WMIBSSCache *bssMerge=nullptr) {
     if (!f || bytes < 8 || bytes > kWMIRxBytes) return "wmi-init-rx-size";
     if (f[0] != 0 && f[0] != endpoint) return "wmi-init-rx-endpoint";
     if (f[1] & ~(kHTCTrailerPresent | kHTCMoreBlock)) return "wmi-init-rx-flags";
@@ -770,7 +770,13 @@ inline const char *parseWMIInitResponse(const UInt8 *f, UInt32 bytes, UInt8 endp
             connection->signalDbm=static_cast<int32_t>(mgmtSnr)-95;
     }
     if(scanEvent || mgmt || channelInfo)*scan=scanNext;
-    if(mgmt && bss)recordWMIBSS(*bss,mgmtData,mgmtLen,mgmtChannel,mgmtSnr,mgmtStatus);
+    if(mgmt && bss){
+        // Sweep list accumulates the heard beacons; the live cache merges the
+        // same frame in place so the visible list updates during the scan
+        // (existing entry refreshed, unknown entry appended, both re-sorted).
+        recordWMIBSS(*bss,mgmtData,mgmtLen,mgmtChannel,mgmtSnr,mgmtStatus);
+        if(bssMerge)recordWMIBSS(*bssMerge,mgmtData,mgmtLen,mgmtChannel,mgmtSnr,mgmtStatus);
+    }
     if (echoEvent && !rollbackEcho) echo->replyReceived=true;
     if (rollbackEcho) connection->rollback.echoPending=false;
     out.lastEventId=eventId;

@@ -26,9 +26,38 @@ defaults:
     shell: bash
 
 jobs:
+  host-regression:
+    # Gate every build and release on the host-side regression suites first.
+    # The macOS-native app_ssid checks stay in run-tests.sh's Darwin branch;
+    # the build job below covers that platform's compile checks.
+    name: Host regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CXX: clang++
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          clang++ --version
+          python3 --version
+
+      - name: Run full host regression suite
+        run: sh tests/run-tests.sh
+
+      - name: Run maintenance regression suite
+        run: sh tests/run-maintenance-tests.sh
+
   build:
     # Keep this job name stable; branch protection may require this check.
     name: Build x86_64 kext
+    needs: host-regression
     runs-on: macos-15-intel
     timeout-minutes: 30
     env:

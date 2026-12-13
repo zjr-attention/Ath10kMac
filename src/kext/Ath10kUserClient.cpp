@@ -247,17 +247,32 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
     self->_wmiScan.scanCountry[1]=requestedCountry[1];
     self->_wmiScan.scanCountryValid=true;
   }
-  self->_wmiScan.id=0xa000|((0x36+generation)&0xfff);Ath10k::resetInPlace(self->_wmiBSS);
+  self->_wmiScan.id=0xa000|((0x36+generation)&0xfff);
+  // The live cache keeps the previous scan's list visible while the sweep
+  // runs; heard beacons merge into it as they arrive. The pending list
+  // accumulates this sweep's results and replaces the live cache at
+  // completion, so a cancelled scan never wrecks the known BSS world.
+  Ath10k::resetInPlace(self->_wmiScanPending);
   if(keepConnected){
-    self->_wmiBSS.entries[0]=connectedBSS;
-    self->_wmiBSS.count=1;
+    self->_wmiScanPending.entries[0]=connectedBSS;
+    self->_wmiScanPending.count=1;
   }
   return kIOReturnSuccess;
  }
  if(r.operation==Connect){
    if(self->_wmiEvents.rfKill)return reject(kIOReturnNotReady,"connect-rfkill");
    if(self->_controlOwner || s.stage!=Ath10k::LinkStage::Disabled)return reject(kIOReturnExclusiveAccess,"connect-exclusive");
-   if(!self->_wmiScan.completed || self->_wmiScan.failed || self->_wmiScan.cancelRequested || !self->networkEnabled())return reject(kIOReturnNotReady,"connect-scan-not-ready");
+   if(self->_wmiScan.failed || !self->networkEnabled())return reject(kIOReturnNotReady,"connect-scan-not-ready");
+   if(!self->_wmiScan.completed || self->_wmiScan.cancelRequested){
+     // V8.23 priority preemption: the connect request interrupts an in-flight
+     // sweep immediately. The cancelled sweep discards the pending list and
+     // keeps the live cache (V8.20), so the re-issued Connect validates the
+     // target against the merged cache once the hardware is free. The app's
+     // busy-retry loop re-issues Connect; the stop-scan round trip (a few
+     // hundred ms) is the firmware-level minimum, not a full re-scan wait.
+     if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
+     return reject(kIOReturnBusy,"connect-scan-preempted");
+   }
    if(r.index>1 || r.length<9 || !r.data[0] || r.data[0]>32 || r.length!=8u+r.data[0] || r.data[1]>1 || (r.data[2]&1))return reject(kIOReturnBadArgument,"connect-argument");
   Ath10k::BSSSelection candidate{};Ath10k::initBSSSelection(candidate,s);
   candidate.regulatory=self->_regulatory;candidate.hiddenSSID=r.index==1;

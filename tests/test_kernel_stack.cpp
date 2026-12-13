@@ -28,13 +28,16 @@ static void *smallStack(void *){
         assert(device._networkLinkUp && device._wmiBSS.count==1 && device._connection.portAuthorized);
     }
     // Resetting a scan retains its documented defaults and advances generation.
+    // V8.20: scan start resets only the sweep-pending cache; the live BSS
+    // cache keeps its entries so the cached list survives every scan.
     for(unsigned i=0;i<40;++i){
         device._wmiScan.completed=true;request.index=0;
         assert(call(Scan)==0 && device._wmiScan.generation==i+1);
         assert(device._wmiScan.id==(0xa000u|((0x36u+i+1u)&0xfffu)));
-        assert(device._wmiBSS.count==0 && device._wmiBSS.lastReject==Ath10k::BSSRejectCount);
+        assert(device._wmiScanPending.count==0 && device._wmiScanPending.lastReject==Ath10k::BSSRejectCount);
+        assert(device._wmiBSS.count==1 && device._wmiBSS.entries[0].ssid[0]=='T');
         assert(device._networkLinkUp && device._connection.portAuthorized);
-        for(auto &b:device._wmiBSS.entries)assert(b.hidden && b.ratesValid && !b.rsnLength && !b.htPresent && !b.seen);
+        for(auto &b:device._wmiScanPending.entries)assert(b.hidden && b.ratesValid && !b.rsnLength && !b.htPresent && !b.seen);
     }
     // In-place default construction preserves every byte/default of the value
     // initialized cache and scan, without depending on an optimizer removing copies.
@@ -47,8 +50,12 @@ static void *smallStack(void *){
     auto &s=device._connection;s.disconnectCount=2;s.wmiSequence=15;s.httSequence=17;
     s.local[0]=2;s.local[5]=9;s.txPackets=50;s.rxBytes=1234;s.rxDropped=4;s.rxReasons[0]=4;
     memset(s.temporalKey,0x55,sizeof(s.temporalKey));memset(s.installedPair,0xaa,sizeof(s.installedPair));
+    // The failure cause must survive the teardown so the app's next Status
+    // poll can still classify an AP deauth that triggered the disconnect.
+    s.error="ap-disconnected";
     resetLink(s);
     assert(s.stage==Ath10k::LinkStage::Disabled && s.disconnectCount==3);
+    assert(s.error && !strcmp(s.error,"ap-disconnected"));
     assert(s.wmiSequence==15 && s.httSequence==17 && s.local[5]==9);
     assert(s.txPackets==50 && s.rxBytes==1234 && s.rxDropped==4 && s.rxReasons[0]==4);
     assert(s.width==20 && s.nss==1 && s.peerId==0xffff && s.vhtMap==0xffff);

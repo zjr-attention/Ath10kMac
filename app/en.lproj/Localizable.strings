@@ -112,6 +112,12 @@
 "The link is up. macOS is requesting network settings; keep this app open while you use the connection." = "The link is up. macOS is requesting network settings; keep this app open while you use the connection.";
 "Connected, but automatic reconnect could not save a password. You can enter it next time." = "Connected, but automatic reconnect could not save a password. You can enter it next time.";
 "Connected, but Keychain could not save the password. You can enter it next time." = "Connected, but Keychain could not save the password. You can enter it next time.";
+"Finishing the previous disconnect…" = "Finishing the previous disconnect…";
+"Will connect to %@ automatically when the disconnect completes." = "Will connect to %@ automatically when the disconnect completes.";
+"Could not connect yet" = "Could not connect yet";
+"The previous disconnect did not finish in time. Try connecting again." = "The previous disconnect did not finish in time. Try connecting again.";
+"The driver stopped before the disconnect finished. Reload it or restart before connecting." = "The driver stopped before the disconnect finished. Reload it or restart before connecting.";
+"Could not start (0x%x). Try connecting again." = "Could not start (0x%x). Try connecting again.";
 "Connect to a network" = "Connect to a network";
 "Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported." = "Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported.";
 "Network" = "Network";
@@ -147,7 +153,7 @@
 "No networks found" = "No networks found";
 "The scan finished without finding networks. Try scanning again." = "The scan finished without finding networks. Try scanning again.";
 "Reconnecting" = "Reconnecting";
-"Reconnecting to %@, your highest-priority available saved network…" = "Reconnecting to %@, your highest-priority available saved network…";
+"Reconnecting to %@, the saved network with the best signal…" = "Reconnecting to %@, the saved network with the best signal…";
 "Saved network needs attention" = "Saved network needs attention";
 "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password." = "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password.";
 "Waiting for saved network" = "Waiting for saved network";
@@ -263,3 +269,6 @@
 "Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting." = "Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting.";
 
 "Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually." = "Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually.";
+
+"Password may have changed" = "Password may have changed";
+"Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "Could not connect to %@ with the saved password. Enter the new password, then click Connect.";
