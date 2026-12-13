@@ -6,9 +6,11 @@
 
 ### 概述
 
-Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_64 Mac 与黑苹果（Hackintosh）系统上的 Qualcomm Atheros Wi-Fi 网卡。它是 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 的社区分支。
+高通Atheros QCA9377和QCA6174无线适配器的实验性本地macOS内核扩展（KEXT）。
 
-本分支记录并扩展了三星 NP800G5M-X06CN 上 QCA9377 网卡的支持。构建成功只代表代码编译通过，并不证明 Wi-Fi 在其它网卡版本、笔记本、macOS 版本或路由器上可用。
+Ath10kMac是一个实验性的macOS内核扩展（kext），面向 Intel x86_64 Mac 与黑苹果（Hackintosh）系统上的 Qualcomm Atheros Wi-Fi 网卡。它是 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 的社区分支。通过专用驱动程序和配套连接应用程序将不受支持的Qualcomm Atheros无线硬件引入macOS。
+
+本分支在三星 NP800G5M-X06CN设备上对QCA9377网卡进行了充分的测试。构建成功只代表代码编译通过，并不证明 Wi-Fi 在其它网卡版本、笔记本、macOS 版本或路由器上可用。
 
 ### 构建输出
 
@@ -248,9 +250,11 @@ MacKernelSDK 以 Git 子模块形式包含，并保留其上游项目提供的�
 
 ### Overview
 
-Ath10kMac is an experimental macOS kernel extension (kext) for Qualcomm Atheros Wi-Fi cards on Intel x86_64 Macs and Hackintosh systems. It is a community fork of [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac).
+Experimental Local macOS Kernel Extension (KEXT) for Qualcomm Atheros QCA9377 and QCA6174 Wireless Adapters
 
-This branch documents and extends support for the QCA9377 card in the Samsung NP800G5M-X06CN. A successful build only means the code compiles; it does not prove that Wi-Fi works on other card revisions, laptops, macOS versions, or routers.
+Ath10kMac is an experimental macOS kernel extension (kext) targeting Qualcomm Atheros Wi-Fi network cards on Intel x86_64 Macs and Hackintosh systems. It is a community fork of jonasw8/Ath10kMac, which brings unsupported Qualcomm Atheros wireless hardware to macOS through dedicated drivers and a supporting connectivity application.
+
+This fork has been fully tested on the QCA9377 network card installed in the Samsung NP800G5M-X06CN device. A successful build only indicates that the code has been compiled properly, and does not prove that Wi-Fi will work on other network card versions, laptops, macOS releases or routers.
 
 ### Build Outputs
 
