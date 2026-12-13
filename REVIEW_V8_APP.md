@@ -80,6 +80,12 @@ V8.3 期望 `V8.3-app`。
 
 ## 剩余功能顺序
 
+1. ~~**sudo 重载 kext（阻塞项）**~~ **已完成（2026-12-13）**：用户已部署并重启；IORegistry 取证确认新驱动在跑——`Ath10kWMIRuntimeLastStopReason="none"`、`Ath10kBSSUnsupportedDropped=0`（V8.30/32 新增属性存在）、`Ath10kDriverVersion="1.0.0"`、`Ath10kBuildTag="BootFix-B.3b"`、固件已启动（HTC ready、HTT 3.56）、`Ath10kWiFiEnabled=Yes`。当前加载路径非 /Library/Extensions（该目录无 Ath10kMac.kext）。剩余复测清单见第 2/3 项。
+2. **真机验收累积（重载后一并复测）**：V8.21–V8.29 全部行为——ap-kick 恢复、错误保留、抢占扫描、排除重试、手动弹面板、reason 15 分类、扫描稳态图标、面板授权自闭、缓存行立即重连（34s→~9s）；V8.30/32 重载后取证。
+3. **场景类遗留验收**（依赖特定 AP/环境）：#01 同名不同认证并存、#04 真实 rekey、#12 DFS AP、#21 STOP_SCAN 超时分支（固件异常场景）、#23 扫描覆盖度真机确认、R01–R07 待验证风险、App 真机功能验收清单。
+4. ~~**代码审查正式项 22/23（95.7%）**：唯一未修 #11 RX Reorder 预算~~ **已关闭（2026-12-13）**：#11 按用户决定不做预算优化改动（P3）；专项测试 `tests/test_reorder_011.cpp` + `tests/run-reorder-011.sh`（8 项断言块：128 上限/overflow/超时/DELBA/代际/换钥销毁路径/不变量，ASan/UBSan 通过，Python 92/92）锚定预算行为作为回归基线。正式项现为 23/23 关闭（含 #18 Workflow 已解决）。
+5. **工程/发布**：#18 Workflow 已解决（host-regression 门禁）；`run-review-fixes.sh` 未曾单次完整跑完（单项均通过）；真实发布包与文档验收待做；性能测试不再执行。
+
 1. V8.2 已由用户确认构建运行；V8.3 需重新原生构建并验收新 Wi-Fi 开关；~~28 Keychain 真实返回码与凭据持久化~~（已于 2026-12-12 目标 Mac 取证解决，返回码均为 errSecSuccess）；~~01 自动重连认证绑定~~（2026-12-12 本机验证：真实配置严格匹配、旧 Unknown 记录跳过、原生 app_wire/app_ssid 通过）；~~20/21 真机 STOP_SCAN~~（已取证：驱动 STOP 提交/消费/credit 归还完成，21:27 用户手动 Scan→Cancel 两次闭环；5000 ms 超时分支需固件异常场景，仍保留未验证）；~~18 Release Workflow~~（已解决：原仓库真实 Workflow 在位，新增 host-regression 门禁作业，release 经 build 传递依赖宿主回归套件；Python 全量 73/73）。
 2. 24 独立 Wi-Fi 开关已进入 V8.3 源码，待原生验收；25 PM 历史诊断持久化；26 Restart 失败和恢复耗时诊断；27 扫描诊断命名。
 3. Pairwise/Group Rekey，跨 AP 功率及失败事务性，DFS AP（有合适 AP 时），R01–R07 风险审查及功能回归。

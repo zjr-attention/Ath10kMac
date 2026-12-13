@@ -23,7 +23,6 @@ cat > "$app_dir/Contents/Info.plist" <<PLIST
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundleShortVersionString</key><string>${app_version}</string>
 <key>CFBundleVersion</key><string>${app_version}</string>
-<key>Ath10kAppBuildTag</key><string>V8.27-app</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSUIElement</key><true/>
 </dict></plist>

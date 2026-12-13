@@ -6,7 +6,9 @@
 #include "Ath10kPLL.hpp"
 #include "Ath10kHw.hpp"
 #include "Ath10kBMI.hpp"
-static void IOLog(const char *,...){}
+// Extracted production methods may contain ATH10K_LOG_RAW_AT; this header
+// resolves Ath10k::LogLevel and compiles the macros to no-ops on host.
+#include "Ath10kDebug.hpp"
 static UInt64 clockUs=0;
 static void IODelay(UInt32 n){clockUs+=n;}
 static void clock_get_uptime(uint64_t *t){*t=clockUs*1000;}

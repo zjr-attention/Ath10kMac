@@ -3,6 +3,9 @@
 #include <cstdint>
 #include "Ath10kPower.hpp"
 #include "Ath10kPMTrace.hpp"
+// Extracted production methods may contain ATH10K_LOG_RAW_AT; this header
+// resolves Ath10k::LogLevel and compiles the macros to no-ops on host.
+#include "Ath10kDebug.hpp"
 using IOReturn=int;using vm_size_t=unsigned long;
 constexpr int kIOReturnBadArgument=1,kIOReturnSuccess=0,kIOReturnNotReady=2,kIOReturnError=3;
 constexpr unsigned kIOMessageSystemWillSleep=1,kIOMessageSystemHasPoweredOn=2,kIOMessageSystemWillNotSleep=3,kIOMessageSystemCapabilityChange=4;
@@ -11,7 +14,6 @@ struct IOPMSystemCapabilityChangeParameters{uint32_t notifyRef=0,maxWaitForReply
 static UInt32 OSIncrementAtomic(volatile UInt32 *p){return (*p)++;}
 class Ath10kPCIDevice;using OSObject=Ath10kPCIDevice;using IOService=Ath10kPCIDevice;
 #define OSDynamicCast(type,p) (p)
-static void IOLog(const char *,...){}
 static bool OSCompareAndSwap(UInt32 old,UInt32 next,volatile UInt32 *address){
     if(*address!=old)return false;
     *address=next;return true;

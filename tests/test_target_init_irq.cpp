@@ -2,7 +2,9 @@
 #include <cstdio>
 #include <map>
 #include "Ath10kTarget.hpp"
-static void IOLog(const char *,...){}
+// Extracted production methods may contain ATH10K_LOG_RAW_AT; this header
+// resolves Ath10k::LogLevel and compiles the macros to no-ops on host.
+#include "Ath10kDebug.hpp"
 static unsigned elapsed=0;static void IOSleep(UInt32 ms){elapsed+=ms;}
 struct Registers {
     std::map<UInt32,UInt32> words;unsigned enables=0,clears=0;bool fail=false,ready=true,event=false,removed=false;

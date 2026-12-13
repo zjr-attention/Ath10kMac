@@ -20,6 +20,17 @@ class V8AppContract(unittest.TestCase):
         self.assertIn('networkDisplayName:', menu)
         self.assertIn('networkDisplayName:', load)
 
+    def test_menu_row_click_survives_auto_scan_row_refresh(self):
+        # V8.33 real-machine finding: the menu-open auto scan can finish while
+        # the status menu is still tracked; loadNetworks replaces the row
+        # objects and a click on a visible row must re-resolve by SSID and
+        # security instead of being silently dropped by pointer identity.
+        click = APP.split('-(void)selectNetworkFromMenu:(NSMenuItem*)sender{', 1)[1].split('-(void)showWindow:(id)sender{', 1)[0]
+        self.assertIn('[_rowsindexOfObjectIdenticalTo:data]==NSNotFound', click)
+        self.assertIn('constNSIntegerrow=[selfrowIndexForSSID:ssidsecurity:security];', click)
+        self.assertIn('data=_rows[(NSUInteger)row];', click)
+        self.assertIn('if(_networks.selectedItem.representedObject!=data)', click)
+
     def test_rates_opt_in_and_driver_specific(self):
         sample = APP.split('-(void)sampleTrafficRateForStatus:(constAthControl::Response&)status{', 1)[1].split('-(void)toggleTrafficRate:', 1)[0]
         self.assertIn('NSControlStateValueOn', sample)
@@ -43,18 +54,32 @@ class V8AppContract(unittest.TestCase):
         self.assertNotIn('Upload:', APP)
         self.assertNotIn('upload', APP.lower())
         self.assertIn('Show Wi-Fi download speed in menu bar', APP_RAW)
-        self.assertIn('V8.27-app', (ROOT / 'scripts/build-connectivity.sh').read_text())
+        script = (ROOT / 'scripts/build-connectivity.sh').read_text()
+        # 2026-12-13: build identification is the Info.plist version only; the
+        # temporary Ath10kAppBuildTag key is no longer generated.
+        self.assertNotIn('Ath10kAppBuildTag', script)
+        self.assertIn('<key>CFBundleShortVersionString</key>', script)
+        self.assertIn('<key>CFBundleVersion</key>', script)
         self.assertIn('%.1fK/s', APP_RAW)
-        self.assertIn('%.1fM/s', APP_RAW)
-        self.assertIn('%.1fG/s', APP_RAW)
+        self.assertIn('bytes<10000.0', APP)
+        self.assertIn('%.0fK/s', APP_RAW)
+        self.assertIn('%.2fM/s', APP_RAW)
+        self.assertIn('%.2fG/s', APP_RAW)
+        self.assertNotIn('%.1fM/s', APP_RAW)
+        self.assertNotIn('%.1fG/s', APP_RAW)
         self.assertNotIn('%.1fKB/s', APP)
         self.assertNotIn('%.1fMB/s', APP)
         self.assertNotIn('%.1fGB/s', APP)
         self.assertNotIn('%.0fB/s', APP)
-        formatter = APP.split('staticNSString*DownloadRateText(doublebytes){', 1)[1].split('//OnecompactlinebesidetheWi-Fiicon', 1)[0]
-        self.assertIn('bytes>=1000000000.0', formatter)
-        self.assertIn('bytes>=1000000.0', formatter)
+        formatter = APP.split('staticNSString*DownloadRateText(doublebytes){', 1)[1].split('//Thenativestatusbuttonretainsitsmenu', 1)[0]
+        # 2026-12-13 user-tuned display: sub-10K keeps one decimal, K above is
+        # integral, M/G use two decimals; thresholds unchanged, no B/s unit.
+        self.assertIn('bytes<10000.0', formatter)
+        self.assertIn('bytes<1000000.0', formatter)
+        self.assertIn('bytes<1000000000.0', formatter)
         self.assertIn('bytes/1000.0', formatter)
+        self.assertIn('bytes/1000000.0', formatter)
+        self.assertIn('bytes/1000000000.0', formatter)
 
     def test_single_line_download_template_and_sampler_ownership(self):
         render = APP.split('-(void)updateStatusIcon{', 1)[1].split('-(void)updateMenuProgress:', 1)[0]
@@ -442,7 +467,9 @@ class V8AppContract(unittest.TestCase):
         self.assertNotIn('_wifiStateMenuItem', APP)
         self.assertNotIn('EnableAth10kWi-Fi', APP)
         self.assertNotIn('_wifiEnabledButton', APP)
-        self.assertIn('V8.27-app', (ROOT / 'scripts/build-connectivity.sh').read_text())
+        script = (ROOT / 'scripts/build-connectivity.sh').read_text()
+        self.assertNotIn('Ath10kAppBuildTag', script)
+        self.assertIn('<key>CFBundleShortVersionString</key>', script)
 
     def test_wifi_toggle_row_matches_native_switch_reference_layout(self):
         view = APP.split('@implementationWiFiToggleMenuRowView', 1)[1].split('@end', 1)[0]

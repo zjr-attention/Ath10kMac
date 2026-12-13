@@ -73,11 +73,13 @@ static BOOL ReadTrafficCounter(io_service_t service, CFStringRef key, uint64_t* 
 	return ok;
 }
 static NSString* DownloadRateText(double bytes) {
-	if (bytes >= 1000000000.0)
-		return [NSString stringWithFormat:@"%.1fG/s", bytes / 1000000000.0];
-	if (bytes >= 1000000.0)
-		return [NSString stringWithFormat:@"%.1fM/s", bytes / 1000000.0];
-	return [NSString stringWithFormat:@"%.1fK/s", bytes / 1000.0];
+    if (bytes < 10000.0) {
+		return [NSString stringWithFormat:@"%.1fK/s", bytes / 1000.0];
+    }
+    if (bytes < 1000000.0) {
+        return [NSString stringWithFormat:@"%.0fK/s", bytes / 1000.0];
+    }
+	return [NSString stringWithFormat:@"%.1fM/s", bytes / 1000000.0];
 }
 
 // The native status button retains its menu, hit testing and template tint.
@@ -85,7 +87,7 @@ static NSImage* TrafficStatusImage(NSImage* wifi, NSString* down) {
 	NSFont* font = [NSFont monospacedDigitSystemFontOfSize:kTextFontSize weight:NSFontWeightRegular];
 	NSDictionary* attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : NSColor.blackColor};
 	NSString* text = down ?: DownloadRateText(0.0);
-	CGFloat textWidth = std::ceil(std::max([@"9.9 G/s" sizeWithAttributes:attrs].width, [text sizeWithAttributes:attrs].width));
+	CGFloat textWidth = std::ceil(std::max([@"8.8M/s" sizeWithAttributes:attrs].width, [text sizeWithAttributes:attrs].width));
 	CGFloat iconWidth = (wifi && wifi.size.width > 0) ? wifi.size.width : 14.0;
 	CGFloat iconHeight = (wifi && wifi.size.height > 0) ? wifi.size.height : 14.0;
 	const CGFloat gap = 4, height = 20;
@@ -1853,8 +1855,22 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 }
 - (void)selectNetworkFromMenu:(NSMenuItem*)sender {
 	NSData* data = sender.representedObject;
-	if (![data isKindOfClass:NSData.class] || [_rows indexOfObjectIdenticalTo:data] == NSNotFound)
+	if (![data isKindOfClass:NSData.class] || data.length < 44)
 		return;
+	if ([_rows indexOfObjectIdenticalTo:data] == NSNotFound) {
+		// The menu-open auto scan can finish while the status menu is still
+		// tracked; loadNetworks then replaces the row objects and the visible
+		// rows keep pointing at the stale instances. Re-resolve the clicked
+		// row by SSID and security against the current list instead of
+		// silently dropping the click; only a network that left the fresh
+		// scan stays unclickable.
+		NSData* ssid = [self ssidForRow:(const uint8_t*)data.bytes];
+		const auto security = AthApp::networkSecurity((const uint8_t*)data.bytes, data.length);
+		const NSInteger row = [self rowIndexForSSID:ssid security:security];
+		if (row == NSNotFound)
+			return;
+		data = _rows[(NSUInteger)row];
+	}
 	[self selectNetworkData:data];
 	if (_networks.selectedItem.representedObject != data)
 		return;
@@ -1971,7 +1987,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_signalDbm = INT32_MIN;
 	_wifiEnabled = YES;
 	_wifiNetworkAvailable = NO;
-	NSLog(@"Ath10kConnectivity: [connection] app-build=%@", NSBundle.mainBundle.infoDictionary[@"Ath10kAppBuildTag"] ?: @"unknown");
+	NSLog(@"Ath10kConnectivity: [connection] app-version=%@", NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"unknown");
 	NSFont* titleFont = [NSFont boldSystemFontOfSize:22];
 	NSFont* subtitleFont = [NSFont systemFontOfSize:kTextFontSize];
 	NSFont* footFont = [NSFont systemFontOfSize:kTextFontSize];

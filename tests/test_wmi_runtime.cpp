@@ -1,5 +1,8 @@
 #define ATH10K_WMI_RUNTIME_TEST
 #include "test_wmi_init.cpp"
+// V8.30 runtime-stop reason lives as a translation-unit global in
+// Ath10kPCIDevice.cpp; the extracted methods assign and publish it.
+const char *g_wmiRuntimeLastStopReason = "none";
 #include "wmi_runtime_methods.inc"
 
 static void live(InitDriver &d) {

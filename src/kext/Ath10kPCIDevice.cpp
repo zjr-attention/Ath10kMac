@@ -94,14 +94,13 @@ bool Ath10kPCIDevice::start(IOService *provider)
     if(auto *timeout=OSDynamicCast(OSNumber,getProperty("Ath10kBeaconTimeoutMs"))){
         const UInt32 value=timeout->unsigned32BitValue();_connection.beaconTimeoutMs=value>=10000 && value<=120000?value:30000;
     }
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.0 (BootFix-B.3b; deferred device initialization)\n");
-    setProperty("Ath10kBuildTag", "BootFix-B.3b");
-    setProperty("Ath10kPMInitialOnConfirmed",false);
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.0 (deferred device initialization)\n");
+        setProperty("Ath10kPMInitialOnConfirmed",false);
     setProperty("Ath10kPowerDriverRegistered",false);
     setProperty("Ath10kPowerDriverRegistrationResult",static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)),64);
     setProperty("Ath10kPowerInitialRequestResult",static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)),64);
     setProperty("Ath10kRuntimeArmingResult",static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)),64);
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: BootFix-B.3b start: super::start begin\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: super::start begin\n");
 
     _pmTraceLock=IOLockAlloc();
     setProperty("Ath10kPMTraceAvailable",_pmTraceLock!=nullptr);
@@ -112,7 +111,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
         return false;
     }
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: BootFix-B.3b start: super::start complete\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: super::start complete\n");
     _powerManaged = true; // The network superclass owns PMinit/joinPMtree.
     setProperty("Ath10kPMInitReturned",true);
     pmTraceSnapshot(Ath10k::PMTraceEvent::AfterSuperStart,provider);
@@ -153,7 +152,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     dumpPCIConfig();
     dumpPCICapabilities();
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: BootFix-B.3b start: BAR0 map begin\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: BAR0 map begin\n");
     if (!mapBAR0()) {
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: BAR0 mapping failed\n");
         cancelDeferredProbe();
@@ -163,7 +162,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
         return false;
     }
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: BootFix-B.3b start: BAR0 map complete\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: BAR0 map complete\n");
     _regs.attach(_bar0, _bar0Map->getLength());
     validateRegisterLayer();
     dumpHardwareCandidates();
@@ -174,9 +173,9 @@ bool Ath10kPCIDevice::start(IOService *provider)
     // runs on a normal-priority thread call so IOConfigThread can return and
     // macOS can finish booting while Wi-Fi initialization continues.
     ath10kSetRecoveryStatus(_pci, "probe-queued", "PCI setup complete; firmware probe is queued");
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: BootFix-B.3b start: registerService begin\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: start: registerService begin\n");
     registerService();
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: BootFix-B.3b start: registerService complete\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: start: registerService complete\n");
     thread_call_enter(_deferredProbeCall);
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred target probe queued; network becomes available after initialization\n");
     return true;
@@ -207,19 +206,19 @@ void Ath10kPCIDevice::runDeferredProbe()
     // on systems without an iommu-parent. IODMACommand::kMapped is still used
     // with the default/null mapper path, and all potentially double-buffered
     // memory is explicitly synchronized around DMA ownership changes.
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: BootFix-B.3b deferred: DMA mapper begin\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred: DMA mapper begin\n");
     if (prepareDeviceDMAMapper()) {
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: BootFix-B.3b deferred: DMA mapper complete\n");
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred: DMA mapper complete\n");
         if (powerIOBlocked()) {
             ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred CE allocation skipped: power event pending\n");
             ath10kSetRecoveryStatus(_pci, "probe-power-blocked", "Power event blocked CE allocation");
             return;
         }
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: BootFix-B.3b deferred: CE allocation begin\n");
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred: CE allocation begin\n");
         if (allocateCERings()) {
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: BootFix-B.3b deferred: CE allocation complete\n");
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred: CE allocation complete\n");
             const bool targetReady = probeTarget();
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: BootFix-B.3b deferred: target probe returned %s\n", targetReady ? "ready" : "failed");
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: deferred: target probe returned %s\n", targetReady ? "ready" : "failed");
             if (!targetReady)
                 probeFailure = "target-probe-failed";
             // A failed or blocked probe is not permission to allocate more

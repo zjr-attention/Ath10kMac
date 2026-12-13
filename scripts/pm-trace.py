@@ -12,7 +12,7 @@ NAMES = ('BeforeSuperStart AfterSuperStart BeforePMInit AfterPMInit AfterJoin '
          'BeforeNetworkAttach AfterNetworkAttach AfterRegisterRequest AfterInitialRequest InitialOnSample').split()
 SNAPSHOTS = {1, 2, 3, 4, 5, 8, 22, 23, 24, 25, 26}
 # Match only a standalone registry property, not nested class-count dictionaries.
-PROPERTY = re.compile(r'^\s*(?:\|\s*)*"(Ath10k(?:PM\w*|Power\w*|Recovery\w*|BuildTag|DMAQuarantine|WMIRuntimePrepared|WMIRuntimeActive|RuntimeArmingResult))"\s*=\s*(.*)$')
+PROPERTY = re.compile(r'^\s*(?:\|\s*)*"(Ath10k(?:PM\w*|Power\w*|Recovery\w*|DMAQuarantine|WMIRuntimePrepared|WMIRuntimeActive|RuntimeArmingResult))"\s*=\s*(.*)$')
 UNKNOWN_STATES = {'4294967295', '18446744073709551615', '-1'}
 ROOT_MESSAGES = {0xe0034100: 'kIOPMMessageClamshellStateChange',
                  0xe0034150: 'kIOPMMessageDriverAssertionsChanged',

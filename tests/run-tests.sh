@@ -80,7 +80,7 @@ done
     -DATH10K_PAYLOAD_CACHE=0 -I"$test_tmp_dir" -Isrc/kext tests/test_dma_policy.cpp -o "$test_tmp_dir/dma-uncached"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/dma-uncached"
 echo 'Uncached payload fallback passed (actual production DMA helper).'
-for target in regulatory wmi_reg_caps security_disconnect channel_switch dma_radio station_maintenance bmi_identity ap_maintenance linux_parity firmware_memory wmi_notifications runtime_power firmware_stats fix085 fix086 fix086_runtime rate_recovery reset_sequence; do
+for target in regulatory wmi_reg_caps security_disconnect channel_switch dma_radio station_maintenance bmi_identity ap_maintenance linux_parity firmware_memory wmi_notifications runtime_power firmware_stats fix085 fix086 fix086_runtime rate_recovery reset_sequence reorder_011; do
     "${CXX:-c++}" -std=c++17 -pthread "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
         -I"$test_tmp_dir" -Isrc/kext "tests/test_${target}.cpp" -o "$test_tmp_dir/$target"
     ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/$target"

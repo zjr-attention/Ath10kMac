@@ -1,9 +1,13 @@
 #include "Ath10kTarget.hpp"
+// The extracted wake_methods.inc contains ATH10K_LOG_RAW_AT calls; this
+// header resolves Ath10k::LogLevel and compiles the macros to no-ops on host.
+#include "Ath10kDebug.hpp"
 #include <cassert>
 #include <vector>
 #include <utility>
-static void IOLog(const char *,...){}
 static void IODelay(unsigned){}
+// IOLog is referenced by the KERNEL-only log expansion only; the host macros
+// route through Ath10k::logDiscard, so no local stub is needed.
 struct Registers {
     UInt32 rtc=Ath10k::kQca6174RegisterLayout.rtcStateValueOn;
     bool readOK=true,writeOK=true,failPoll=false,wakeOnWrite=true;

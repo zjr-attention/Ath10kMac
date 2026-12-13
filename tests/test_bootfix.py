@@ -20,9 +20,13 @@ class BootFixTests(unittest.TestCase):
         self.assertLess(body.index('if (powerIOBlocked())'), body.index('clearTargetProbeState();'))
         self.assertIn('return false;', body[:body.index('clearTargetProbeState();')])
 
-    def test_build_tag_is_visible_without_abi_version_change(self):
-        self.assertIn('setProperty("Ath10kBuildTag", "BootFix-B.3b")', SOURCE)
-        self.assertIn('start v1.0.0 (BootFix-B.3b;', SOURCE)
+    def test_build_identity_uses_version_not_tag(self):
+        # 2026-12-13 user decision: build identification relies on the
+        # Info.plist version (1.0.0); the temporary BootFix/BuildTag markers
+        # are no longer generated in any build output or registry property.
+        self.assertNotIn('Ath10kBuildTag', SOURCE)
+        self.assertNotIn('BootFix-B.3b', SOURCE)
+        self.assertIn('start v1.0.0', SOURCE)
 
     def test_pm_tree_and_registration_order(self):
         body = SOURCE.split('if (_wmiLive.prepared && _wmiWorkLoop && prerequisitesReady && !powerIOBlocked()) {', 1)[1].split('if (!_wmiLive.active && !powerIOBlocked())', 1)[0]

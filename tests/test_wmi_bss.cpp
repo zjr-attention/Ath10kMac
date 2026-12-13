@@ -141,7 +141,8 @@ int main(){
     // the version-only RSN fixture fails supportsWPA2, and an open frame
     // must not carry protected-network IEs either.
     auto unusable=beacon({'U'});
-    unusable.erase(unusable.begin()+46,unusable.begin()+64); // shrink RSN IE to {48,2,1,0}
+    unusable.erase(unusable.begin()+46,unusable.begin()+64); // drop 18 RSN suite bytes
+    unusable[43]=2; // and fix the RSN length byte: the IE is now {48,2,1,0}
     Ath10k::WMIBSSCache unsupported;
     Ath10k::recordWMIBSS(unsupported,unusable.data(),unusable.size(),1,1,0);
     assert(!unsupported.count && unsupported.unsupportedDropped==1 && unsupported.malformed==0);

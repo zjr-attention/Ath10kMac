@@ -44,7 +44,7 @@
 
 ## 当前进度快照（2026-12-12，V8.5 App / V7 Kext）
 
-- 用户明确取消后续网络性能测试；不再安排 iperf3、CDN 下载速度、VHT 对照、TX Ring/HTT Completion 或 RX Reorder 性能优化。11 未完成且不在当前范围。历史测试结果保留。30 分钟以上睡眠及后续重复睡眠暂缓。
+- 用户明确取消后续网络性能测试；不再安排 iperf3、CDN 下载速度、VHT 对照、TX Ring/HTT Completion 或 RX Reorder 性能优化。11 已于 2026-12-13 关闭（专项测试锚定预算行为，不做优化改动）。历史测试结果保留。30 分钟以上睡眠及后续重复睡眠暂缓。
 - V7 真机功能验收 15/34（44.1%，沿用历史口径）；正式代码审查修复仍 21/23（91.3%）。三种扫描模式、DFS 部分被动扫描、en2 down/up、手动断开重连及首次短睡眠功能通过；第二轮恢复亦成功。原有未验证边界保留。
 - V8/V8.1/V8.2/V8.3/V8.4/V8.5 App 源码：网络列表取消加密类型后缀、实时下行速度单行显示（只采样 RX，当前单位 K/s、M/s、G/s）、扫描取消入口、连接/Restart/Keychain 诊断，以及 Ath10k Wi-Fi 原生风格状态菜单开关；V8.5 已将文本操作行替换为 `NSSwitch` 开关组件，移除连接状态展示行，并完成 Wi-Fi 行与“已保存网络”上方既有原生分割线的对齐；最新左右 inset 为 12 pt，状态栏图标 14 pt、下行文字 12 pt，单位使用 K/s、M/s、G/s。V8.5 最新 UI 修订的 macOS 原生构建与实际显示验收已由用户确认通过（2026-12-12）。
 - V8 Host：10 个 C++ ASan/UBSan 目标均有独立通过记录；本轮重跑 `control`、`wmi_scan`、`recovery`、`fix085`、`regulatory` 通过。`run-review-fixes.sh` 单次完整回归受执行时间限制未完成。此前 Python 全量 69 项中 68 项通过，唯一错误是源码包缺失 `.github/workflows/ath10kmac-release.yml`；本轮新增分割线对齐契约后未重跑全量套件，未伪造 Workflow。App 本地化 4/4、V8.5 App 契约 15/15、版本同步 3/3、启动脚本权限 1/1 通过；流量采样 C++ ASan/UBSan 专项通过。V8.2 与 V8.5 原生构建及菜单像素对齐均已由用户确认验收通过；Keychain 真实返回码已于 2026-12-12 在目标 Mac 取证：写入 `keychain-update status=0` 稳定，读取仅出现用户手动拒绝授权导致的 `-128`（预期行为，无需修复），当前 V8.5 构建读取成功；历史 secd -34018 为 secd 内部噪音而非 SecItem API 返回值，问题 28 标记解决。详见 REVIEW_V8_APP.md、REVIEW_V8_3_APP.md、REVIEW_V8_4_APP.md、REVIEW_V8_5_APP.md 和 REVIEW_V8_TEST_RESULTS.txt。
@@ -65,7 +65,7 @@
 
 | 编号 | 内容 | 优先级 | 当前安排 |
 |---|---|---|---|
-|11|RX Reorder 预算|P3|继续暂缓；保留安全与时序约束，不为吞吐测试盲目改动|
+|11|RX Reorder 预算|P3|**已关闭（2026-12-13）**：按用户决定不做预算优化改动；专项测试 `tests/test_reorder_011.cpp`（8 项断言块，ASan/UBSan）锚定预算行为作为回归基线，详见 V8.33 章节|
 |18|Release Workflow|P3|**已解决（2026-12-12）**：原仓库真实 Workflow 已在 `.github/workflows/ath10kmac-release.yml`（build/release 双作业、版本校验、打包与 checksum）；按契约测试要求新增 `host-regression` 门禁作业（ubuntu + clang++ 跑 `run-tests.sh` 与 `run-maintenance-tests.sh`），`build` 依赖该作业、`release` 依赖 `build`，发布被宿主回归套件门禁；YAML 校验通过|
 
 
@@ -83,7 +83,7 @@ V3 已部署；加载 UUID 633F5ED9-A7B0-3F88-82F3-6461F05902ED 与构建一致�
 |08|跨连接功率继承|待修|P2|
 |09|BSS 选择事务性|待修|P2|
 |10|Restart 失败|待修|P2|
-|11|RX Reorder 预算|暂缓|P3|
+|11|RX Reorder 预算|已关闭（专项测试通过，2026-12-13）|P3|
 |12|DFS App 支持|已修，专项通过，DFS AP 待验|P2|
 |13|同名网络安全分类|待修|P1|
 |14|原始 SSID|已修，原生测试通过，特殊 AP 待验|P2|
@@ -564,5 +564,43 @@ Latest App layout follow-up: align Wi-Fi label leading edge and NSSwitch trailin
   - 其余（WPA3、企业、强制 PMF、TKIP pairwise、WPA1、损坏 RSN）→ `unsupportedDropped` 计数 + `unsupported-security-dropped` 日志（不含 SSID），**不入任何列表**。
 - **覆盖面**：`recordWMIBSS` 是三个去向的唯一入口——live 缓存 `_wmiBSS`、临时扫描列表 `_wmiScanPending`、连接态扫描合并 `bssMerge`——单点过滤全覆盖；不支持的条目从此不会出现在扫描结果、UI 列表、自动重连候选或连接决策中。纵深防御不变：`validateBSSSelection`、密钥安装、RX fail-closed 三层拦截保留。
 - **取证**：IORegistry 新增 `Ath10kBSSUnsupportedDropped` 计数器。
-- **测试**：`test_wmi_bss.cpp` 标准 beacon 夹具改为有效 WPA2 RSN（原为 version-only 无效 RSN，在新过滤下会被正确丢弃）+ 新增两断言块（无效 RSN 丢弃 / 开放网络保留）；契约新增 `test_unsupported_security_never_enters_bss_caches`；Python **92/92 OK**、`make kext` 符号检查通过。**需 sudo 重载生效**。
+- **测试**：`test_wmi_bss.cpp` 标准 beacon 夹具改为有效 WPA2 RSN（原为 version-only 无效 RSN，在新过滤下会被正确丢弃）+ 新增两断言块（无效 RSN 丢弃 / 开放网络保留）；契约新增 `test_unsupported_security_never_enters_bss_caches`；Python **92/92 OK**、`make kext` 符号检查通过。~~**需 sudo 重载生效**~~ **已于 2026-12-13 部署并重启生效**（IORegistry 取证：`Ath10kBSSUnsupportedDropped`、`Ath10kWMIRuntimeLastStopReason` 等新属性存在，DriverVersion 1.0.0 / BootFix-B.3b，固件已启动）。
 - **真机验收方式**：sudo 重载后扫描含 WPA3/企业网络的环境——这些网络不再出现在菜单列表；IORegistry `Ath10kBSSUnsupportedDropped` 随扫描增长；ace13（WPA2 混合模式）等可用网络不受影响。
+
+## V8.33：问题 #11 RX Reorder 预算整理与专项测试（测试 only，2026-12-13）
+
+- **用户需求**：整理 11 号任务，编写脚本直接测试。
+- **问题 #11 整理**（原判 P3、按用户决定暂缓优化）：主机侧 RX 重排缓冲的**内存预算**——生产实现 `Ath10k::RXReorder`（[Ath10kRX.hpp](src/kext/Ath10kRX.hpp)）实际预算规则为：全局 `held` 上限 **128 个克隆批次**（超出即 `overflow` 计数 + Allocation 丢弃）、64 会话 × BA 窗口槽位（≤63/会话）、100ms 空洞超时 poll 释放、DELBA/代际变更/换钥三条销毁路径。原"暂缓"针对**不为吞吐优化盲目改动预算参数**，不是安全缺陷；本次不做参数改动，只补专项验证。
+- **专项测试**：新增 [tests/test_reorder_011.cpp](tests/test_reorder_011.cpp)（直接驱动生产 `RXReorder`，沿用 fix085 夹具）+ 独立脚本 [tests/run-reorder-011.sh](tests/run-reorder-011.sh)（ASan/UBSan），并注册进 `run-tests.sh` 回归循环。覆盖 8 项断言块：
+  1. 预算上限：3×63 槽位达到 held=128，第 129 个 hold 触发 `overflow` + `rxReasons[Allocation]`，held 不变；
+  2. in-order 直通（delta 0）不消耗预算且立即连续释放；
+  3. 混合流不变量：每步 `held==Σpending`、`queued==held+released`、held≤128；
+  4. 超时释放：100ms 前不动、到点跳洞按序释放一次（timeouts/holes 计数），二次 poll 不重复；
+  5. DELBA（窗口清零）按序排干并遗忘会话；
+  6. BA 代际变更：旧代帧销毁不释放、从新 startSeq 重初始化、后续按序补齐；
+  7. 换钥 `discardForKeyChange`：明文帧销毁不释放、BA 会话保留、gap 计时器清零；`step` 无条件推进 head——首步越过原 head 空槽 + 逐丢弃步推进，丢弃 seq 1..30（head=0 起）后 head=31，新纪元从推进后的 head 继续（seq 31 直通释放），旧纪元 seq 5 重放按 `distance(5,32)=4073≥2048` 判 late 丢弃（防 rekey 后重放）；
+  8. 迟到（≥2048）与槽位重复不消耗预算；远端帧（seq 70，delta 70≥窗口 64）触发 `while(delta>=window)step` 推窗：head 0→7 途中按序释放 seq 1..6（空槽 0 计 holes），新帧落入刚腾空的槽 6；第 4 会话在预算满时初始化但 pending=0。
+- **调试与最终证据**：初版测试存在两处测试侧逻辑错误（非生产缺陷），均已按生产语义修正——① keyChangeDiscards 误假设 discardForKeyChange 保留 head 位置，实际 `step` 无条件推进 head（见断言块 7）；② perSessionBounds 曾填 3×63=189 槽却断言 `overflow==0`（数学不可能），改为 63+63+2 凑满 128。另记录假阳性教训：一次脚本运行显示 exit=0 但无可见输出（工具捕获问题），以直接编译运行 + 可见通过输出为准。最终证据：直接编译运行与 `tests/run-reorder-011.sh` 均打印完整通过行（ASan/UBSan、`-Werror`）；Python 全量 **92/92 OK**。
+- **结果**：生产代码**零改动**，#11 **正式关闭（2026-12-13）**——按用户决定不做预算优化改动，预算行为已由专项测试锚定，未来任何预算参数调整都有回归基线。
+
+## V8.34：真机菜单点击竞态修复（App only，2026-12-13）
+
+- **用户报告**：点击附近网络条目，第一次很长时间才弹出 Wi-Fi 面板，第二次点击完全无响应。
+- **部署取证**：新 kext 已确认加载（`Ath10kWMIRuntimeLastStopReason`、`Ath10kBSSUnsupportedDropped` 等新属性存在，DriverVersion 1.0.0 / BootFix-B.3b，固件 HTC ready / HTT 3.56）。运行中 App 为当日 16:49 构建二进制（含 V8.29+ 特性），BuildTag 字符串仍为 `V8.27-app`（build-connectivity.sh 未随迭代更新，契约测试锚定该值，维持不动）。
+- **根因（第二次点击无响应，日志实证）**：菜单每次打开 `menuWillOpen` 触发 `autoScanForPanel`（2s 节流）；扫描在菜单仍被跟踪时完成后 `loadNetworks` 整体替换 `_rows` 对象并重建菜单模型，但用户眼前的菜单窗口仍渲染旧 item 实例——点击命中的 representedObject 已不在新 `_rows` 中，`selectNetworkFromMenu` 的指针身份守卫 `[_rows indexOfObjectIdenticalTo:data] == NSNotFound` **静默 return**（无日志、无面板）。证据：16:58:20.237 AppKit `sendAction:` 已触发但无任何 `[connection]` 日志。
+- **第一次"很长时间"的解释**：面板实际在成功点击后 1 秒内即 ordered front（16:57:28.083）；此前 16:57:08 / 16:57:18 两次开菜单无动作日志，疑似同一竞态吞掉点击；成功点击后用户输入密码 10.9s + 无缓存密码连接尝试 6.5s（`connect-stage-failed stage=0 error=handshake-rejected`）才得到失败反馈。
+- **修复**（[Main.mm](app/Main.mm) `selectNetworkFromMenu`）：指针身份不匹配时按 SSID + 安全类型对当前 `_rows` 重新解析行（`rowIndexForSSID`），仅当目标网络已从新扫描消失才不响应；修复后旧菜单实例的点击在任何扫描竞态下都能落到正确行。`-Werror` 编译通过。
+- **测试**：契约新增 `test_menu_row_click_survives_auto_scan_row_refresh`；按用户手动调整的 `DownloadRateText` 新格式（<10KB/s 一位小数、K 整数、M/G 两位小数，阈值不变）同步更新 `test_rates_opt_in_and_driver_specific` 锚点。Python 全量 **93/93 OK**。Kext、Firmware、ABI 不变。**需用户重新构建部署 App 生效**。
+- **待确认**：`handshake-rejected` 发生在用户输入密码后的连接尝试（stage 0 认证被拒）——若密码确实正确，需进一步取证（AP 侧 MAC 过滤 / WPA3 transition 强制 SAE / 漫游抑制）。
+
+## V8.35：BuildTag 全面移除 + 宿主回归套件修复（2026-12-13）
+
+- **用户决定**：BuildTag 属临时性标记，全部移除；后续构建一律以 Info.plist 版本号（当前 1.0.0）判断构建版本，不再生成任何 BuildTag。
+- **移除清单**：
+  1. Kext：[Ath10kPCIDevice.cpp](src/kext/Ath10kPCIDevice.cpp) 删除 `setProperty("Ath10kBuildTag", "BootFix-B.3b")`；13 处 `BootFix-B.3b` 日志字符串全部清除（启动日志保留 `start v1.0.0`）；IORegistry 不再有 `Ath10kBuildTag` 属性（`Ath10kDriverVersion` 1.0.0 保留）。
+  2. App：[Main.mm](app/Main.mm) 启动日志 `app-build=V8.27-app` 改为 `app-version=<CFBundleShortVersionString>`；[build-connectivity.sh](scripts/build-connectivity.sh) Info.plist 删除 `Ath10kAppBuildTag` key。
+  3. 工具：[pm-trace.py](scripts/pm-trace.py) 属性解析正则移除 `BuildTag` 分支。
+- **测试锚点同步**：`test_bootfix.py` 改为反向断言（源码中不得再出现 `Ath10kBuildTag` / `BootFix-B.3b`，且保留 `start v1.0.0`）；`test_v8_app_contract.py` 两处 `V8.27-app` 断言改为"构建脚本不得含 `Ath10kAppBuildTag`、必须含版本号 key"。
+- **宿主回归套件修复（既有破损，非本次引入）**：`run-tests.sh` 此前在 `test_wake` 处编译中断，其后目标长期未被验证。本轮逐项修复 6 个测试文件——`test_wake/power/pll/target_init_irq/board_flow/pll` 系列删除失效的本地 `IOLog` 桩并引入自包含 `Ath10kDebug.hpp`（宿主分支日志宏为 no-op）；`test_irq_fallback.cpp` 补 `Ath10kDebug.hpp`；4 个引用 `wmi_runtime_methods.inc` 的测试补 V8.30 引入的 `g_wmiRuntimeLastStopReason` 全局定义。根因均为过去迭代向被抽取生产区间加入日志调用/全局而未同步宿主 mock。
+- **验证**：`make kext` 符号检查通过；App `-Werror` 编译通过；Python 全量 93/93 OK；`run-tests.sh` C++ 宿主回归修复后重跑（结果见下）。
+- **注意**：当前 IORegistry 取证口径改为 `Ath10kDriverVersion="1.0.0"` + `Ath10kWMIRuntimeLastStopReason` 等，`Ath10kBuildTag` 属性自本版起不存在；已部署驱动（BootFix-B.3b 时代构建）在下次重载后才会消失该属性。

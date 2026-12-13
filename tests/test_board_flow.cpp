@@ -13,6 +13,9 @@
 #include "Ath10kPower.hpp"
 #include "Ath10kPMTrace.hpp"
 #include "Ath10kPLL.hpp"
+// Extracted production methods may contain ATH10K_LOG_RAW_AT; this header
+// resolves Ath10k::LogLevel and compiles the macros to no-ops on host.
+#include "Ath10kDebug.hpp"
 #include <array>
 #include <vector>
 #include <cassert>
@@ -24,7 +27,6 @@
 
 using IOSimpleLock=int;
 [[maybe_unused]] static void IOSimpleLockFree(IOSimpleLock *p){delete p;}
-static void IOLog(const char *, ...) {}
 [[maybe_unused]] static void IOFree(void *p,size_t){free(p);}
 static void OSSynchronizeIO() {}
 static void IOSleep(unsigned) {}

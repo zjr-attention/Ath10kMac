@@ -6,7 +6,9 @@
 using UInt16=uint16_t;using UInt32=uint32_t;using SInt32=int32_t;using IOReturn=int;
 constexpr int kIOReturnSuccess=0,kIOInterruptTypePCIMessaged=0x10000;
 constexpr UInt16 kIOPCIConfigCommand=4,kMSIMessageControlOffset=2,kMSIControlEnable=1;
-static void IOLog(const char *,...){}
+// The extracted irq_prepare_methods.inc uses ATH10K_LOG_RAW_AT(Ath10k::LogLevel…);
+// this header compiles those macros to no-ops on host (UInt32 must exist first).
+#include "Ath10kDebug.hpp"
 class Ath10kPCIDevice;
 struct PCI {
     std::vector<int> sources{1,0x10000};std::map<UInt16,UInt16> config{{4,0x407},{0x52,0}};
