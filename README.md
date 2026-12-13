@@ -4,8 +4,6 @@
 
 ## 中文
 
-当前候选版：**V8.5 App / V7 Kext BootFix-B.3b**（1.0.0 / ABI 1）。V8.2 App 已由用户确认构建并运行成功；V8.5 将 Ath10k Wi-Fi 开关改为 AppKit 原生 `NSSwitch` 组件，单行显示 `Wi-Fi` 标签与右侧滑动开关，布局参照用户提供的 macOS Wi-Fi 开关截图。开关位于 Ath10k Connectivity 自己的状态栏菜单，不会注册为系统 Control Center 的原生 Wi-Fi 控件；底层仍调用现有 Ath10k `WiFiEnabled` ABI，不操作 macOS 的其他 Wi-Fi 接口。V8.5 的本地化、App 契约及版本同步测试已通过；状态菜单已移除“已连接到 …”独立状态行；Wi-Fi 开关行的标签左边缘与右侧开关外缘分别对齐到“已保存网络”上方既有的原生分割线两端，分割线本身不做自定义绘制或位置调整；macOS 原生构建和真实菜单交互仍待目标 Mac 验收。V7 真机已验证三种扫描模式、接口启停、手动重连及两轮睡眠后联网恢复。详见 [V8 功能更新与验收](REVIEW_V8_APP.md) 和 [V8.5 开关组件记录](REVIEW_V8_5_APP.md)。不再安排性能测试。
-
 ### 概述
 
 Ath10kMac 是一个实验性的 macOS 内核扩展（kext），面向 Intel x86_64 Mac 与黑苹果（Hackintosh）系统上的 Qualcomm Atheros Wi-Fi 网卡。它是 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 的社区分支。
@@ -88,8 +86,6 @@ sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
 使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，主动探测受监管条件限制，不满足时回退为被动扫描；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。菜单栏图标反映 Ath10k 无线电状态：启用时显示普通 Wi-Fi 图标（未关联时为空信号指示），关闭时显示 `wifi.slash`，驱动不可用时显示感叹号。
-
-V8：附近网络、已保存网络与设置页列表不再附加加密类型名称（保留锁形图标、实际认证校验和安全诊断；同名冲突使用信道及 BSSID 尾部区分）。设置页的“在菜单栏显示 Wi-Fi 实时下行速度”默认关闭、重启后保留偏好。V8.2 开启时仅在 Wi-Fi 图标右侧单行显示实时下行速度（后续 V8.5 已移除向下箭头），只读取 Ath10k RX 累计字节数，不显示或采样上传速度，也不生成额外网络流量；最小单位为 `K/s`，空闲时显示 `0.0 K/s`，较大值分别使用 `M/s`、`G/s`，不会降级为单独的 `B/s`。断开、重启或无有效样本显示 `—`。扫描进行中可点击“取消”，等待驱动确认结束，不使用部分扫描结果自动连接。V8.3 引入 Ath10k 独立 Wi-Fi 电源控制；V8.4 将操作入口移至状态栏菜单；V8.5 改为 AppKit `NSSwitch` 原生开关组件，左侧 `Wi-Fi` 标签、右侧滑动开关，开关状态由同一 PCI 设备的 `Ath10kWiFiEnabled` 属性同步；后续按用户反馈将开关行内间距收紧（行高 44→33 pt，初版水平边距及标签/开关间距 14→7 pt，后续左右边距最终调整为 12 pt）；随后按用户实际菜单截图移除“已连接到 …”状态行，并让左侧标签和右侧开关分别与“已保存网络”上方既有原生分割线的左右端点对齐；分割线本身保持原样。关闭时使用斜杠 Wi-Fi 图标并隐藏旧扫描列表；若 macOS 网络接口关闭，也隐藏缓存网络并提示启用系统接口。关闭 Ath10k Wi-Fi 时同时隐藏下行速率文字。底层仍使用已有 `WiFiEnabled` 操作，不修改 macOS 网络接口状态。
 
 ### 应用多语言支持
 
@@ -184,7 +180,7 @@ sudo dmesg | grep -i 'Ath10kMac' | tail -100
 
 部分系统不会把第三方 kext 的 `IOLog` 写入统一日志；如果 `dmesg` 有输出而 `log show` 没有，直接以 `dmesg` 为准。
 
-GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip。
+GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip；发布流程带宿主回归门禁（`tests/run-review-fixes.sh` 的 Python 与 C++ 测试未通过时 workflow 直接失败）。
 
 固件源目录按芯片/硬件版本组织：
 
@@ -249,8 +245,6 @@ MacKernelSDK 以 Git 子模块形式包含，并保留其上游项目提供的�
 本分支基于 [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) 以及项目已致谢的更广泛社区工作。组件许可、来源与详细致谢见源码文件与 firmware 目录。
 
 ## English
-
-Current candidate: **V8.5 App / V7 Kext BootFix-B.3b** (1.0.0 / ABI 1). The user confirmed that V8.2 built and ran successfully. V8.5 replaces the text-based Wi-Fi On/Off menu action with the native AppKit `NSSwitch` control: a single row with the Wi-Fi label on the left and a switch on the right, following the user-provided macOS Wi-Fi switch reference. It remains inside Ath10k Connectivity rather than registering as a native Control Center Wi-Fi control; Kext, Firmware and Control ABI remain unchanged. Localization, App contract and version-sync tests pass; the label's leading edge and switch's trailing edge are aligned to the corresponding ends of a dedicated divider; native macOS build and live menu interaction remain pending. V7 hardware evidence covers three scan modes, interface down/up, manual reconnect and two post-sleep network recoveries. See [V8 functional update](REVIEW_V8_APP.md) and [V8.5 switch implementation](REVIEW_V8_5_APP.md). No further performance benchmarks are planned.
 
 ### Overview
 
@@ -334,8 +328,6 @@ Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310`
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
 Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz; active probing is subject to regulatory constraints and falls back to passive scanning; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The status icon reflects the Ath10k radio state: normal Wi-Fi when enabled (with an empty signal indicator when not associated), `wifi.slash` when Ath10k Wi-Fi is off, and an exclamation mark when the driver is unavailable.
-
-V8 removes encryption-type suffixes from the nearby, saved and settings network lists; lock icons, authentication checks and security diagnostics remain. Duplicate SSIDs are distinguished by channel and BSSID suffix. The Wi-Fi settings checkbox **Show Wi-Fi download speed in menu bar** is off by default and persists. In V8.2, when enabled, it displays a single-line download rate beside the Wi-Fi icon (the arrow was removed in V8.5); upload speed is not displayed or sampled. The value is derived from Ath10k RX byte counters about once per second without generating traffic. The minimum unit is `K/s` (including idle `0.0 K/s`); larger values use `M/s` or `G/s`. Disconnected or invalid samples show `—`. An active App scan can be cancelled; the App waits for the driver terminal result and never auto-connects using cancelled scan results. V8.3 first added an independent Ath10k power control through the existing `WiFiEnabled` operation. V8.4 moved that control into the status menu; V8.5 replaces the text action with AppKit `NSSwitch`, showing a Wi-Fi label on the left and the native slider control on the right. The user then requested tighter row spacing; the row height was reduced from 44 to 33 pt, and its horizontal inset was subsequently refined to 12 pt. The label's leading edge and switch's trailing edge are aligned to the existing native separator above Saved Networks; the separator itself is unchanged. The Wi-Fi row horizontal inset was most recently adjusted to 12 pt. Its state is synchronized from `Ath10kWiFiEnabled` for the matching PCI device. A slash-style status icon is used when disabled. Cached network rows are hidden when the macOS interface is unavailable, and the download-rate suffix is hidden when Ath10k Wi-Fi is off. The switch controls only Ath10k and does not change macOS network-interface power.
 
 ### App Localization
 
@@ -430,7 +422,7 @@ sudo dmesg | grep -i 'Ath10kMac' | tail -100
 
 Some systems do not route third-party kext `IOLog` records into unified logging; if `dmesg` has output while `log show` does not, use `dmesg`.
 
-GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both.
+GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both. Releases are gated by the host regression suite (`tests/run-review-fixes.sh`): the workflow fails when its Python or C++ tests fail.
 
 Firmware source directories are organized by chip/hardware revision:
 
@@ -493,16 +485,3 @@ MacKernelSDK is included as a Git submodule and keeps the license provided by it
 ### Acknowledgements
 
 This fork is based on [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) and the broader community work the project already credits. See source files and the firmware directory for component licenses, provenance, and detailed acknowledgements.
-
-
-### Latest V8.5 status menu sizing
-
-- The Wi-Fi switch row uses a 12 pt horizontal inset on both sides; row height remains 33 pt, with the native `NSSwitch` size unchanged. The existing native separator above Saved Networks is not modified.
-- The menu-bar Wi-Fi SF Symbol is configured at 14 pt (reverted from 16 pt to better match the native macOS Wi-Fi glyph). The 12 pt monospaced download-rate text remains unchanged, with no downward arrow.
-- Download rate labels are now abbreviated as `K/s`, `M/s`, and `G/s`; decimal SI thresholds and RX-only sampling remain unchanged.
-
-### Latest V8.5 状态栏与菜单尺寸
-
-- Wi-Fi 开关行左右边距调整为 12 pt；行高仍为 33 pt，NSSwitch 原生尺寸不变。“已保存网络”上方既有原生分割线不做任何修改。
-- 状态栏 Wi-Fi SF Symbol 从 16 pt 调回 14 pt，以匹配 macOS 原生 Wi-Fi 图标的视觉大小；实时下行速度文字仍为 12 pt 等宽数字，不显示向下箭头。
-- 网速单位缩写为 `K/s`、`M/s`、`G/s`；十进制单位阈值及仅采样 RX 的逻辑保持不变。

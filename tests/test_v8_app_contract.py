@@ -63,23 +63,22 @@ class V8AppContract(unittest.TestCase):
         self.assertIn('%.1fK/s', APP_RAW)
         self.assertIn('bytes<10000.0', APP)
         self.assertIn('%.0fK/s', APP_RAW)
-        self.assertIn('%.2fM/s', APP_RAW)
-        self.assertIn('%.2fG/s', APP_RAW)
-        self.assertNotIn('%.1fM/s', APP_RAW)
-        self.assertNotIn('%.1fG/s', APP_RAW)
+        self.assertIn('%.1fM/s', APP_RAW)
+        self.assertNotIn('%.2fM/s', APP_RAW)
+        self.assertNotIn('G/s', APP_RAW)
         self.assertNotIn('%.1fKB/s', APP)
         self.assertNotIn('%.1fMB/s', APP)
         self.assertNotIn('%.1fGB/s', APP)
         self.assertNotIn('%.0fB/s', APP)
         formatter = APP.split('staticNSString*DownloadRateText(doublebytes){', 1)[1].split('//Thenativestatusbuttonretainsitsmenu', 1)[0]
         # 2026-12-13 user-tuned display: sub-10K keeps one decimal, K above is
-        # integral, M/G use two decimals; thresholds unchanged, no B/s unit.
+        # integral, M is the top tier with one decimal; thresholds unchanged,
+        # no B/s unit and no G tier.
         self.assertIn('bytes<10000.0', formatter)
         self.assertIn('bytes<1000000.0', formatter)
-        self.assertIn('bytes<1000000000.0', formatter)
         self.assertIn('bytes/1000.0', formatter)
         self.assertIn('bytes/1000000.0', formatter)
-        self.assertIn('bytes/1000000000.0', formatter)
+        self.assertNotIn('1000000000', formatter)
 
     def test_single_line_download_template_and_sampler_ownership(self):
         render = APP.split('-(void)updateStatusIcon{', 1)[1].split('-(void)updateMenuProgress:', 1)[0]
