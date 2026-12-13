@@ -24,15 +24,12 @@ static constexpr UInt32 kBootHIOptionBMICreditLimit = 0x00000002;
 
 inline bool bootHIOptionMatchesAfterDownload(UInt32 applied, UInt32 observed)
 {
-    return applied != 0xffffffffu && observed != 0xffffffffu &&
-        (observed == applied || observed == (applied | kBootHIOptionBMICreditLimit));
+    return applied != 0xffffffffu && observed != 0xffffffffu && (observed == applied || observed == (applied | kBootHIOptionBMICreditLimit));
 }
 
 inline bool isBootHIWord(UInt32 address)
 {
-    return address == kBootHIApp || address == kBootHIOption ||
-        address == kBootHISerial || address == kBootHISkipClock ||
-        address == kBootHIHostBE || address == kBootHIPCIId || address == kBootHIFWSwap;
+    return address == kBootHIApp || address == kBootHIOption || address == kBootHISerial || address == kBootHISkipClock || address == kBootHIHostBE || address == kBootHIPCIId || address == kBootHIFWSwap;
 }
 
 struct BootState {
@@ -71,9 +68,9 @@ struct BootState {
     UInt32 rxBytes = 0;
     UInt32 waitMs = 0;
     UInt32 fwIndicator = 0xffffffffu;
-    UInt8 prefix[32]{};
+    UInt8 prefix[32] {};
     UInt32 prefixBytes = 0;
-    HTCReadyInfo ready{};
+    HTCReadyInfo ready {};
     const char *status = "not-run";
     const char *parseError = "none";
 };

@@ -112,6 +112,12 @@
 "The link is up. macOS is requesting network settings; keep this app open while you use the connection." = "链路已建立。macOS 正在请求网络设置；使用连接期间请保持此应用打开。";
 "Connected, but automatic reconnect could not save a password. You can enter it next time." = "已连接，但自动重连无法保存密码。下次可手动输入。";
 "Connected, but Keychain could not save the password. You can enter it next time." = "已连接，但 Keychain 无法保存密码。下次可手动输入。";
+"Finishing the previous disconnect…" = "正在完成上一次断开…";
+"Will connect to %@ automatically when the disconnect completes." = "断开完成后将自动连接 %@。";
+"Could not connect yet" = "暂时无法连接";
+"The previous disconnect did not finish in time. Try connecting again." = "上一次断开未及时完成，请重试连接。";
+"The driver stopped before the disconnect finished. Reload it or restart before connecting." = "断开完成前驱动已停止。请重新加载驱动或重启后再连接。";
+"Could not start (0x%x). Try connecting again." = "无法启动连接（0x%x）。请重试连接。";
 "Connect to a network" = "连接到网络";
 "Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported." = "实验性支持开放网络和采用 AES pairwise 的 WPA2-Personal；支持 TKIP 组密钥。";
 "Network" = "网络";
@@ -147,7 +153,7 @@
 "No networks found" = "未找到网络";
 "The scan finished without finding networks. Try scanning again." = "扫描完成但未找到网络。请重试扫描。";
 "Reconnecting" = "正在重连";
-"Reconnecting to %@, your highest-priority available saved network…" = "正在重新连接 %@，这是当前可用的最高优先级已保存网络…";
+"Reconnecting to %@, the saved network with the best signal…" = "正在重新连接信号最好的已保存网络 %@…";
 "Saved network needs attention" = "已保存网络需要处理";
 "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password." = "附近有一个已保存网络，但其密码不可用，或信道/安全类型不受支持。请选择其他网络或输入密码。";
 "Waiting for saved network" = "等待已保存网络";
@@ -220,3 +226,49 @@
 "wpa2-handshake-timeout" = "WPA2 握手超时。";
 "management-response-timeout" = "管理帧响应超时。";
 "ap-power-constraint-forbids-tx" = "接入点功率限制禁止发送。";
+
+"Wake scan failed. Scan again to retry." = "唤醒后的扫描失败，请再次扫描重试。";
+
+// Review fixes: DFS capability and Keychain deletion results.
+"The driver has not enabled DFS association. Choose a non-DFS channel." = "驱动未启用 DFS 关联功能。请选择非 DFS 信道。";
+"Could not forget network" = "无法忘记网络";
+"Keychain could not delete the saved password (error %d). The saved network was retained. Please try again." = "钥匙串无法删除已保存的密码（错误 %d）。已保留该网络，请重试。";
+"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again." = "部分钥匙串密码无法删除，已保留对应网络。请逐个忘记网络，或重新开启并关闭自动重连后重试。";
+
+"Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "请手动选择并连接以确认已保存网络的安全类型。自动重连要求安全类型一致且密码可用。";
+
+"Security confirmation needed" = "需要确认安全类型";
+
+"Wi-Fi unavailable" = "Wi-Fi 不可用";
+"Enable Wi-Fi and the network interface before scanning or connecting." = "请先启用 Wi-Fi 和网络接口，再扫描或连接。";
+
+"Download: %@" = "下载：%@";
+"Show Wi-Fi download speed in menu bar" = "在菜单栏显示 Wi-Fi 实时下行速度";
+"Cancel" = "取消";
+"Stopping…" = "停止中…";
+"Could not cancel scan (0x%x). Wait for it to finish." = "无法取消扫描（0x%x），请等待扫描结束。";
+"Waiting for the driver to finish cancelling the scan…" = "正在等待驱动完成扫描取消…";
+"Scan cancelled. Scan again to find nearby networks." = "扫描已取消。再次扫描可查找附近网络。";
+"Scan cancelled" = "扫描已取消";
+"Wi-Fi control failed" = "Wi-Fi 开关操作失败";
+"Could not change the Ath10k Wi-Fi state (0x%x)." = "无法更改 Ath10k Wi-Fi 状态（0x%x）。";
+"Ath10k Wi-Fi disabled" = "Ath10k Wi-Fi 已关闭";
+"The Ath10k Wi-Fi control is off. Turn it on to scan or connect. The macOS network-interface state is unchanged." = "Ath10k Wi-Fi 控制已关闭。打开此开关后才能扫描或连接；macOS 网络接口状态不受影响。";
+"Ath10k Wi-Fi enabled" = "Ath10k Wi-Fi 已启用";
+"The Ath10k Wi-Fi control is on. The macOS network interface must also be enabled before scanning or connecting." = "Ath10k Wi-Fi 控制已启用。扫描或连接前，还必须启用 macOS 网络接口。";
+"Enable the macOS network interface before scanning or connecting." = "扫描或连接前，请先启用 macOS 网络接口。";
+"Wi-Fi: On" = "Wi-Fi：开";
+"Wi-Fi: Off" = "Wi-Fi：关";
+"Wi-Fi: Not Available" = "Wi-Fi：不可用";
+"Turn Wi-Fi Off" = "关闭 Wi-Fi";
+"Turn Wi-Fi On" = "打开 Wi-Fi";
+"Wi-Fi control unavailable" = "Wi-Fi 控制不可用";
+"Wi-Fi is Off" = "Wi-Fi 已关闭";
+"Turn Wi-Fi on to scan or connect." = "打开 Wi-Fi 后才能扫描或连接。";
+"Wi-Fi is off. Turn Wi-Fi on to scan or connect. The macOS network-interface state is unchanged." = "Wi-Fi 已关闭。打开 Wi-Fi 后才能扫描或连接；macOS 网络接口状态不受影响。";
+"Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting." = "Wi-Fi 已打开。扫描或连接前，还必须启用 macOS 网络接口。";
+
+"Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually." = "自动恢复已多次重启适配器仍未成功。请使用菜单栏中的 Retry Wi-Fi 手动重试；频繁重启会碎片化驱动内存。";
+
+"Password may have changed" = "密码可能已更改";
+"Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "无法使用保存的密码连接 %@。请输入新密码，然后点击连接。";

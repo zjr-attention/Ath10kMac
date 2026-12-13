@@ -15,10 +15,10 @@
 // the 32-bit constraint through a mapper or through internal buffering. The
 // caller therefore must explicitly synchronize CPU writes before device DMA
 // and device writes before CPU reads.
-class Ath10kDMABuffer
-{
+class Ath10kDMABuffer {
 public:
-    enum class Role { Ring, Payload };
+    enum class Role { Ring,
+                      Payload };
     bool allocate(UInt64 size, UInt64 alignment, IOMapper *mapper = nullptr, Role role = Role::Ring)
     {
         release();
@@ -46,8 +46,7 @@ public:
         const UInt64 physicalMask = 0xffffffffffffffffULL & ~(alignment - 1ULL);
         _descriptor = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
-            kIOMemoryPhysicallyContiguous | kIODirectionInOut |
-                (role == Role::Payload && ATH10K_PAYLOAD_CACHE ? kIOMapCopybackCache : kIOMapInhibitCache),
+            kIOMemoryPhysicallyContiguous | kIODirectionInOut | (role == Role::Payload && ATH10K_PAYLOAD_CACHE ? kIOMapCopybackCache : kIOMapInhibitCache),
             size,
             physicalMask);
 
@@ -93,11 +92,10 @@ public:
         UInt64 coveredBytes = 0;
         bool firstSegment = true;
         while (coveredBytes < size) {
-            IODMACommand::Segment64 segment{};
+            IODMACommand::Segment64 segment {};
             const UInt64 previousOffset = offset;
             UInt32 numSegments = 1;
-            const IOReturn segmentStatus =
-                _command->gen64IOVMSegments(&offset, &segment, &numSegments);
+            const IOReturn segmentStatus = _command->gen64IOVMSegments(&offset, &segment, &numSegments);
             if (segmentStatus != kIOReturnSuccess)
                 return fail("dma-segment-generation", segmentStatus);
             if (numSegments != 1)

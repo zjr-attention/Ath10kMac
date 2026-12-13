@@ -20,7 +20,7 @@ static constexpr UInt32 kCEDiagTransferLimit = 2048;
 
 // Linux ath10k pci.h diagnostic CE polling constants.
 static constexpr UInt32 kCEDiagAccessTimeoutUs = 10000;
-static constexpr UInt32 kCEDiagAccessWaitUs    = 50;
+static constexpr UInt32 kCEDiagAccessWaitUs = 50;
 
 // QCA6174/QCA9377 use the legacy 8-byte CE descriptor format.
 struct CEDescriptor32 {
@@ -37,42 +37,42 @@ inline UInt32 ceRingNext(UInt32 index, UInt32 entries)
 }
 
 // qcax_ce_regs offsets (relative to each CE base).
-static constexpr UInt32 kCESrcRingBaseLo    = 0x00000000;
-static constexpr UInt32 kCESrcRingSize      = 0x00000004;
-static constexpr UInt32 kCEDstRingBaseLo    = 0x00000008;
-static constexpr UInt32 kCEDstRingSize      = 0x0000000c;
-static constexpr UInt32 kCECtrl1            = 0x00000010;
-static constexpr UInt32 kCECommand          = 0x00000018;
-static constexpr UInt32 kCEHostIE           = 0x0000002c;
-static constexpr UInt32 kCEHostIS           = 0x00000030; // qcax W1C copy/watermark status
-static constexpr UInt32 kCEMiscIE           = 0x00000034;
-static constexpr UInt32 kCEMiscIS           = 0x00000038; // qcax W1C error status; diagnostic reads never clear it
-static constexpr UInt32 kCESrcWriteIndex    = 0x0000003c;
-static constexpr UInt32 kCEDstWriteIndex    = 0x00000040;
-static constexpr UInt32 kCECurrentSrcRead   = 0x00000044;
-static constexpr UInt32 kCECurrentDstRead   = 0x00000048;
-static constexpr UInt32 kCESrcWatermark     = 0x0000004c;
-static constexpr UInt32 kCEDstWatermark     = 0x00000050;
+static constexpr UInt32 kCESrcRingBaseLo = 0x00000000;
+static constexpr UInt32 kCESrcRingSize = 0x00000004;
+static constexpr UInt32 kCEDstRingBaseLo = 0x00000008;
+static constexpr UInt32 kCEDstRingSize = 0x0000000c;
+static constexpr UInt32 kCECtrl1 = 0x00000010;
+static constexpr UInt32 kCECommand = 0x00000018;
+static constexpr UInt32 kCEHostIE = 0x0000002c;
+static constexpr UInt32 kCEHostIS = 0x00000030; // qcax W1C copy/watermark status
+static constexpr UInt32 kCEMiscIE = 0x00000034;
+static constexpr UInt32 kCEMiscIS = 0x00000038; // qcax W1C error status; diagnostic reads never clear it
+static constexpr UInt32 kCESrcWriteIndex = 0x0000003c;
+static constexpr UInt32 kCEDstWriteIndex = 0x00000040;
+static constexpr UInt32 kCECurrentSrcRead = 0x00000044;
+static constexpr UInt32 kCECurrentDstRead = 0x00000048;
+static constexpr UInt32 kCESrcWatermark = 0x0000004c;
+static constexpr UInt32 kCEDstWatermark = 0x00000050;
 
 // qcax_ctrl1 fields.
-static constexpr UInt32 kCECtrl1DmaxMask        = 0x0000ffff;
+static constexpr UInt32 kCECtrl1DmaxMask = 0x0000ffff;
 static constexpr UInt32 kCECtrl1SrcByteSwapMask = 0x00010000;
 static constexpr UInt32 kCECtrl1DstByteSwapMask = 0x00020000;
-static constexpr UInt32 kCECtrl1SoftwareMask    = 0x0007ffff;
+static constexpr UInt32 kCECtrl1SoftwareMask = 0x0007ffff;
 
 // qcax interrupt-enable fields. Linux ath10k leaves CE7 alone because it is
 // polling-only; for the other CEs irq_disable clears these masks.
 static constexpr UInt32 kCEHostInterruptMask = 0x0000001f;
-static constexpr UInt32 kCEMiscErrorMask     = 0x000007e0;
+static constexpr UInt32 kCEMiscErrorMask = 0x000007e0;
 // On qcax the copy-complete bit is bit 0; bits 1..4 are watermark sources.
 // Linux enables only copy-complete for active send/receive callbacks and
 // keeps watermark interrupts disabled.
 static constexpr UInt32 kCEHostCopyCompleteMask = 0x00000001;
-static constexpr UInt32 kCEHostWatermarkMask    = 0x0000001e;
+static constexpr UInt32 kCEHostWatermarkMask = 0x0000001e;
 
 // qcax src/dst ring watermark fields: high mark in [15:0], low mark in [31:16].
 static constexpr UInt32 kCEWatermarkHighMask = 0x0000ffff;
-static constexpr UInt32 kCEWatermarkLowMask  = 0xffff0000;
+static constexpr UInt32 kCEWatermarkLowMask = 0xffff0000;
 
 struct CEHostConfig {
     UInt32 srcEntries;
@@ -86,14 +86,14 @@ struct CEHostConfig {
 // QCA6174/QCA9377 effective host configuration. Linux starts from
 // pci_host_ce_config_wlan[] and overrides CE5 to unused for both chips.
 static constexpr CEHostConfig kCEHostConfig[kCECount] = {
-    {16,                         256, 0,   false, false, "HTC control H2T"},
-    {0,                         2048, 512, false, false, "HTT+HTC T2H"},
-    {0,                         2048, 128, false, false, "WMI T2H"},
-    {32,                        2048, 0,   false, false, "WMI H2T"},
-    {kCEHTTH2TMsgSrcNEntries,    256, 0,   true,  false, "HTT H2T"},
-    {0,                            0, 0,   false, false, "unused on QCA6174/QCA9377"},
-    {0,                            0, 0,   false, false, "target autonomous"},
-    {2,          kCEDiagTransferLimit, 2, false, true,  "diagnostic window"},
+    { 16, 256, 0, false, false, "HTC control H2T" },
+    { 0, 2048, 512, false, false, "HTT+HTC T2H" },
+    { 0, 2048, 128, false, false, "WMI T2H" },
+    { 32, 2048, 0, false, false, "WMI H2T" },
+    { kCEHTTH2TMsgSrcNEntries, 256, 0, true, false, "HTT H2T" },
+    { 0, 0, 0, false, false, "unused on QCA6174/QCA9377" },
+    { 0, 0, 0, false, false, "target autonomous" },
+    { 2, kCEDiagTransferLimit, 2, false, true, "diagnostic window" },
 };
 
 struct CESnapshot {
@@ -128,7 +128,7 @@ inline bool readCESnapshot(const Ath10kRegisterIO &regs,
     if (ceId >= kCECount)
         return false;
 
-    out = CESnapshot{};
+    out = CESnapshot {};
     out.id = ceId;
     out.base = ceBaseAddress(ceId);
 

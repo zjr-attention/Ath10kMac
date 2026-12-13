@@ -13,6 +13,7 @@
 #include <kern/thread_call.h>
 #include "Ath10kPerformance.hpp"
 #include "Ath10kPower.hpp"
+#include "Ath10kPMTrace.hpp"
 #include <IOKit/IONotifier.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include "Ath10kHw.hpp"
@@ -32,13 +33,12 @@
 #include <IOKit/IOUserClient.h>
 #include "../shared/Ath10kControl.hpp"
 
-class Ath10kPCIDevice : public IOEthernetController
-{
-    OSDeclareDefaultStructors(Ath10kPCIDevice)
+class Ath10kPMProviderObserver;
+class Ath10kPCIDevice : public IOEthernetController {
+OSDeclareDefaultStructors(Ath10kPCIDevice)
 
-public:
-    IOReturn newUserClient(task_t,void *,UInt32,OSDictionary *,IOUserClient **) override;
-    IOReturn controlRequest(IOUserClient *,const AthControl::Request *,AthControl::Response *);
+    public : IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
+    IOReturn controlRequest(IOUserClient *, const AthControl::Request *, AthControl::Response *);
     void closeControl(IOUserClient *);
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
@@ -48,30 +48,62 @@ public:
     void systemWillShutdown(IOOptionBits specifier) override;
 
 private:
-    const Ath10kPayload::Profile &payload() const {
+    const Ath10kPayload::Profile &payload() const
+    {
         return Ath10kPayload::selectProfile(_vendorId, _deviceId, _subsystemVendorId,
-            _subsystemId, _selectedHw ? _selectedHw->chipRevision : 0xff);
+                                            _subsystemId, _selectedHw ? _selectedHw->chipRevision : 0xff);
     }
-    bool payloadMatchesTarget() const {
+    bool payloadMatchesTarget() const
+    {
         return payload().matchesTarget(_bmiTargetVersion, _bmiTargetType, _bmiTargetInfoLength);
     }
-    IOUserClient *_controlOwner=nullptr;
-    bool _reprobeRequested=false,_systemSuspended=false;
+    IOUserClient *_controlOwner = nullptr;
+    bool _reprobeRequested = false, _systemSuspended = false;
+    // Restart attempt/failure bookkeeping is serialized by the hardware gate.
+    UInt32 _restartTerminationFailures = 0;
     bool requestDeviceRestart();
-    Ath10k::PowerState _power{};
-    // Atomic: 0 active, 1 suspending/suspended, 2 awake but clean restart required.
-    volatile UInt32 _powerIOBlock=0;
-    IONotifier *_powerNotifier=nullptr;
+    static IOReturn controlRestartFailed(OSObject *, void *, void *, void *, void *);
+    friend class Ath10kPMProviderObserver;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOLock *_pmTraceLock = nullptr;
+    Ath10k::PMTrace _pmTrace {};
+    IONotifier *_pmGeneralNotifier = nullptr;
+    IOService *_pmProviderObserver = nullptr;
+    UInt64 _pmRuntimeSampleAt = 0;
+    bool _pmRuntimeSampleDone = false;
+    bool _pmRegistrationSubmitted = false;
+    // Accessed only under the hardware gate (or before registration).
+    bool _pmStopping = false, _pmTeardownSafe = false;
+    static bool pmPropertyPresent(IOService *);
+    bool pmReadyForRuntime();
+    bool pmCanQuiesce();
+    void quarantineRuntimeWithoutMMIO(const char *);
+    bool waitForInitialPower();
+    bool preparePowerTeardown();
+    static IOReturn controlPMTeardown(OSObject *, void *, void *, void *, void *);
+    void pmTraceEvent(Ath10k::PMTraceEvent, UInt32 a = 0, UInt32 b = 0, UInt32 c = 0);
+    void pmTracePublish(IOService *destination, bool previous);
+    void pmTraceSnapshot(Ath10k::PMTraceEvent, IOService *provider);
+    void pmTraceRuntimeSample(UInt64 tickMs);
+    void preparePMObservers();
+    void releasePMObservers();
+    static IOReturn generalPowerObserver(void *, void *, UInt32, IOService *, void *, vm_size_t);
+    Ath10k::PowerState _power {};
+    // Atomic: 0 active, 1 suspending/suspended, 2 awake but clean restart required,
+    // 3 failed transition (latched until a fresh driver instance).
+    volatile UInt32 _powerIOBlock = 0;
+    volatile UInt32 _powerRawNotifications = 0;
+    IONotifier *_powerNotifier = nullptr;
     bool preparePowerNotifications();
     void releasePowerNotifications();
     bool powerIOBlocked();
     bool powerRestartAllowed();
-    void requestPowerEvent(Ath10k::PowerEvent);
+    IOReturn requestPowerEvent(Ath10k::PowerEvent);
     void publishPowerState();
-    static IOReturn controlPowerState(OSObject *,void *,void *,void *,void *);
-    static IOReturn powerNotification(void *,void *,UInt32,IOService *,void *,vm_size_t);
+    static IOReturn controlPowerState(OSObject *, void *, void *, void *, void *);
+    static IOReturn powerNotification(void *, void *, UInt32, IOService *, void *, vm_size_t);
     void fillControlInfo(AthControl::Response &);
-    static IOReturn controlAction(OSObject *,void *,void *,void *,void *);
+    static IOReturn controlAction(OSObject *, void *, void *, void *, void *);
     bool configureInterface(IONetworkInterface *) override;
     const OSString *newModelString() const override;
     bool createWorkLoop() override;
@@ -84,31 +116,31 @@ private:
     IOReturn disable(IONetworkInterface *) override;
     IOReturn setPromiscuousMode(bool) override;
     IOReturn setMulticastMode(bool) override;
-    IOReturn setMulticastList(IOEthernetAddress *,UInt32) override;
-    static IOReturn multicastAction(OSObject *,void *,void *,void *,void *);
-    UInt32 outputPacket(mbuf_t,void *) override;
+    IOReturn setMulticastList(IOEthernetAddress *, UInt32) override;
+    static IOReturn multicastAction(OSObject *, void *, void *, void *, void *);
+    UInt32 outputPacket(mbuf_t, void *) override;
     bool prepareNetwork();
     bool prepareRXReserve();
     void pauseRXReserve();
     void releaseRXReserve();
     void refillRXReserve();
     mbuf_t takeRXPacket(UInt32);
-    static void rxReserveTimerFired(OSObject *,IOTimerEventSource *);
-    static IOReturn stopRXReserve(OSObject *,void *,void *,void *,void *);
+    static void rxReserveTimerFired(OSObject *, IOTimerEventSource *);
+    static IOReturn stopRXReserve(OSObject *, void *, void *, void *, void *);
     void flushNetworkRX();
-    bool _rxDeliveryBatch=false;
-    UInt32 _rxDeliveryQueued=0;
-    IOWorkLoop *_rxReserveWorkLoop=nullptr;
-    IOTimerEventSource *_rxReserveTimer=nullptr;
-    IOSimpleLock *_rxReserveLock=nullptr;
-    bool _rxReserveAdded=false;
-    mbuf_t _rxReserve[Ath10k::kRXReserveCapacity]{};
-    UInt32 _rxReserveCount=0;
-    Ath10k::PerformanceState _perf{};
-    bool _dataTXStalled=false;
+    bool _rxDeliveryBatch = false;
+    UInt32 _rxDeliveryQueued = 0;
+    IOWorkLoop *_rxReserveWorkLoop = nullptr;
+    IOTimerEventSource *_rxReserveTimer = nullptr;
+    IOSimpleLock *_rxReserveLock = nullptr;
+    bool _rxReserveAdded = false;
+    mbuf_t _rxReserve[Ath10k::kRXReserveCapacity] {};
+    UInt32 _rxReserveCount = 0;
+    Ath10k::PerformanceState _perf {};
+    bool _dataTXStalled = false;
     void networkLink(bool);
     void publishConnection();
-    void deliverNetworkRX(const UInt8 *,UInt8,UInt16,UInt16 indicatedLength=0,UInt32 availableBytes=2048);
+    void deliverNetworkRX(const UInt8 *, UInt8, UInt16, UInt16 indicatedLength = 0, UInt32 availableBytes = 2048, bool discardFlagSource = false);
     const char *serviceConnection(UInt64);
     const char *serviceDisconnect(UInt64);
     const char *serviceChannelSwitch(UInt64);
@@ -116,20 +148,24 @@ private:
     const char *serviceAPMaintenance(UInt64);
     const char *serviceStatsMaintenance(UInt64);
     const char *serviceDataTX(UInt64);
-    const char *submitDataPacket(const UInt8 *,UInt32,UInt64);
-    struct DataBuffers {Ath10kDMABuffer payload{},command{},fragments{};};
-    DataBuffers _dataBuffers[Ath10k::kDataTxSlots]{};
-    const char *submitNetworkCE(UInt32,Ath10kDMABuffer &,UInt32,UInt32 &);
-    const char *submitNetworkPacket(const UInt8 *,UInt32,bool,UInt64);
-    IOWorkLoop *_networkWorkLoop=nullptr;
-    IONetworkInterface *_networkInterface=nullptr;
-    bool _networkEnabled=false,_networkLinkUp=false;
-    Ath10k::ConnectionState _connection{};
-    Ath10k::WMIEchoState _connectionEcho{};
-    Ath10kDMABuffer _connectionCommand{},_packetBuffer{},_packetCommand{},_packetFragments{};
+    const char *submitDataPacket(const UInt8 *, UInt32, UInt64);
+    struct DataBuffers {
+        Ath10kDMABuffer payload {}, command {}, fragments {};
+    };
+    DataBuffers _dataBuffers[Ath10k::kDataTxSlots] {};
+    const char *submitNetworkCE(UInt32, Ath10kDMABuffer &, UInt32, UInt32 &);
+    const char *submitNetworkPacket(const UInt8 *, UInt32, bool, UInt64);
+    IOWorkLoop *_networkWorkLoop = nullptr;
+    IONetworkInterface *_networkInterface = nullptr;
+    bool _networkEnabled = false, _wifiEnabled = true, _networkLinkUp = false;
+    bool networkEnabled() const { return _networkEnabled && _wifiEnabled; }
+    void setNetworkEnabled(bool enabled, bool userIntent);
+    Ath10k::ConnectionState _connection {};
+    Ath10k::WMIEchoState _connectionEcho {};
+    Ath10kDMABuffer _connectionCommand {}, _packetBuffer {}, _packetCommand {}, _packetFragments {};
     bool identifyDevice();
     bool prepareDeviceDMAMapper();
-    bool stopDMAForRelease();
+    bool stopDMAForRelease(bool forceIsolation = false);
     void releaseDeviceDMAMapper();
     bool mapBAR0();
     void unmapBAR0();
@@ -160,24 +196,29 @@ private:
     bool runWMIInit();
     const char *serviceWMIEcho(UInt64 nowMs);
     const char *serviceWMIVdevCreate(UInt64 nowMs);
-    Ath10k::WMIVdevCreateState _wmiVdevCreate{};
+    Ath10k::WMIVdevCreateState _wmiVdevCreate {};
     const char *serviceWMIScanChannels(UInt64 nowMs);
-    Ath10k::WMIScanChannelsState _wmiScanChannels{};
-    Ath10k::RegulatoryPolicy _regulatory{};
-    Ath10k::WMIScanChannelsState _wmiRadio[5]{};
+    Ath10k::WMIScanChannelsState _wmiScanChannels {};
+    Ath10k::RegulatoryPolicy _regulatory {};
+    Ath10k::WMIScanChannelsState _wmiRadio[5] {};
     const char *serviceWMIRadio(UInt64 nowMs, UInt32 index);
     const char *serviceRxSetup(UInt64 nowMs);
     const char *sampleHTTRxPool();
     const char *serviceHTTRx();
     const char *serviceHTTRxOne(bool &);
-    Ath10k::RxSetupState _rxSetup{};
-    Ath10k::WMIEchoState _filterEcho{};
-    Ath10kDMABuffer _httRecycled[Ath10k::kHTTRxPosted]{};
-    Ath10kDMABuffer _httTxBuffer{},_httRxIndex{},_httRxRing{},_httRxPool{};
+    Ath10k::RxSetupState _rxSetup {};
+    Ath10k::WMIEchoState _filterEcho {};
+    Ath10kDMABuffer _httRecycled[Ath10k::kHTTRxPosted] {};
+    Ath10kDMABuffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool {};
     const char *serviceWMIScan(UInt64 nowMs);
-    Ath10k::WMIScanState _wmiScan{};
-    Ath10k::WMIBSSCache _wmiBSS{};
-    Ath10k::WMIEchoState _wmiEcho{};
+    Ath10k::WMIScanState _wmiScan {};
+    // Live cache: keeps the previous scan's list during a sweep (entries merge
+    // in as beacons arrive) and is replaced by the pending list on completion.
+    Ath10k::WMIBSSCache _wmiBSS {};
+    // Per-sweep accumulation list: every heard beacon lands here; a completed
+    // scan swaps it into _wmiBSS, a cancelled one just discards it.
+    Ath10k::WMIBSSCache _wmiScanPending {};
+    Ath10k::WMIEchoState _wmiEcho {};
     bool prepareWMIRuntime();
     const char *drainWMIRuntime();
     void endWMIRuntime(const char *reason);
@@ -187,43 +228,44 @@ private:
     const char *serviceRuntime();
     const char *startRuntimeWorkerIRQ();
     void stopRuntimeWorkerIRQ();
+    bool runtimeIRQMaskFailure();
     bool maskRuntimeWorkerIRQ();
     bool unmaskRuntimeWorkerIRQ();
     bool maskRuntimeWorkerIRQLocked();
     bool unmaskRuntimeWorkerIRQLocked();
-    IOSimpleLock *_runtimeIRQLock=nullptr;
-    UInt32 _runtimeIRQUnmaskStep=0,_runtimeIRQUnmaskEnableValue=0;
-    static bool runtimeIRQFilter(OSObject *,IOFilterInterruptEventSource *);
-    static void runtimeIRQAction(OSObject *,IOInterruptEventSource *,int);
+    IOSimpleLock *_runtimeIRQLock = nullptr;
+    UInt32 _runtimeIRQUnmaskStep = 0, _runtimeIRQUnmaskEnableValue = 0;
+    static bool runtimeIRQFilter(OSObject *, IOFilterInterruptEventSource *);
+    static void runtimeIRQAction(OSObject *, IOInterruptEventSource *, int);
     bool prepareRuntimePower();
     bool finishRuntimePower();
-    const char *idleRuntimePower(bool pending,bool &asleep);
-    static bool runtimeMMIOBegin(void *,UInt32,UInt64 &);
-    static void runtimeMMIOEnd(void *,UInt32,UInt64);
+    const char *idleRuntimePower(bool pending, bool &asleep);
+    static bool runtimeMMIOBegin(void *, UInt32, UInt64 &);
+    static void runtimeMMIOEnd(void *, UInt32, UInt64);
     bool runtimeASPM(bool enabled);
     void publishRuntimePower();
-    IOSimpleLock *_runtimeWakeLock=nullptr;
-    Ath10k::RuntimePowerState _runtimePower{};
-    bool _runtimePowerCleanup=false,_runtimeASPM=false;
-    IOFilterInterruptEventSource *_runtimeIRQ=nullptr;
-    bool _runtimeIRQAdded=false;
-    volatile bool _runtimeIRQArmed=false,_runtimeIRQMaskFailed=false;
-    bool _runtimeIRQDeferred=false;
-    UInt64 _nextRxDoneRetryMs=0;
-    UInt32 _lastMaintenanceRxPackets=0,_lastMaintenanceTxPackets=0;
-    UInt32 _runtimeIRQWorkers=0,_runtimeIRQReschedules=0;
+    IOSimpleLock *_runtimeWakeLock = nullptr;
+    Ath10k::RuntimePowerState _runtimePower {};
+    bool _runtimePowerCleanup = false, _runtimeASPM = false;
+    IOFilterInterruptEventSource *_runtimeIRQ = nullptr;
+    bool _runtimeIRQAdded = false;
+    volatile bool _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false;
+    bool _runtimeIRQDeferred = false;
+    UInt64 _nextRxDoneRetryMs = 0;
+    UInt32 _lastMaintenanceRxPackets = 0, _lastMaintenanceTxPackets = 0;
+    UInt32 _runtimeIRQWorkers = 0, _runtimeIRQReschedules = 0;
     static IOReturn controlWMIRuntime(OSObject *owner, void *reason, void *, void *, void *);
     IOWorkLoop *_wmiWorkLoop = nullptr;
     IOTimerEventSource *_wmiTimer = nullptr;
     bool _wmiTimerAdded = false, _powerManaged = false;
-    Ath10k::WMIRuntimeState _wmiLive{};
-    Ath10k::WMIInitState _wmiEvents{};
+    Ath10k::WMIRuntimeState _wmiLive {};
+    Ath10k::WMIInitState _wmiEvents {};
 
     bool probeTarget();
     static void deferredProbeCall(thread_call_param_t, thread_call_param_t);
     void runDeferredProbe();
     void cancelDeferredProbe();
-    thread_call_t _deferredProbeCall=nullptr;
+    thread_call_t _deferredProbeCall = nullptr;
     bool wakeTarget(bool &assertedWake);
     void releaseTargetWake(bool assertedWake);
     bool coldResetTarget();
@@ -253,13 +295,13 @@ private:
     bool runCE7DiagnosticReadTest();
     bool runCE7InitConfigPersistentTest();
     bool wakeTargetCPUForBMI();
-    void captureBMIROMEvidence(bool beforeSubmit=false);
+    void captureBMIROMEvidence(bool beforeSubmit = false);
     bool runBMIGetTargetInfoTest();
-    bool bmiReadSOCRegister(UInt32,UInt32 &);
-    bool bmiWriteSOCRegister(UInt32,UInt32);
-    bool bmiWritePLLWord(UInt32,UInt32);
+    bool bmiReadSOCRegister(UInt32, UInt32 &);
+    bool bmiWriteSOCRegister(UInt32, UInt32);
+    bool bmiWritePLLWord(UInt32, UInt32);
     bool configureTargetPLL();
-    Ath10k::PLLState _pll{};
+    Ath10k::PLLState _pll {};
     bool bmiReadMemory(UInt32 targetAddress, void *outData, UInt32 length);
     bool bmiSendOnly(const void *request, UInt32 requestLength);
     bool bmiWriteMemory(UInt32 targetAddress, const void *data, UInt32 length);
@@ -303,12 +345,12 @@ private:
     void finishNetworkRX();
     void releaseRXBatch(Ath10k::RXBatch &batch);
     void serviceRXReorder(UInt64 nowMs);
-    Ath10k::RXBatch _rxBatch{};
-    Ath10k::RXReorder _rxReorder{};
-    Ath10k::RXDefrag _rxDefrag{};
-    UInt8 _rxAssembly[Ath10k::kRXAssemblyBytes]{};
-    UInt8 _rxNormalized[Ath10k::kRXAssemblyBytes]{};
-    const UInt8 *_rxServiceData[256]{};
+    Ath10k::RXBatch _rxBatch {};
+    Ath10k::RXReorder _rxReorder {};
+    Ath10k::RXDefrag _rxDefrag {};
+    UInt8 _rxAssembly[Ath10k::kRXAssemblyBytes] {};
+    UInt8 _rxNormalized[Ath10k::kRXAssemblyBytes] {};
+    const UInt8 *_rxServiceData[256] {};
     const char *chipName() const;
 
     IOPCIDevice *_pci = nullptr;
@@ -328,12 +370,12 @@ private:
     UInt16 _subsystemVendorId = 0;
     UInt16 _subsystemId = 0;
     UInt16 _originalCommand = 0;
-    UInt8  _revisionId = 0;
-    UInt8  _classCode = 0;
-    UInt8  _subclass = 0;
-    UInt8  _progIf = 0;
-    UInt8  _interruptLine = 0;
-    UInt8  _interruptPin = 0;
+    UInt8 _revisionId = 0;
+    UInt8 _classCode = 0;
+    UInt8 _subclass = 0;
+    UInt8 _progIf = 0;
+    UInt8 _interruptLine = 0;
+    UInt8 _interruptPin = 0;
 
     bool _hasPM = false;
     bool _hasMSI = false;
@@ -359,8 +401,8 @@ private:
     bool _irqRegistered = false;
     bool _irqEnabled = false;
     bool _irqMessaged = false;
-    bool _intxConfigChanged=false;
-    UInt16 _intxCommandBefore=0,_intxMSIBefore=0;
+    bool _intxConfigChanged = false;
+    UInt16 _intxCommandBefore = 0, _intxMSIBefore = 0;
     SInt32 _irqIndex = -1;
     UInt32 _irqType = 0;
     volatile UInt32 _irqObservedCount = 0;
@@ -420,8 +462,8 @@ private:
     UInt32 _postWarmChipId = 0xffffffffu;
     UInt8 _postWarmChipRevision = 0xffu;
 
-    Ath10k::CESnapshot _ceSnapshots[Ath10k::kCECount]{};
-    Ath10k::CESnapshot _ceBaselineSnapshots[Ath10k::kCECount]{};
+    Ath10k::CESnapshot _ceSnapshots[Ath10k::kCECount] {};
+    Ath10k::CESnapshot _ceBaselineSnapshots[Ath10k::kCECount] {};
     bool _ceInspectionAttempted = false;
     bool _ceInspectionSucceeded = false;
     UInt32 _ceValidCount = 0;
@@ -518,11 +560,11 @@ private:
     Ath10kDMABuffer _htcReadyBuffer;
     Ath10kDMABuffer _htcControlBuffer;
     Ath10kDMABuffer _wmiRxBuffer;
-    Ath10k::WMIBootstrapState _wmi{};
-    Ath10k::WMIInitState _wmiInit{};
+    Ath10k::WMIBootstrapState _wmi {};
+    Ath10k::WMIInitState _wmiInit {};
     Ath10kDMABuffer _wmiHostMemory[Ath10k::kWMIHostMemoryMax];
     Ath10kDMABuffer _wmiTxBuffer;
-    Ath10k::BootState _boot{};
+    Ath10k::BootState _boot {};
 
     // Phase 3 step 2: HTC control transport and the first service endpoint
     // assignments. Credit accounting is intentionally deferred to step 3.
@@ -542,9 +584,9 @@ private:
     UInt32 _htcControlLastRxNext = 0xffffffffu;
     UInt32 _htcControlLastWaitMs = 0;
     const char *_htcStatus = "not-run";
-    Ath10k::HTCServiceInfo _htcReservedControl{};
-    Ath10k::HTCServiceInfo _htcWMIControl{};
-    Ath10k::HTCServiceInfo _htcHTTData{};
+    Ath10k::HTCServiceInfo _htcReservedControl {};
+    Ath10k::HTCServiceInfo _htcWMIControl {};
+    Ath10k::HTCServiceInfo _htcHTTData {};
 
     // Phase 3 runtime: keep the post-BMI firmware alive with a persistent CE1
     // destination buffer and a real host interrupt path. Step 2 uses this
@@ -593,23 +635,24 @@ private:
     UInt32 _bmiCE1DstRead = 0xffffffffu;
     UInt32 _bmiCompletedBytes = 0;
     // Retained across quiesce/reset; overwritten only by a new GET_TARGET_INFO attempt.
-    UInt32 _bmiROMStatus=0, _bmiROMCore=0xffffffffu, _bmiROMFW=0xffffffffu;
-    bool _bmiROMCoreRead=false, _bmiROMFWRead=false, _bmiROMStable=false;
-    UInt32 _bmiROMDescriptorCPU=0, _bmiROMBufferCPU=0, _bmiROMWord=0xffffffffu;
-    UInt32 _bmiROMDescriptorAddress=0, _bmiROMDescriptorBytes=0, _bmiROMDescriptorFlags=0;
-    UInt32 _bmiROMSlot=0, _bmiROMReadCount=0;
-    UInt32 _bmiROMVersion=0xffffffffu,_bmiROMType=0xffffffffu;
-    UInt32 _bmiROMCE1DescriptorCPU=0,_bmiROMCE1Address=0,_bmiROMCE1Bytes=0,_bmiROMCE1Flags=0;
-    bool _bmiROMResponseCandidate=false,_bmiROMCE1Stable=false;
-    bool _bmiEvidenceEntered=false, _bmiEvidenceCondition=false;
-    UInt32 _bmiEvidenceRequestLength=0, _bmiEvidenceCommand=0xffffffffu;
-    bool _bmiEvidenceCaptured[2]={false,false};
-    UInt32 _bmiEvidenceDescriptor[2][6]{};
-    UInt32 _bmiEvidenceCE[2][2][18]{};
-    UInt32 _bmiMiscStatus[2][2]{};bool _bmiMiscRead[2][2]{};
-    UInt32 _bmiROMPreStatus=0,_bmiROMPreDescriptorCPU=0,_bmiROMPreBufferCPU=0,_bmiROMPreWords[3]{};
-    bool _bmiROMPreStable=false;
-    UInt32 _bmiWakeAtTimeout=0xffffffffu, _bmiRTCAtTimeout=0xffffffffu;
+    UInt32 _bmiROMStatus = 0, _bmiROMCore = 0xffffffffu, _bmiROMFW = 0xffffffffu;
+    bool _bmiROMCoreRead = false, _bmiROMFWRead = false, _bmiROMStable = false;
+    UInt32 _bmiROMDescriptorCPU = 0, _bmiROMBufferCPU = 0, _bmiROMWord = 0xffffffffu;
+    UInt32 _bmiROMDescriptorAddress = 0, _bmiROMDescriptorBytes = 0, _bmiROMDescriptorFlags = 0;
+    UInt32 _bmiROMSlot = 0, _bmiROMReadCount = 0;
+    UInt32 _bmiROMVersion = 0xffffffffu, _bmiROMType = 0xffffffffu;
+    UInt32 _bmiROMCE1DescriptorCPU = 0, _bmiROMCE1Address = 0, _bmiROMCE1Bytes = 0, _bmiROMCE1Flags = 0;
+    bool _bmiROMResponseCandidate = false, _bmiROMCE1Stable = false;
+    bool _bmiEvidenceEntered = false, _bmiEvidenceCondition = false;
+    UInt32 _bmiEvidenceRequestLength = 0, _bmiEvidenceCommand = 0xffffffffu;
+    bool _bmiEvidenceCaptured[2] = { false, false };
+    UInt32 _bmiEvidenceDescriptor[2][6] {};
+    UInt32 _bmiEvidenceCE[2][2][18] {};
+    UInt32 _bmiMiscStatus[2][2] {};
+    bool _bmiMiscRead[2][2] {};
+    UInt32 _bmiROMPreStatus = 0, _bmiROMPreDescriptorCPU = 0, _bmiROMPreBufferCPU = 0, _bmiROMPreWords[3] {};
+    bool _bmiROMPreStable = false;
+    UInt32 _bmiWakeAtTimeout = 0xffffffffu, _bmiRTCAtTimeout = 0xffffffffu;
 
     bool _bmiReadMemoryAttempted = false;
     bool _bmiReadMemorySucceeded = false;
@@ -667,7 +710,7 @@ private:
     UInt32 _bmiCalDataAddress = 0xffffffffu;
     UInt32 _bmiInterconnectState = 0xffffffffu;
     UInt32 _bmiOptionFlag2 = 0xffffffffu;
-    UInt32 _bmiBoardFingerprint[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+    UInt32 _bmiBoardFingerprint[4] = { 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu };
 
     Ath10kDMABuffer _dmaTestBuffer;
     bool _dmaTestAttempted = false;

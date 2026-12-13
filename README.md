@@ -85,7 +85,7 @@ sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
 
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
-使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，并使用主动 Probe Request；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。未连接且不处于扫描/连接过程时，菜单栏显示感叹号 Wi-Fi。
+使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，主动探测受监管条件限制，不满足时回退为被动扫描；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。菜单栏图标反映 Ath10k 无线电状态：启用时显示普通 Wi-Fi 图标（未关联时为空信号指示），关闭时显示 `wifi.slash`，驱动不可用时显示感叹号。
 
 ### 应用多语言支持
 
@@ -180,7 +180,7 @@ sudo dmesg | grep -i 'Ath10kMac' | tail -100
 
 部分系统不会把第三方 kext 的 `IOLog` 写入统一日志；如果 `dmesg` 有输出而 `log show` 没有，直接以 `dmesg` 为准。
 
-GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip。
+GitHub Actions 会在 PR、分支 push（包括 PR 合并后的 main）和手动运行时同时构建 kext 与 app，并上传包含两者的 zip；发布流程带宿主回归门禁（`scripts/run-tests.sh` 与 `scripts/run-maintenance-tests.sh` 未通过时 workflow 直接失败）。
 
 固件源目录按芯片/硬件版本组织：
 
@@ -327,7 +327,7 @@ Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310`
 
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
-Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz using active Probe Requests; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The menu bar shows the exclamation-mark Wi-Fi icon when not connected and not actively scanning or connecting.
+Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz; active probing is subject to regulatory constraints and falls back to passive scanning; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The status icon reflects the Ath10k radio state: normal Wi-Fi when enabled (with an empty signal indicator when not associated), `wifi.slash` when Ath10k Wi-Fi is off, and an exclamation mark when the driver is unavailable.
 
 ### App Localization
 
@@ -422,7 +422,7 @@ sudo dmesg | grep -i 'Ath10kMac' | tail -100
 
 Some systems do not route third-party kext `IOLog` records into unified logging; if `dmesg` has output while `log show` does not, use `dmesg`.
 
-GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both.
+GitHub Actions builds both the kext and app on pull requests, branch pushes (including merges to main), and manual runs, then uploads a zip containing both. Releases are gated by the host regression suites (`scripts/run-tests.sh` and `scripts/run-maintenance-tests.sh`): the workflow fails when either suite fails.
 
 Firmware source directories are organized by chip/hardware revision:
 

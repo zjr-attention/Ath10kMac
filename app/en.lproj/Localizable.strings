@@ -112,6 +112,12 @@
 "The link is up. macOS is requesting network settings; keep this app open while you use the connection." = "The link is up. macOS is requesting network settings; keep this app open while you use the connection.";
 "Connected, but automatic reconnect could not save a password. You can enter it next time." = "Connected, but automatic reconnect could not save a password. You can enter it next time.";
 "Connected, but Keychain could not save the password. You can enter it next time." = "Connected, but Keychain could not save the password. You can enter it next time.";
+"Finishing the previous disconnect…" = "Finishing the previous disconnect…";
+"Will connect to %@ automatically when the disconnect completes." = "Will connect to %@ automatically when the disconnect completes.";
+"Could not connect yet" = "Could not connect yet";
+"The previous disconnect did not finish in time. Try connecting again." = "The previous disconnect did not finish in time. Try connecting again.";
+"The driver stopped before the disconnect finished. Reload it or restart before connecting." = "The driver stopped before the disconnect finished. Reload it or restart before connecting.";
+"Could not start (0x%x). Try connecting again." = "Could not start (0x%x). Try connecting again.";
 "Connect to a network" = "Connect to a network";
 "Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported." = "Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported.";
 "Network" = "Network";
@@ -147,7 +153,7 @@
 "No networks found" = "No networks found";
 "The scan finished without finding networks. Try scanning again." = "The scan finished without finding networks. Try scanning again.";
 "Reconnecting" = "Reconnecting";
-"Reconnecting to %@, your highest-priority available saved network…" = "Reconnecting to %@, your highest-priority available saved network…";
+"Reconnecting to %@, the saved network with the best signal…" = "Reconnecting to %@, the saved network with the best signal…";
 "Saved network needs attention" = "Saved network needs attention";
 "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password." = "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password.";
 "Waiting for saved network" = "Waiting for saved network";
@@ -220,3 +226,49 @@
 "wpa2-handshake-timeout" = "WPA2 handshake timed out.";
 "management-response-timeout" = "Management frame response timed out.";
 "ap-power-constraint-forbids-tx" = "Access point power constraint forbids transmission.";
+
+"Wake scan failed. Scan again to retry." = "Wake scan failed. Scan again to retry.";
+
+// Review fixes: DFS capability and Keychain deletion results.
+"The driver has not enabled DFS association. Choose a non-DFS channel." = "The driver has not enabled DFS association. Choose a non-DFS channel.";
+"Could not forget network" = "Could not forget network";
+"Keychain could not delete the saved password (error %d). The saved network was retained. Please try again." = "Keychain could not delete the saved password (error %d). The saved network was retained. Please try again.";
+"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again." = "Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again.";
+
+"Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password.";
+
+"Security confirmation needed" = "Security confirmation needed";
+
+"Wi-Fi unavailable" = "Wi-Fi unavailable";
+"Enable Wi-Fi and the network interface before scanning or connecting." = "Enable Wi-Fi and the network interface before scanning or connecting.";
+
+"Download: %@" = "Download: %@";
+"Show Wi-Fi download speed in menu bar" = "Show Wi-Fi download speed in menu bar";
+"Cancel" = "Cancel";
+"Stopping…" = "Stopping…";
+"Could not cancel scan (0x%x). Wait for it to finish." = "Could not cancel scan (0x%x). Wait for it to finish.";
+"Waiting for the driver to finish cancelling the scan…" = "Waiting for the driver to finish cancelling the scan…";
+"Scan cancelled. Scan again to find nearby networks." = "Scan cancelled. Scan again to find nearby networks.";
+"Scan cancelled" = "Scan cancelled";
+"Wi-Fi control failed" = "Wi-Fi control failed";
+"Could not change the Ath10k Wi-Fi state (0x%x)." = "Could not change the Ath10k Wi-Fi state (0x%x).";
+"Ath10k Wi-Fi disabled" = "Ath10k Wi-Fi disabled";
+"The Ath10k Wi-Fi control is off. Turn it on to scan or connect. The macOS network-interface state is unchanged." = "The Ath10k Wi-Fi control is off. Turn it on to scan or connect. The macOS network-interface state is unchanged.";
+"Ath10k Wi-Fi enabled" = "Ath10k Wi-Fi enabled";
+"The Ath10k Wi-Fi control is on. The macOS network interface must also be enabled before scanning or connecting." = "The Ath10k Wi-Fi control is on. The macOS network interface must also be enabled before scanning or connecting.";
+"Enable the macOS network interface before scanning or connecting." = "Enable the macOS network interface before scanning or connecting.";
+"Wi-Fi: On" = "Wi-Fi: On";
+"Wi-Fi: Off" = "Wi-Fi: Off";
+"Wi-Fi: Not Available" = "Wi-Fi: Not Available";
+"Turn Wi-Fi Off" = "Turn Wi-Fi Off";
+"Turn Wi-Fi On" = "Turn Wi-Fi On";
+"Wi-Fi control unavailable" = "Wi-Fi control unavailable";
+"Wi-Fi is Off" = "Wi-Fi is Off";
+"Turn Wi-Fi on to scan or connect." = "Turn Wi-Fi on to scan or connect.";
+"Wi-Fi is off. Turn Wi-Fi on to scan or connect. The macOS network-interface state is unchanged." = "Wi-Fi is off. Turn Wi-Fi on to scan or connect. The macOS network-interface state is unchanged.";
+"Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting." = "Wi-Fi is on. The macOS network interface must also be enabled before scanning or connecting.";
+
+"Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually." = "Automatic recovery restarted the adapter several times without success. Use Retry Wi-Fi in the menu bar to try again manually.";
+
+"Password may have changed" = "Password may have changed";
+"Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "Could not connect to %@ with the saved password. Enter the new password, then click Connect.";

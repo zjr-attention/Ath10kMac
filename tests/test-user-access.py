@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Compile actual authorization and dispatch methods with task/IOKit test doubles."""
 from pathlib import Path
-import subprocess, tempfile
-root=Path(__file__).resolve().parents[1]
-s=(root/'src/kext/Ath10kUserClient.cpp').read_text()
-policy=s[s.index('static bool athControlAllowed'):s.index('bool Ath10kUserClient::start')]
-dispatch=s[s.index('IOReturn Ath10kUserClient::externalMethod'):s.index('IOReturn Ath10kPCIDevice::newUserClient')]
-stub=r'''
+import os, shlex, subprocess, tempfile
+
+root = Path(__file__).resolve().parents[1]
+s = (root / "src/kext/Ath10kUserClient.cpp").read_text()
+policy = s[s.index("static bool athControlAllowed") : s.index("bool Ath10kUserClient::start")]
+dispatch = s[s.index("IOReturn Ath10kUserClient::externalMethod") : s.index("IOReturn Ath10kPCIDevice::newUserClient")]
+stub = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstddef>
@@ -34,8 +35,8 @@ struct Ath10kUserClient:IOUserClient{
  int externalMethod(uint32_t,IOExternalMethodArguments*,IOExternalMethodDispatch*,OSObject*,void*);
 };
 #define super IOUserClient
-'''
-main=r'''
+"""
+main = r"""
 int main(){
  int a,b;caller=&a;Ath10kUserClient c;Device d;c.device=&d;
  assert(!c.initWithTask(caller,nullptr,0,nullptr));assert(refs==0);
@@ -55,9 +56,14 @@ int main(){
  failed.free();assert(refs==0);
  assert(!athControlAllowed(nullptr));
 }
-'''
+"""
 with tempfile.TemporaryDirectory() as tmp:
- p=Path(tmp)/'access.cpp';p.write_text(stub+policy+dispatch+main)
- subprocess.run(['c++','-std=c++17','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(p),'-o',tmp+'/access'],check=True)
- subprocess.run([tmp+'/access'],check=True)
-print('UserClient access: local/root, revoked access, transferred port, malformed input, task lifetime passed')
+    p = Path(tmp) / "access.cpp"
+    p.write_text(stub + policy + dispatch + main)
+    subprocess.run(
+        shlex.split(os.environ.get("CXX", "c++"))
+        + ["-std=c++17", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", str(p), "-o", tmp + "/access"],
+        check=True,
+    )
+    subprocess.run([tmp + "/access"], check=True)
+print("UserClient access: local/root, revoked access, transferred port, malformed input, task lifetime passed")

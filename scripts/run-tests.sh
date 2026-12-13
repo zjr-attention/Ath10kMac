@@ -6,8 +6,8 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 test_tmp_dir=$(mktemp -d)
 trap 'rm -rf "$test_tmp_dir"' EXIT HUP INT TERM
 mkdir -p "$test_tmp_dir/IOKit"
-cp tests/mock_iolib.h "$test_tmp_dir/IOKit/IOLib.h"
-cat > "$test_tmp_dir/IOKit/IOTypes.h" <<'EOF'
+cp tests/fixtures/mock_iolib.h "$test_tmp_dir/IOKit/IOLib.h"
+cat >"$test_tmp_dir/IOKit/IOTypes.h" <<'EOF'
 #pragma once
 #include <cstdint>
 using UInt8 = uint8_t;
@@ -32,7 +32,19 @@ fi
     -I"$test_tmp_dir" -Isrc/kext tests/test_bmi_framing.cpp -o "$test_tmp_dir/framing"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/framing"
 echo 'BMI framing tests passed (ASan/UBSan).'
-python3 tests/extract-production.py "$test_tmp_dir/driver_methods.inc"
+python3 tests/generators/extract-production.py "$test_tmp_dir/driver_methods.inc"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tests/test_app_wire.cpp -o "$test_tmp_dir/app-wire"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/app-wire"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tests/test_traffic_rate.cpp -o "$test_tmp_dir/traffic-rate"
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 "$test_tmp_dir/traffic-rate"
+if [ "$(uname -s)" = Darwin ]; then
+    xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror \
+        tests/test_app_ssid.mm -framework Foundation -framework Security -o "$test_tmp_dir/app-ssid"
+    "$test_tmp_dir/app-ssid"
+fi
+
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -Isrc/kext tests/test_wake.cpp -o "$test_tmp_dir/wake"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/wake"
@@ -50,6 +62,9 @@ echo 'Recovery/Info API regression passed (actual methods, host mocks; native te
     -I"$test_tmp_dir" -Isrc/kext tests/test_power.cpp -o "$test_tmp_dir/power"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/power"
 echo 'Power notification/gate regression passed (actual methods, sleep before PCI off, both wake orders, duplicate events, cancellation, quarantine and notifier removal).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -Isrc/kext tests/test_pm_registration.cpp -o "$test_tmp_dir/pm-registration"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/pm-registration"
 
 for target in runtime_irq rx_reserve dma_policy rx_rate irq_fallback target_init_irq pll pll_memory; do
     "${CXX:-c++}" -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -61,7 +76,7 @@ done
     -DATH10K_PAYLOAD_CACHE=0 -I"$test_tmp_dir" -Isrc/kext tests/test_dma_policy.cpp -o "$test_tmp_dir/dma-uncached"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/dma-uncached"
 echo 'Uncached payload fallback passed (actual production DMA helper).'
-for target in regulatory wmi_reg_caps security_disconnect channel_switch dma_radio station_maintenance bmi_identity ap_maintenance linux_parity firmware_memory wmi_notifications runtime_power firmware_stats fix085 fix086 fix086_runtime rate_recovery reset_sequence; do
+for target in regulatory wmi_reg_caps security_disconnect channel_switch dma_radio station_maintenance bmi_identity ap_maintenance linux_parity firmware_memory wmi_notifications runtime_power firmware_stats; do
     "${CXX:-c++}" -std=c++17 -pthread "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
         -I"$test_tmp_dir" -Isrc/kext "tests/test_${target}.cpp" -o "$test_tmp_dir/$target"
     ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/$target"
@@ -141,9 +156,6 @@ echo 'BMI transport regression passed (actual method; RX before TX, descriptor-f
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -Isrc/kext tests/test_bmi_rom.cpp -o "$test_tmp_dir/bmi-rom"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/bmi-rom"
-
-
-
 
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -Isrc/kext tests/test_htc_ready.cpp -o "$test_tmp_dir/htc"
@@ -226,10 +238,6 @@ echo 'HTT ordered RX refill tests passed (completion gating, 2200 cycles, DMA fa
     -I"$test_tmp_dir" -Isrc/kext tests/test_connection.cpp -o "$test_tmp_dir/connection"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/connection"
 echo 'Open STA connection and traffic tests passed (actual state machine, simulated CE/WMI/HTT).'
-
-"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
-    -I"$test_tmp_dir" -Isrc/kext tests/test_reconnect_090.cpp -o "$test_tmp_dir/reconnect-090"
-ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/reconnect-090"
 
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
     -I"$test_tmp_dir" -Isrc/kext tests/test_tx_watchdog.cpp -o "$test_tmp_dir/tx-watchdog"

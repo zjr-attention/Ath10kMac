@@ -1,12 +1,14 @@
 import AppKit
 import Foundation
 
-guard CommandLine.arguments.count == 2 else {
-    fputs("usage: generate-app-icon.swift ICONSET_DIRECTORY\n", stderr)
+// Swift 6.2 interprets script arguments as part of the driver command line,
+// so the iconset directory arrives via the environment instead of argv.
+guard let iconsetPath = ProcessInfo.processInfo.environment["ATH10K_ICONSET"], !iconsetPath.isEmpty else {
+    fputs("usage: ATH10K_ICONSET=<dir> swift scripts/generate-app-icon.swift\n", stderr)
     exit(2)
 }
 
-let iconsetURL = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let iconsetURL = URL(fileURLWithPath: iconsetPath, isDirectory: true)
 try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 
 // macOS app icons use an 824x824 content square centered on a 1024x1024

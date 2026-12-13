@@ -17,7 +17,10 @@
 
 namespace Ath10k {
 
-enum class LogLevel : UInt32 { Error = 0, Warn = 1, Info = 2, Verbose = 3 };
+enum class LogLevel : UInt32 { Error = 0,
+                               Warn = 1,
+                               Info = 2,
+                               Verbose = 3 };
 
 inline bool logEnabled(LogLevel level)
 {
@@ -32,30 +35,52 @@ inline bool logRateLimit(UInt32 &seen, UInt32 every)
     return seen == 1u || (every > 1u && (seen % every) == 0u);
 }
 
+// Keep format arguments type-checked and considered used by host-extracted
+// production methods and DEBUG_LOG=0 builds, while emitting no output.
+inline void logDiscard(const char *, ...) { }
+
 } // namespace Ath10k
 
 // 生产内核构建才展开日志；host 测试和 DEBUG_LOG=0 构建下不产生任何代码。
 #if ATH10K_DEBUG_LOG && defined(KERNEL)
 
-#define ATH10K_DEBUG_AT(level, tag, fmt, ...)                                      \
-    do {                                                                           \
-        if (Ath10k::logEnabled(level))                                             \
-            IOLog("Ath10kMac: [%s] " fmt "\n", tag, ##__VA_ARGS__);                \
+#define ATH10K_DEBUG_AT(level, tag, fmt, ...)                       \
+    do {                                                            \
+        if (Ath10k::logEnabled(level))                              \
+            IOLog("Ath10kMac: [%s] " fmt "\n", tag, ##__VA_ARGS__); \
     } while (0)
 
 // 高频异常路径使用限流版本，输出中的 seen 是本调用点累计触发次数。
-#define ATH10K_DEBUG_RL_AT(level, tag, every, fmt, ...)                             \
-    do {                                                                           \
-        static UInt32 ath10kDebugSeen = 0;                                         \
-        if (Ath10k::logRateLimit(ath10kDebugSeen, every))                          \
-            ATH10K_DEBUG_AT(level, tag, "seen=%u " fmt, ath10kDebugSeen,           \
-                            ##__VA_ARGS__);                                        \
+#define ATH10K_DEBUG_RL_AT(level, tag, every, fmt, ...)                  \
+    do {                                                                 \
+        static UInt32 ath10kDebugSeen = 0;                               \
+        if (Ath10k::logRateLimit(ath10kDebugSeen, every))                \
+            ATH10K_DEBUG_AT(level, tag, "seen=%u " fmt, ath10kDebugSeen, \
+                            ##__VA_ARGS__);                              \
+    } while (0)
+
+// Use this for legacy/raw diagnostic strings that already contain their
+// component prefix. It preserves the original text while honoring the same
+// compile-time switch and level filter as tagged logs.
+#define ATH10K_LOG_RAW_AT(level, fmt, ...) \
+    do {                                   \
+        if (Ath10k::logEnabled(level))     \
+            IOLog(fmt, ##__VA_ARGS__);     \
     } while (0)
 
 #else
 
-#define ATH10K_DEBUG_AT(level, tag, fmt, ...) do { } while (0)
-#define ATH10K_DEBUG_RL_AT(level, tag, every, fmt, ...) do { } while (0)
+#define ATH10K_DEBUG_AT(level, tag, fmt, ...) \
+    do {                                      \
+    } while (0)
+#define ATH10K_DEBUG_RL_AT(level, tag, every, fmt, ...) \
+    do {                                                \
+    } while (0)
+#define ATH10K_LOG_RAW_AT(level, fmt, ...)          \
+    do {                                            \
+        if (false)                                  \
+            Ath10k::logDiscard(fmt, ##__VA_ARGS__); \
+    } while (0)
 
 #endif
 
