@@ -397,7 +397,8 @@ void Ath10kPCIDevice::stop(IOService *provider)
         _httTxBuffer.release();
         _httRxIndex.release();
         _httRxRing.release();
-        _httRxPool.release();
+        for (auto &chunk : _httRxPool)
+            chunk.release();
         _connectionCommand.release();
         _packetBuffer.release();
         _packetCommand.release();
@@ -474,7 +475,8 @@ void Ath10kPCIDevice::free()
         _httTxBuffer.release();
         _httRxIndex.release();
         _httRxRing.release();
-        _httRxPool.release();
+        for (auto &chunk : _httRxPool)
+            chunk.release();
         _connectionCommand.release();
         _packetBuffer.release();
         _packetCommand.release();
@@ -1134,6 +1136,8 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
     if (self->powerIOBlocked() || !self->pmReadyForRuntime())
         return kIOReturnNotReady;
     self->_wmiLive.active = true;
+    self->_rxSetup.allocationAttempts = 0;
+    self->_rxSetup.allocationRetryMs = 0;
     self->_wmiLive.status = self->_runtimeIRQArmed ? (self->_irqMessaged ? "active-msi-worker" : "active-intx-worker") : "active-polling";
     self->publishDiagnosticProperties();
     if (self->_pci) {
@@ -1435,6 +1439,20 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kHTTRxPoolDone", _rxSetup.rxDone, 32);
     setProperty("Ath10kHTTRxPoolPosted", Ath10k::kHTTRxPosted, 32);
     setProperty("Ath10kHTTRxRingDMAOwned", _rxSetup.ringOwned);
+    UInt32 httRxChunksAllocated = 0;
+    for (const auto &chunk : _httRxPool)
+        if (chunk.allocated())
+            ++httRxChunksAllocated;
+    setProperty("Ath10kHTTRxPoolChunks", Ath10k::kHTTRxChunks, 32);
+    setProperty("Ath10kHTTRxPoolChunkBytes", Ath10k::kHTTRxChunkBytes, 32);
+    setProperty("Ath10kHTTRxPoolChunksAllocated", httRxChunksAllocated, 32);
+    setProperty("Ath10kHTTRxAllocationAttempts", _rxSetup.allocationAttempts, 32);
+    setProperty("Ath10kHTTRxAllocationBuffer", _rxSetup.allocationBuffer);
+    setProperty("Ath10kHTTRxAllocationChunk", _rxSetup.allocationChunk, 32);
+    setProperty("Ath10kHTTRxAllocationFailure", _rxSetup.allocationFailure);
+    setProperty("Ath10kHTTRxAllocationStatus", _rxSetup.allocationStatus, 32);
+    setProperty("Ath10kHTTRxAllocationBytes", _rxSetup.allocationBytes, 64);
+    setProperty("Ath10kHTTRxAllocationPhysical", _rxSetup.allocationPhysical, 64);
     setProperty("Ath10kRegulatoryCountry", _regulatory.country ? _regulatory.country->alpha2 : "invalid");
     setProperty("Ath10kRegulatoryStatus", _regulatory.status);
     setProperty("Ath10kRegulatoryIndoor", _regulatory.indoor);
@@ -2408,6 +2426,48 @@ const char *Ath10kPCIDevice::serviceWMIEcho(UInt64 nowMs)
     return nullptr;
 }
 
+bool Ath10kPCIDevice::allocateHTTRxPool()
+{
+    auto &s = _rxSetup;
+    auto fail = [&s](const char *buffer, UInt32 chunk, const Ath10kDMABuffer &failed) {
+        s.allocationBuffer = buffer;
+        s.allocationChunk = chunk;
+        s.allocationFailure = failed.allocationFailure();
+        s.allocationStatus = static_cast<UInt32>(failed.allocationFailureStatus());
+        s.allocationBytes = failed.allocationFailureRequestedBytes();
+        s.allocationPhysical = failed.allocationFailurePhysicalAddress();
+    };
+    if (!_httRxIndex.allocated() && !_httRxIndex.allocate(8, 8, _dmaMapper)) {
+        fail("index", 0xffffffffu, _httRxIndex);
+        return false;
+    }
+    if (!_httRxRing.allocated() && !_httRxRing.allocate(Ath10k::kHTTRingEntries * 4, 8, _dmaMapper)) {
+        fail("ring", 0xffffffffu, _httRxRing);
+        return false;
+    }
+    for (UInt32 i = 0; i < Ath10k::kHTTRxChunks; ++i) {
+        auto &chunk = _httRxPool[i];
+        if (chunk.allocated())
+            continue;
+        // The card is 32-bit only and this machine has no IOMapper. Keep every
+        // mapping in the 64 KiB class that CE rings already prove, and fall
+        // back to a physical placement below 4 GiB when the unrestricted
+        // allocation cannot be expressed as one contiguous 32-bit span.
+        if (!chunk.allocate(Ath10k::kHTTRxChunkBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload) &&
+            !chunk.allocate(Ath10k::kHTTRxChunkBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload, 32)) {
+            fail("pool", i, chunk);
+            return false;
+        }
+    }
+    s.allocationBuffer = "none";
+    s.allocationChunk = 0xffffffffu;
+    s.allocationFailure = "none";
+    s.allocationStatus = 0;
+    s.allocationBytes = 0;
+    s.allocationPhysical = 0;
+    return true;
+}
+
 const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
 {
     auto &s = _rxSetup;
@@ -2433,24 +2493,47 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
     auto &buffer = ce == 3 ? _wmiTxBuffer : _httTxBuffer;
     if (!s.submitted) {
         if (s.stage == 4) {
+            if (s.allocationRetryMs) {
+                if (nowMs < s.allocationRetryMs)
+                    return nullptr;
+                s.allocationRetryMs = 0;
+            }
             // One diagnostic pool, never recycled or rewritten while DMA is live.
-            const UInt64 poolBytes = UInt64(Ath10k::kHTTRxPosted) * Ath10k::kHTTRxBufferBytes;
-            if (!_httRxIndex.allocate(8, 8, _dmaMapper) || !_httRxRing.allocate(Ath10k::kHTTRingEntries * 4, 8, _dmaMapper) || !_httRxPool.allocate(poolBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload))
+            if (!allocateHTTRxPool()) {
+                ++s.allocationAttempts;
+                s.status = "htt-rx-allocation-retry";
+                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: HTT RX allocation retry %u/%u buffer=%s chunk=%u failure=%s status=0x%x bytes=%llu physical=0x%llx\n",
+                                  s.allocationAttempts, Ath10k::kHTTRxAllocationAttempts, s.allocationBuffer, s.allocationChunk,
+                                  s.allocationFailure, s.allocationStatus,
+                                  static_cast<unsigned long long>(s.allocationBytes),
+                                  static_cast<unsigned long long>(s.allocationPhysical));
+                if (s.allocationAttempts < Ath10k::kHTTRxAllocationAttempts) {
+                    s.allocationRetryMs = nowMs + Ath10k::kHTTRxAllocationRetryMs;
+                    return nullptr;
+                }
                 return "htt-rx-allocation";
-            if (!Ath10k::dmaSpan32(_httRxPool.dmaAddress(), poolBytes) || !Ath10k::dmaSpan32(_httRxRing.dmaAddress(), _httRxRing.length()) || !Ath10k::dmaSpan32(_httRxIndex.dmaAddress(), _httRxIndex.length()))
+            }
+            for (const auto &chunk : _httRxPool)
+                if (!Ath10k::dmaSpan32(chunk.dmaAddress(), chunk.length()))
+                    return "htt-rx-address";
+            if (!Ath10k::dmaSpan32(_httRxRing.dmaAddress(), _httRxRing.length()) || !Ath10k::dmaSpan32(_httRxIndex.dmaAddress(), _httRxIndex.length()))
                 return "htt-rx-address";
             auto *ring = static_cast<UInt8 *>(_httRxRing.virtualAddress());
-            auto *pool = static_cast<UInt8 *>(_httRxPool.virtualAddress());
             bzero(ring, static_cast<size_t>(_httRxRing.length()));
-            bzero(pool, static_cast<size_t>(poolBytes));
-            for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
-                s.bufferIds[i] = static_cast<UInt16>(i);
-                s.addresses[i] = static_cast<UInt32>(_httRxPool.dmaAddress() + UInt64(i) * Ath10k::kHTTRxBufferBytes);
+            for (auto &chunk : _httRxPool) {
+                bzero(chunk.virtualAddress(), static_cast<size_t>(chunk.length()));
+                if (!chunk.syncForDevice())
+                    return "htt-rx-sync";
             }
-            for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i)
-                Ath10k::htcWriteLE32(ring + 4 * i, static_cast<UInt32>(_httRxPool.dmaAddress() + UInt64(i) * Ath10k::kHTTRxBufferBytes));
+            for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
+                const auto &chunk = _httRxPool[Ath10k::httRxChunkOf(i)];
+                const UInt64 address = chunk.dmaAddress() + UInt64(Ath10k::httRxChunkOffset(i)) * Ath10k::kHTTRxBufferBytes;
+                s.bufferIds[i] = static_cast<UInt16>(i);
+                s.addresses[i] = static_cast<UInt32>(address);
+                Ath10k::htcWriteLE32(ring + 4 * i, static_cast<UInt32>(address));
+            }
             Ath10k::htcWriteLE32(static_cast<UInt8 *>(_httRxIndex.virtualAddress()), Ath10k::kHTTRxPosted);
-            if (!_httRxPool.syncForDevice() || !_httRxRing.syncForDevice() || !_httRxIndex.syncForDevice())
+            if (!_httRxRing.syncForDevice() || !_httRxIndex.syncForDevice())
                 return "htt-rx-sync";
         }
         Ath10k::CESnapshot snap {};
@@ -2525,7 +2608,7 @@ const char *Ath10kPCIDevice::serviceHTTRx()
 {
     auto &s = _rxSetup;
     UInt32 processed = 0;
-    bool poolSynced = false;
+    bool poolSynced[Ath10k::kHTTRxChunks] {};
     bool waitingForDone = false;
     if (s.pendingMPDUs > s.pendingHigh)
         s.pendingHigh = s.pendingMPDUs;
@@ -2563,7 +2646,7 @@ const char *Ath10kPCIDevice::serviceHTTRx()
     return nullptr;
 }
 
-const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
+const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxChunks])
 {
     auto &s = _rxSetup;
     if (!s.pendingMPDUs)
@@ -2596,12 +2679,13 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
                 return static_cast<const UInt8 *>(nullptr);
             return static_cast<const UInt8 *>(_httRecycled[id].virtualAddress());
         }
-        if (!poolSynced) {
-            if (!_httRxPool.syncFromDevice())
+        const UInt32 chunkIndex = Ath10k::httRxChunkOf(id);
+        if (!poolSynced[chunkIndex]) {
+            if (!_httRxPool[chunkIndex].syncFromDevice())
                 return static_cast<const UInt8 *>(nullptr);
-            poolSynced = true;
+            poolSynced[chunkIndex] = true;
         }
-        return static_cast<const UInt8 *>(_httRxPool.virtualAddress()) + UInt64(id) * Ath10k::kHTTRxBufferBytes;
+        return static_cast<const UInt8 *>(_httRxPool[chunkIndex].virtualAddress()) + UInt64(Ath10k::httRxChunkOffset(id)) * Ath10k::kHTTRxBufferBytes;
     };
     while (logical < kServiceBuffers && !last) {
         const UInt32 firstSlot = (s.readIndex + count) & (Ath10k::kHTTRingEntries - 1);
@@ -2766,12 +2850,14 @@ const char *Ath10kPCIDevice::sampleHTTRxPool()
 {
     if (!_rxSetup.ringOwned)
         return nullptr;
-    if (!_httRxPool.allocated() || !_httRxPool.syncFromDevice())
-        return "htt-pool-read-sync";
-    const auto *pool = static_cast<const UInt8 *>(_httRxPool.virtualAddress());
+    for (auto &chunk : _httRxPool) {
+        if (!chunk.allocated() || !chunk.syncFromDevice())
+            return "htt-pool-read-sync";
+    }
     UInt32 done = 0;
     for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
-        const UInt8 *data = pool + UInt64(i) * Ath10k::kHTTRxBufferBytes;
+        const auto &chunk = _httRxPool[Ath10k::httRxChunkOf(i)];
+        const UInt8 *data = static_cast<const UInt8 *>(chunk.virtualAddress()) + UInt64(Ath10k::httRxChunkOffset(i)) * Ath10k::kHTTRxBufferBytes;
         if (_httRecycled[i].allocated()) {
             if (!_httRecycled[i].syncFromDevice())
                 return "htt-pool-buffer-sync";
@@ -3630,7 +3716,8 @@ void Ath10kPCIDevice::clearTargetProbeState()
     _httTxBuffer.release();
     _httRxIndex.release();
     _httRxRing.release();
-    _httRxPool.release();
+    for (auto &chunk : _httRxPool)
+        chunk.release();
     _boot = Ath10k::BootState {};
     _bmiAttempted = false;
     _bmiSucceeded = false;

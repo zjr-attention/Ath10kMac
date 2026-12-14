@@ -16,6 +16,17 @@ static constexpr UInt32 kHTTRingEntries = 2048, kHTTRxPosted = 1023, kHTTRxBuffe
 static constexpr UInt32 kHTTRxBudget = 64;
 static constexpr UInt32 kHTTRxDoneRetryLimit = 100;
 static constexpr UInt32 kHTTSetupCookie = 0xa7100044;
+// The HTT RX pool is posted as 1023 independent 2 KiB buffers. Splitting it
+// into 64 KiB chunks keeps every DMA mapping inside the CE-ring size class
+// that already works without an IOMMU mapper, instead of requiring one 2 MiB
+// physically contiguous 32-bit span.
+static constexpr UInt32 kHTTRxChunkBytes = 65536;
+static constexpr UInt32 kHTTRxBuffersPerChunk = kHTTRxChunkBytes / kHTTRxBufferBytes;
+static constexpr UInt32 kHTTRxChunks = (kHTTRxPosted + kHTTRxBuffersPerChunk - 1) / kHTTRxBuffersPerChunk;
+static constexpr UInt32 kHTTRxAllocationAttempts = 5;
+static constexpr UInt32 kHTTRxAllocationRetryMs = 200;
+inline UInt32 httRxChunkOf(UInt32 id) { return id / kHTTRxBuffersPerChunk; }
+inline UInt32 httRxChunkOffset(UInt32 id) { return id % kHTTRxBuffersPerChunk; }
 struct RxSetupState {
     UInt32 stage = 0, txSlot = 0, txNext = 0, wmiNext = 0, httNext = 0;
     UInt32 major = 0, minor = 0, messages = 0, lastType = 0, rxDone = 0;
@@ -41,6 +52,15 @@ struct RxSetupState {
     bool attempted = false, submitted = false, txOwned = false, ringOwned = false;
     bool versionRequested = false, versionReceived = false, completed = false;
     const char *status = "not-run";
+    // Stage-4 DMA allocation diagnostics survive the retry window so the
+    // runtime stop reason stays traceable to one mapping and IOKit status.
+    UInt32 allocationAttempts = 0;
+    UInt64 allocationRetryMs = 0;
+    const char *allocationBuffer = "none";
+    UInt32 allocationChunk = 0xffffffffu;
+    const char *allocationFailure = "not-run";
+    UInt32 allocationStatus = 0;
+    UInt64 allocationBytes = 0, allocationPhysical = 0;
 };
 inline bool dmaSpan32(UInt64 address, UInt64 length)
 {

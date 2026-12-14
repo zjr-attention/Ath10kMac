@@ -390,7 +390,7 @@ static void chainedRxTests()
     const UInt32 firstAddress = d._rxSetup.addresses[first], secondAddress = d._rxSetup.addresses[second];
     assert(firstAddress && secondAddress && !d._rxSetup.addressPending[first] && !d._rxSetup.addressPending[second]);
     auto dataFor = [&](UInt16 id) -> UInt8 * {
-        return d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : static_cast<UInt8 *>(d._httRxPool.virtualAddress()) + UInt32(id) * Ath10k::kHTTRxBufferBytes;
+        return d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
     };
     UInt8 *data = dataFor(first);
     memset(data, 0, Ath10k::kHTTRxBufferBytes);
@@ -646,7 +646,7 @@ static void paddrTests()
     assert(d.networkUp);
     for (unsigned i = 0; i < 2200; ++i) {
         unsigned id = (i * 17) % 1023;
-        auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : static_cast<UInt8 *>(d._httRxPool.virtualAddress()) + 2048 * id;
+        auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
         memset(data, 0, 2048);
         Ath10k::htcWriteLE32(data + 4, 0x80000000);
         Ath10k::htcWriteLE32(data + 32, 2 << 8); // Ethernet II; notification owns length.
@@ -684,7 +684,7 @@ static void paddrTests()
     premature.deliver(1, prematureEvent);
     premature.tick(1800);
     assert(premature._wmiLive.active && !premature._rxSetup.recycled && premature._rxSetup.pendingMPDUs == 1 && premature._rxSetup.rxCompletionNotDone == 1);
-    auto *prematureData = static_cast<UInt8 *>(premature._httRxPool.virtualAddress()) + prematureID * 2048;
+    auto *prematureData = httRxPoolBuffer(premature._httRxPool, prematureID);
     Ath10k::htcWriteLE32(prematureData + 4, 0x80000000);
     Ath10k::htcWriteLE32(prematureData + 32, 2 << 8);
     memset(prematureData + 300, 0xff, 6);
@@ -698,7 +698,7 @@ static void paddrTests()
     // DONE and stall. Repeat the same buffer to cover multiple reuse cycles.
     ConnectionDriver bounce;
     bounce.connect();
-    auto *initial = static_cast<UInt8 *>(bounce._httRxPool.virtualAddress()) + 17 * 2048;
+    auto *initial = httRxPoolBuffer(bounce._httRxPool, 17);
     Ath10k::htcWriteLE32(initial + 4, 0x80000000);
     Ath10k::htcWriteLE32(initial + 32, 2 << 8);
     memset(initial + 300, 0xff, 6);
@@ -730,7 +730,7 @@ static void paddrTests()
     bounce.releaseWMIRuntime();
     ConnectionDriver failure;
     failure.connect();
-    auto *data = static_cast<UInt8 *>(failure._httRxPool.virtualAddress()) + 17 * 2048;
+    auto *data = httRxPoolBuffer(failure._httRxPool, 17);
     Ath10k::htcWriteLE32(data + 4, 0x80000000);
     failure._httRxIndex.syncOK = false;
     failure.resetOK = false;

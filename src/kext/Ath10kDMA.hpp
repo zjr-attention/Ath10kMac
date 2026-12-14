@@ -19,7 +19,7 @@ class Ath10kDMABuffer {
 public:
     enum class Role { Ring,
                       Payload };
-    bool allocate(UInt64 size, UInt64 alignment, IOMapper *mapper = nullptr, Role role = Role::Ring)
+    bool allocate(UInt64 size, UInt64 alignment, IOMapper *mapper = nullptr, Role role = Role::Ring, UInt8 addressBits = 64)
     {
         release();
         auto fail = [this, size, alignment](const char *reason, IOReturn status) {
@@ -42,8 +42,11 @@ public:
 
         // Physical memory may live above 4 GiB. IODMACommand constrains the
         // device-visible address to 32 bits, as required by the legacy
-        // QCA6174/QCA9377 CE descriptor format.
-        const UInt64 physicalMask = 0xffffffffffffffffULL & ~(alignment - 1ULL);
+        // QCA6174/QCA9377 CE descriptor format. A narrower addressBits limit
+        // forces the descriptor itself below that physical range, which is
+        // the only way to obtain one contiguous span when no IOMapper exists.
+        const UInt64 addressMask = addressBits >= 64 ? ~UInt64(0) : ((UInt64(1) << addressBits) - 1);
+        const UInt64 physicalMask = addressMask & ~(alignment - 1ULL);
         _descriptor = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             kIOMemoryPhysicallyContiguous | kIODirectionInOut | (role == Role::Payload && ATH10K_PAYLOAD_CACHE ? kIOMapCopybackCache : kIOMapInhibitCache),

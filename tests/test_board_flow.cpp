@@ -69,7 +69,7 @@ struct Buffer {
     UInt64 size = 256, iovm = 0x100000;
     void release() { isAllocated = false; }
     bool allocated() const { return isAllocated; }
-    bool allocate(UInt64 n, UInt64 alignment, void *, Role r = Role::Ring)
+    bool allocate(UInt64 n, UInt64 alignment, void *, Role r = Role::Ring, UInt8 = 64)
     {
         role = r;
         assert(alignment == 8 || alignment == 16 || alignment == 128);
@@ -80,7 +80,7 @@ struct Buffer {
         isAllocated = true;
         return true;
     }
-    void *virtualAddress() { return data.data(); }
+    void *virtualAddress() const { return const_cast<Buffer *>(this)->data.data(); }
     UInt64 length() const { return size; }
     UInt64 dmaAddress() const { return iovm; }
     bool syncForDevice()
@@ -103,7 +103,16 @@ struct Buffer {
         }
         return true;
     }
+    const char *allocationFailure() const { return "none"; }
+    int allocationFailureStatus() const { return 0; }
+    UInt64 allocationFailureRequestedBytes() const { return 0; }
+    UInt64 allocationFailurePhysicalAddress() const { return 0; }
 };
+[[maybe_unused]] static UInt8 *httRxPoolBuffer(Buffer *pool, UInt32 id)
+{
+    return static_cast<UInt8 *>(pool[Ath10k::httRxChunkOf(id)].virtualAddress()) +
+           UInt64(Ath10k::httRxChunkOffset(id)) * Ath10k::kHTTRxBufferBytes;
+}
 // CE rings expose bytes(), not the DMA payload length() interface.
 // Keep the mock API distinct so production code using length() on a ring fails to compile.
 struct RingBuffer : Buffer {
@@ -393,7 +402,8 @@ public:
     const char *serviceRxSetup(UInt64 nowMs);
     const char *sampleHTTRxPool();
     const char *serviceHTTRx();
-    const char *serviceHTTRxOne(bool &);
+    const char *serviceHTTRxOne(bool (&synced)[Ath10k::kHTTRxChunks]);
+    bool allocateHTTRxPool();
     Ath10k::RxSetupState _rxSetup {};
     void *_controlOwner = nullptr;
     Ath10k::ConnectionState _connection {};
@@ -458,7 +468,7 @@ public:
 
     Ath10k::WMIEchoState _filterEcho {};
     Buffer _httRecycled[Ath10k::kHTTRxPosted] {};
-    Buffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool {};
+    Buffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool[Ath10k::kHTTRxChunks] {};
     const char *serviceWMIScan(UInt64 nowMs);
     Ath10k::WMIScanState _wmiScan {};
     // IOKit allocates the production device on the heap. Keep its large

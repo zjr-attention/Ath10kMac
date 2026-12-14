@@ -30,6 +30,7 @@ Ath10kMac是一个实验性的macOS内核扩展（kext），面向 Intel x86_64 
 - 修复了硬件卸载场景下 TKIP 组密钥的安装：RSN 密钥描述符中的两个 Michael MIC 密钥现在按固件期望的顺序交换，与 wpa_supplicant 一致。若不做这个交换，组播帧（DHCP 响应与 ARP）会 MIC 校验失败，应用可能显示 WPA2 已连接，但接口始终拿不到地址。
 - 新增并扩展了针对 QCA9377 识别、WPA2 安全套件解析、密钥安装/更新处理和安全诊断的回归测试。
 - 修复了 CE ring 的 DMA 映射：现在会遍历所有 `IODMACommand` 段，只有在这些段在网卡 32 位 DMA 地址范围内连续覆盖完整缓冲区时才接受该 ring。还新增了 ring 分配失败的诊断信息。这解决了测试系统恢复过程中观察到的 64 KiB ring 只得到 4 KiB 段结果的问题。
+- 修复了无 IOMMU 机器上 HTT RX 初始化被 2 MiB 连续 DMA 分配卡死的问题：接收池改为 32 个 64 KiB 分块分配，常规分配失败时回退到 4 GiB 以下的物理地址，stage 4 失败会在运行时内重试 5 次再决定是否停止；新增 `Ath10kHTTRxAllocation*` 属性用于定位具体失败的 buffer、分块、IOKit 状态和物理地址。
 - 改进了 Ath10k Connectivity 配套应用：菜单栏连接状态、带动画的连接中指示、可选的 Keychain 密码存储、按优先顺序重连已保存网络、登录时启动，以及一份不包含 Wi-Fi 密码的可复制 AP 安全报告。
 - Ath10k Connectivity 界面支持英文和简体中文，并根据 macOS 系统语言自动选择；WPA2 握手错误和常见驱动错误也会显示为对应语言。
 

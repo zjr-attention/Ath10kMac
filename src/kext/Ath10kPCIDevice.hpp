@@ -203,13 +203,14 @@ private:
     Ath10k::WMIScanChannelsState _wmiRadio[5] {};
     const char *serviceWMIRadio(UInt64 nowMs, UInt32 index);
     const char *serviceRxSetup(UInt64 nowMs);
+    bool allocateHTTRxPool();
     const char *sampleHTTRxPool();
     const char *serviceHTTRx();
-    const char *serviceHTTRxOne(bool &);
+    const char *serviceHTTRxOne(bool (&synced)[Ath10k::kHTTRxChunks]);
     Ath10k::RxSetupState _rxSetup {};
     Ath10k::WMIEchoState _filterEcho {};
     Ath10kDMABuffer _httRecycled[Ath10k::kHTTRxPosted] {};
-    Ath10kDMABuffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool {};
+    Ath10kDMABuffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool[Ath10k::kHTTRxChunks] {};
     const char *serviceWMIScan(UInt64 nowMs);
     Ath10k::WMIScanState _wmiScan {};
     // Live cache: keeps the previous scan's list during a sweep (entries merge

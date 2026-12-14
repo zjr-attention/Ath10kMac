@@ -13,7 +13,7 @@ static std::vector<UInt8> indication(UInt8 count = 1)
 }
 static void completeBuffer(SetupDriver &d, UInt32 id, bool last = true)
 {
-    auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : static_cast<UInt8 *>(d._httRxPool.virtualAddress()) + 2048 * id;
+    auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
     Ath10k::htcWriteLE32(data + 4, 0x80000000);
     Ath10k::htcWriteLE32(data + 56, last ? 0x8000 : 0);
 }
