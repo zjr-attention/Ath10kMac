@@ -338,6 +338,9 @@ int main()
     r.data[48] = AthSecurity::cipherCCMP;
     r.data[49] = 4;
     assert(call(InstallKeys) == kIOReturnBadArgument);
+    // GTK 索引 0 保留给 pairwise key：1..3 之外必须拒绝。
+    r.data[49] = 0;
+    assert(call(InstallKeys) == kIOReturnBadArgument);
     r.data[49] = 1;
     r.data[50] = 9;
     assert(call(InstallKeys) == 0 && s.securityPhase == 1 && s.groupPN[0] == 9);
@@ -353,14 +356,45 @@ int main()
     s.txStatus = 1;
     assert(call(Authorize) == kIOReturnNotReady);
     s.txStatus = 0;
+    // 没有内核侧记录到的 M3 时不允许授权。
+    assert(call(Authorize) == kIOReturnNotReady);
+    s.eapolM3Accepted = true;
+    s.eapolM3Replay = 7;
+    s.eapolTxKeyInfo = 0x030a;
+    s.eapolTxReplay = 6;
+    assert(call(Authorize) == kIOReturnNotReady);
+    s.eapolTxReplay = 7;
     assert(call(Authorize) == 0 && s.authorizeRequested);
+    // 构造一个形状合法的 EAPOL-Key（RSN 描述符、无 Ack、带 MIC 位）。
+    auto buildEapol = [&](UInt16 keyInfo, UInt64 replay) {
+        r = {};
+        memset(r.data, 0, 512);
+        memcpy(r.data, s.bssid, 6);
+        memcpy(r.data + 6, s.local, 6);
+        r.data[12] = 0x88;
+        r.data[13] = 0x8e;
+        r.data[14] = 2;
+        r.data[15] = 3;
+        r.data[18] = 2;
+        r.length = 113;
+        const UInt32 body = r.length - 18;
+        // 802.1X 长度字段是大端。
+        r.data[16] = static_cast<UInt8>(body >> 8);
+        r.data[17] = static_cast<UInt8>(body & 0xff);
+        r.data[19] = static_cast<UInt8>(keyInfo >> 8); // Key Information 是大端
+        r.data[20] = static_cast<UInt8>(keyInfo & 0xff);
+        for (unsigned i = 0; i < 8; ++i)
+            r.data[23 + i] = static_cast<UInt8>((replay >> (8 * (7 - i))) & 0xff);
+    };
+    // 截断的 EAPOL 仍按参数错误拒绝；Ack 位属于 AP 侧语义，也必须拒绝。
+    r = {};
     r.length = 18;
-    memset(r.data, 0, 512);
     r.data[12] = 0x88;
     r.data[13] = 0x8e;
     assert(call(SendEAPOL) == kIOReturnBadArgument);
-    memcpy(r.data, s.bssid, 6);
-    memcpy(r.data + 6, s.local, 6);
+    buildEapol(0x038a, 7);
+    assert(call(SendEAPOL) == kIOReturnBadArgument);
+    buildEapol(0x030a, 7);
     const unsigned installingPhases[] = { 1, 2, 4 };
     for (unsigned phase : installingPhases) {
         s.securityPhase = phase;
@@ -374,7 +408,7 @@ int main()
     s.maintenance.step = 8;
     assert(call(SendEAPOL) == kIOReturnBusy && !s.txOwned && d._wmiLive.active);
     s.maintenance.step = 0;
-    assert(call(SendEAPOL) == 0 && s.txOwned);
+    assert(call(SendEAPOL) == 0 && s.txOwned && s.eapolTxKeyInfo == 0x030a && s.eapolTxReplay == 7);
     d.controlAction(&d, &b, nullptr, nullptr, nullptr);
     assert(d._wmiLive.active);
     r.length = 0;

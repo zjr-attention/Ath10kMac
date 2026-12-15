@@ -31,11 +31,17 @@ class BootFixTests(unittest.TestCase):
 
     def test_build_identity_uses_version_not_tag(self):
         # 2026-12-13 user decision: build identification relies on the
-        # Info.plist version (1.0.0); the temporary BootFix/BuildTag markers
-        # are no longer generated in any build output or registry property.
+        # Info.plist version; the temporary BootFix/BuildTag markers are no
+        # longer generated in any build output or registry property. The
+        # expected string is read from Info.plist so a version bump cannot
+        # leave a stale assertion behind.
+        import plistlib
+        from pathlib import Path
+        info = Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist"
+        version = plistlib.loads(info.read_bytes())["CFBundleVersion"]
         self.assertNotIn("Ath10kBuildTag", SOURCE)
         self.assertNotIn("BootFix-B.3b", SOURCE)
-        self.assertIn("start v1.0.0", SOURCE)
+        self.assertIn(f"start v{version}", SOURCE)
 
     def test_pm_tree_and_registration_order(self):
         body = SOURCE.split("if (_wmiLive.prepared && _wmiWorkLoop && prerequisitesReady && !powerIOBlocked()) {", 1)[

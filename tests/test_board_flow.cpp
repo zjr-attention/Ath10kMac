@@ -382,6 +382,9 @@ public:
     }
     void restorePCIeBringupParity() { }
     void publishDiagnosticProperties() { ++published; }
+    // The host mock has no DMA command buffer; the production method wipes the
+    // installed-key command buffer on every runtime teardown path.
+    void wipeSecurityCommand() { }
     template <class... T>
     void setProperty(T...) { }
 #endif
@@ -442,6 +445,14 @@ public:
     Ath10k::RXDefrag &_rxDefrag = *defragStorage;
     UInt8 _rxAssembly[Ath10k::kRXAssemblyBytes] {};
     const UInt8 *_rxServiceData[256] {};
+    // 生产实现把 2 KB 的 HTT 服务暂存区放在 IOService 上；宿主机场景会在
+    // 同一栈帧里创建多个 driver double，这里同样挂到堆上。
+    struct RxServiceScratch {
+        UInt16 ids[256] {}, lengths[256] {}, peers[256] {};
+        UInt8 statuses[256] {}, chainCounts[256] {};
+    };
+    std::unique_ptr<RxServiceScratch> rxScratchStorage = std::make_unique<RxServiceScratch>();
+    RxServiceScratch &_rxServiceScratch = *rxScratchStorage;
     void finishNetworkRX()
     {
         if (!_rxBatch.failed)

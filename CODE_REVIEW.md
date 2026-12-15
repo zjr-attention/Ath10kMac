@@ -1,0 +1,409 @@
+# Ath10kMac 代码审查报告
+
+- 审查日期：2026-12-15
+- 审查范围：`src/`、`app/`、`scripts/`、`Makefile`、`templates/`、`.github/`、`.gitmodules`
+- 未审查（按要求跳过）：`firmware/`、`build/`；`src/kext/Ath10kPayload.hpp` 为 10.9 MB 生成数据，只审查其访问接口
+- 状态：**仅整理，未做任何修改**
+
+严重度定义：严重＝可被远程/低权限利用并造成内核或凭据失守；高＝明确的权限或供应链缺口；中＝可利用或明显降低可靠性、需要修复；低＝健壮性/可维护性/合规隐患。
+
+---
+
+## A. 权限与认证边界
+
+### R01 高｜控制端口只要求"本地会话用户"，且无代码签名校验
+- 位置：`src/kext/Ath10kUserClient.cpp:11`、`:64-65`
+- 事实：`clientHasPrivilege(task, kIOClientPrivilegeLocalUser)` 即"登录在本地控制台的用户"，非管理员。该端口暴露 `Scan/Connect/ReceiveEAPOL/SendEAPOL/InstallKeys/Rekey*/Authorize/Disconnect/Restart`（`:465-551`）。
+- 问题：任意本地会话内的进程（含以当前用户身份运行的恶意软件）打开 `clientType 0xa7100057` 即可读取全部 EAPOL 帧（ANonce/SNonce/MIC，可离线字典破解当前网络 PSK）、向固件写入任意 TK/GTK、打开受控端口、注入 802.11 帧。端口未校验客户端进程的签名/entitlement。
+- 影响：本机低权限进程即可窃取网络凭据并绕过系统 Wi-Fi 权限模型。
+- 建议：叠加代码签名（team/bundle id）或 entitlement 校验；至少把破坏性操作（InstallKeys/Authorize/Restart）绑定到发起 Connect 的同一进程并保留现有 `current_task() == openingTask` 检查。
+
+### R02 中｜四次握手的密码学校验完全在用户态，kext 无任何绑定
+- 位置：`src/kext/Ath10kUserClient.cpp:533-557`；`src/kext/Ath10kNetwork.cpp:1147-1164`
+- 问题：`InstallKeys` 只校验长度/`groupCipher`/索引形状；`Authorize` 只要求"上一次 EAPOL 发送成功且完成"，不校验发出的是否 M4、也不校验 M3 的 MIC/Replay/Nonce。supplicant 全部实现于 `src/shared/Ath10kSupplicant.hpp`（用户态）。
+- 影响：R01 的任何突破都会直接升级为"无需口令即可安装密钥并打开端口"；kext 无法发现握手被跳过或伪造。
+- 建议：至少让内核侧维护 EAPOL Replay Counter 单调性并要求 `securityPhase` 只能由"已验证 M3"推进（可由用户态提交 MIC 校验通过凭证 + 序号）；或在 kext 内实现 M3 校验。
+
+### R03 中｜GTK 索引 0 被放行，与 pairwise 槽位冲突
+- 位置：`src/kext/Ath10kUserClient.cpp:497`、`:534`（判据为 `r.data[49] > 3`）
+- 问题：802.11 中 key index 0 保留给 pairwise key，GTK 只能是 1–3。当前 `InstallKeys/RekeyGroup/RekeyPair` 都接受 0。
+- 影响：组密钥可写入与单播相同的槽位，RX 侧 KeyID 判定无法再区分单播/组播，削弱密钥域隔离。
+- 建议：统一改为 `r.data[49] >= 1 && r.data[49] <= 3`。
+
+### R04 中｜组播重密钥载荷的 TK 字段恒为全 0（隐式契约）
+- 位置：`src/shared/Ath10kSupplicant.hpp:320`（`copy(keys, candidate, keyPayloadLength)`，GTK 路径未填 TK）；对端 `src/kext/Ath10kUserClient.cpp:513`（`bcopy(r.data, s.temporalKey, 16)` 对 Rekey 同样执行）
+- 问题：GTK 重密钥时发送给内核的 56 字节中 TK 全为 0。当前之所以无害，仅因内核按 `s.securityPhase = pair ? 1 : 2`（`:521`）跳过阶段 1，且阶段 2 结束后 `wipe(s.temporalKey)`（`Ath10kNetwork.cpp:1136-1138`）。
+- 影响：阶段机或复用路径一旦调整，就会把全 0 的配对密钥装进固件（断链 + 单播机密性失效）。
+- 建议：GTK 重密钥时显式回填 `establishedPTK + 32` 的 16 字节 TK；或内核侧对 `RekeyGroup` 明确忽略/拒绝 TK 字段并写进 ABI 注释。
+
+### R05 中｜明文 EAPOL 全阶段放行，内核不维护 EAPOL 重放计数
+- 位置：`src/kext/Ath10kConnection.hpp:3023-3027`
+```cpp
+const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
+if (!encrypted) return eapol ? true : reject(ConnectionState::Plaintext);
+```
+- 问题：端口授权后（`securityPhase==5`）明文 EAPOL 仍一律放行并送用户态；不校验 EAPOL version/type/descriptor，也不维护每 peer 的 Replay Counter。
+- 影响：M1 无 MIC，可被注入者无限重放/伪造，反复把用户态推进到 rekey 候选态（见 R06），并延长握手窗口。
+- 建议：内核侧按 peer 维护 EAPOL Replay Counter 与类型白名单（仅 1/3 明文、2/4 加密），乱序/越界直接丢弃。
+
+### R06 中｜未认证的 M1 可直接把已建立状态回退为候选态
+- 位置：`src/shared/Ath10kSupplicant.hpp:214-229`、`:332`、`:148-154`
+- 问题：`state>=3` 时收到任何 replay 更新、nonce 变化的 M1，就 `random()` 新 SNonce、`derive()` 新 PTK 并把 `state` 置回 2（注释亦自认 M1 未认证）。
+- 影响：(a) 攻击者可让 STA 产出 M2，形成可无限按需采集的离线爆破材料；(b) `state=2` 期间真实 M3 因 ANonce 不匹配被丢弃，GTK 重密钥被冻结，最长 10 秒，可反复刷新。
+- 建议：把"候选 PTK/nonce"与"已建立状态"分离，仅在验证通过的 M3 后替换；对未认证 M1 做速率与次数限制。
+
+---
+
+## B. 内存、并发与资源
+
+### R07 中｜中断上下文持自旋锁执行最长 30 ms 的 `IODelay` 轮询
+- 位置：`src/kext/Ath10kRuntime.cpp:34-42`（`IOSimpleLockLockDisableInterrupt` 后调用 `_runtimePower.wake()`）；`src/kext/Ath10kRuntimePower.hpp:24-39`（`while (us < 30000) { ... delay(poll); }`）
+- 问题：`runtimeMMIOBegin` 对所有 MMIO 生效，包括中断 filter（`Ath10kRuntime.cpp:197-217` 的 `maskRuntimeWorkerIRQLocked()`，内部 4–5 次寄存器读写）。target 已睡时每次访问都要关中断忙等。
+- 影响：关中断 + 双自旋锁下最长 30 ms 忙等 → 中断延迟尖峰、掉包、看门狗风险；唤醒失败时每次中断都白等并可能把运行时判死（`_runtimeIRQMaskFailed`）。
+- 建议：ISR 内只做一次"已醒"检查（读一次 `RTC_STATE`，不等待），实际唤醒移交工作环/定时器。
+
+### R08 中｜work loop action 内 `IOSleep` 数十毫秒
+- 位置：`src/kext/Ath10kPCIDevice.cpp:6909`（`quiesceTargetAfterBMI()`）→ `:6872`、`:6877`（两次 `IOSleep(kColdResetDelayMs)`＝20 ms×2）；调用链入口 `:1099 controlWMIRuntime`、`Ath10kPower.cpp:131` 等均在 `runAction` 中执行
+- 问题：IOKit 明确禁止在 work loop action 中阻塞；该 work loop 是 `IOEthernetController::getWorkLoop()`，被网络栈共用。
+- 影响：一次 runtime stop 冻结共享 work loop 40–70 ms；在 `kIOMessageSystemWillSleep` 路径上还会拖住 PM 线程，睡眠宽限期紧张时可能超时。
+- 建议：把 reset/quiesce 拆成可重入分步动作（每步 `setTimeoutMS` 续跑），或移到专用 `thread_call`。
+
+### R09 中｜隔离路径下 DMA 映射永不释放
+- 位置：`src/kext/Ath10kPCIDevice.cpp:385-414`（`releaseDMA == false` 时整段跳过）、`:448`、`:522`；`Ath10kPower.cpp:532-533`（`free()` 中因 `_pci == nullptr` 直接返回 false）
+- 问题：`_dmaQuarantine` 或 `stopDMAForRelease()` 校验失败时不释放 CE 环、HTT RX 池（1023×2 KiB + 64 KiB×33）、WMI/BMI 缓冲与 `IODMACommand`，而 `free()` 又无法再释放。
+- 影响：一次隔离后重复 kextload/rematch 会持续泄漏内核内存与 IOVM 空间，只能重启回收；界面无任何提示。
+- 建议：隔离时把映射登记到可释放表并在 `free()` 中释放；同时发布显式 `Ath10kRebootRequired` 属性。
+
+### R10 中｜2 KB 内核栈数组（与同函数注释自相矛盾）
+- 位置：`src/kext/Ath10kPCIDevice.cpp:2663-2666`
+```cpp
+static constexpr UInt32 kServiceBuffers = 256;
+UInt16 ids[256], lengths[256], peers[256]; UInt8 statuses[256], chainCounts[256];
+```
+同类：`src/kext/Ath10kRxSetup.hpp:149`（`UInt16 addressIds[256]`）
+- 问题：注释写着"Never place an aggregate-sized array on the kernel stack"，但这里是 2048 字节栈帧，且位于 RX worker → IRQ action 调用链上。
+- 影响：不是溢出，但属于内核栈预算的隐性累积，再加同类数组即越线。
+- 建议：提升为成员（每次调用开头整体覆盖，无跨调用状态）。
+
+### R11 中｜RX 解析失败路径每帧 6 次 `setProperty`，无节流
+- 位置：`src/kext/Ath10kNetwork.cpp:629-636`
+- 问题：失败路径每次构造 6 个注册表属性（`OSNumber` + 加锁写属性表），帧内容与速率由对端完全控制；日志有 `_RL` 节流而这里没有。按 `kHTTRxBudget=64`、10 ms 一拍，理论上限约 3.8 万次/秒。
+- 影响：内核 CPU 与注册表锁竞争放大攻击，Wi-Fi 与整机响应性下降。
+- 建议：只累加计数器，或把最近一次错误汇总为成员，由 `publishConnection()` 统一发布。
+
+### R12 中｜RX 重排序缓冲约 2 MB，释放时机由对端控制
+- 位置：`src/kext/Ath10kRX.hpp:452`（`held == 128` 上限）、`:5`（`kRXBatchBytes = 16384`）；`src/kext/Ath10kNetwork.cpp:736-739`（每批 `IOMalloc`）
+- 问题：单批约 16.6 KB × 128 ≈ 2 MB 常驻内核内存；释放依赖序列号空洞填补，`poll()` 每 100 ms 才推进一次。
+- 影响：恶意 AP 可持续制造空洞维持满额，造成内核内存放大与分配压力。
+- 建议：改按字节预算（如 1 MB）限流，或缩小 `kRXSubframes`。
+
+### R13 低｜原始中断 handler 用非原子自增计数
+- 位置：`src/kext/Ath10kPCIDevice.cpp:760`（`++self->_irqObservedCount;`，对比 `Ath10kRuntime.cpp:214` 用的是 `OSIncrementAtomic`）
+- 影响：多 CPU 并发下丢计数，诊断属性偏低，可能误判"中断未到达"。
+- 建议：统一改为 `OSIncrementAtomic`。
+
+### R14 低｜PCIe/MSI 能力偏移被截断为 `UInt8`
+- 位置：`src/kext/Ath10kPCIDevice.cpp:687`、`:711`、`:731-742`；`Ath10kRuntime.cpp:56`；字段类型 `Ath10kPCIDevice.hpp:386/388`
+- 问题：`static_cast<UInt8>(_pcieCapOffset + 0x10)`，若偏移 ≥ 0xf0 会绕回配置空间低地址。按 PCIe/MSI 能力结构的最小尺寸推算，合法位置不会越过 0x100，因此**当前实际不可达**，但没有任何显式校验，属于"靠物理约束正确"。
+- 建议：偏移用 `UInt32` 计算，并在读写前校验 `capOffset + size <= 0x100`。
+
+### R15 低｜`Ath10kDMABuffer` 未禁用拷贝语义
+- 位置：`src/kext/Ath10kDMA.hpp:18-263`
+- 问题：类持有裸 `IODMACommand`/`IOBufferMemoryDescriptor` 并在 `release()` 中释放，但未删除拷贝构造/赋值。当前所有使用点都是引用，属"恰好未踩"。
+- 建议：`Ath10kDMABuffer(const Ath10kDMABuffer&) = delete;` 与 `operator=` 一并删除。
+
+---
+
+## C. 密钥与敏感数据
+
+### R16 中｜密钥 DMA 命令缓冲只在成功路径清零
+- 位置：`src/kext/Ath10kNetwork.cpp:1117`（仅命令完成路径 `AthSecurity::wipe(_connectionCommand...)`）
+- 问题：`buildSecurityWMI` 已把明文 TK/GTK 写入该 DMA 缓冲；`security-command-build` 失败、`security-ce-state`/`security-ce-sync`、响应超时、`endWMIRuntime` 等出口都不清零。
+- 影响：密钥在复位/重连前后长期驻留已映射的内核 DMA 内存。
+- 建议：在该事务的任何出口（含 `submitNetworkCE` 失败返回后）无条件清零。
+
+### R17 中｜IORegistry 发布邻近 AP 的 SSID/BSSID（任何本地用户可读）
+- 位置：`src/kext/Ath10kPCIDevice.cpp:1603-1614`
+```cpp
+snprintf(value, sizeof(value), "bssid=%02x:... ssid=\"%s\" hidden=%u ...", ...);
+setProperty(key, value);
+```
+- 问题：每次发布最多 64 条周边 AP 的 BSSID/SSID/加密类型到 IORegistry，`ioreg` 即可读取；SSID 有转义（不会越界），但语义上是隐私数据。
+- 影响：无特权进程可长期采集用户周边 Wi-Fi 环境（定位/画像）。
+- 建议：只发布计数/统计，或仅在调试构建中发布明细；明细走 UserClient（已鉴权通道）。
+
+### R18 中｜App 明文口令以 NSString/NSData 常驻，未擦除
+- 位置：`app/Main.mm:2722`（`dataUsingEncoding` 副本）、`:494-495`、`:2674`（`_pendingSwitchPassword` 跨断开流程保留）
+- 问题：PMK/nonce 有 `AthSecurity::wipe`，但口令本体的 NSString/NSData 副本没有等价清零，置 nil 不会擦除底层缓冲。
+- 影响：崩溃报告、`sampled`、swap、特权调试器均可恢复明文口令。
+- 建议：口令走 `NSMutableData`，用完 `AthSecurity::wipe`；不要用 NSString 跨流程携带。
+
+### R19 中｜Keychain 保护强度与 ad-hoc 签名不匹配
+- 位置：`app/Main.mm:756-771`（仅新增路径设 `kSecAttrAccessibleWhenUnlocked`，`SecItemUpdate` 路径不设 ACL）；`scripts/build-connectivity.sh:34`（`codesign --force --sign -`）
+- 问题：未使用 `kSecUseDataProtectionKeychain`/`SecAccessControl`；ad-hoc 签名使条目绑定的代码身份随每次重建的 cdhash 变化，可能导致读取被拒或反复授权。
+- 建议：改用 data-protection keychain + `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`，并用稳定开发者签名。
+
+### R20 低｜仅"选中网络"就从 Keychain 取明文口令回填输入框
+- 位置：`app/Main.mm:869-870`、`:1880-1883`
+- 影响：无需身份确认即把口令明文送入 UI 进程与输入框（屏幕录制风险，并放大 R18）。
+- 建议：不预填，改为"使用已保存口令"的显式操作，连接时内部取用。
+
+### R21 低｜日志含 EAPOL Key Information 元数据
+- 位置：`src/kext/Ath10kUserClient.cpp:493`
+- 问题：打印 key-info/长度（不含密钥、Nonce、MIC），默认为 Info 级（生产构建开启）。
+- 建议：降为 `Verbose`，只打印 `type` 与 `securityPhase`。
+
+---
+
+## D. 协议健壮性与可用性
+
+### R22 中｜QoS 帧头长度用 LLC 内容签名判定
+- 位置：`src/kext/Ath10kConnection.hpp:2958-2959`
+```cpp
+// LLC signature disambiguates both layouts and preserves compatibility.
+const UInt32 headerLength = qos && !(p[24] == 0xaa && p[25] == 0xaa && p[26] == 3) ? 26 : 24;
+```
+- 问题：非剥离布局下若 QoS Control 恰为 `aa aa` 且载荷首字节为 `03`，会被误判为 24 字节头，随后以太类型与载荷整体错位 2 字节（无越界，`length >= headerLength + 8` 仍有约束）。
+- 影响：AP 可让上层看到错位的以太类型/内容。
+- 建议：用描述符里的 QoS/`decap` 位判定头长，不要用内容签名。
+
+### R23 中｜EAPOL 队列满时丢弃整批（连带数据帧）
+- 位置：`src/kext/Ath10kNetwork.cpp:667-669`、`:687-695`
+- 问题：队列固定 4 槽；批内 EAPOL 超配额时 `return` 丢弃**整批**（含有效数据帧），逐帧超配额则静默丢弃；`4 - s.eapolCount` 是无符号减法，靠 `eapolCount <= 4` 不变式才安全。
+- 影响：握手重传风暴可导致建链失败、连带丢数据帧。
+- 建议：满队列时只丢 EAPOL 帧并计数告警，数据帧照常投递。
+
+### R24 中｜瞬时错误被升级为整个 runtime 拆除
+- 位置：`src/kext/Ath10kNetwork.cpp:580-591`（TX CE 状态错 → `stage=Failed`）、`:1094`/`:1226`（build 失败）；消费方 `Ath10kRuntime.cpp:309-312`（任何 error → `endWMIRuntime`）
+- 问题：`data-tx-ce-state`、`data-tx-ce-not-idle`、`security-command-build`、`management-build`、`connection-command-build` 等都混在同一错误通道，一律拆 runtime、重启固件初始化。
+- 影响：一次寄存器快照不匹配或参数异常就断网并重新加载固件，可用性代价过大且掩盖真实原因。
+- 建议：区分"可重试/单次关联失败/致命"三类；参数类错误只置 `s.error` 走 cancel，不拆 runtime。
+
+### R25 中｜无 PMF，明文管理帧只按 MAC 过滤
+- 位置：`src/kext/Ath10kConnection.hpp:2190-2201`（deauth/disassoc）；`src/shared/Ath10kSecurity.hpp:87`（显式拒绝 MFPR）
+- 问题：`stationRSN` 不含 PMF，且解析时拒绝"PMF 必需"的 AP，因此 deauth/CSA 仅校验源地址等于 BSSID。
+- 影响：同信道第三方伪造 deauth 或 CSA 即可断链或把站点逼到指定信道（关联 DoS / 信道劫持）。
+- 建议：至少对外上报"无 PMF 保护"的状态；策略上降低对明文 MLME 的信任，或后续引入 PMF capable。
+
+### R26 中｜CSA/ECSA Action 帧路径不校验接收信道
+- 位置：`src/kext/Ath10kConnection.hpp:2218`、`:2243`（`channelSwitchIEs` 未传 `rxChannel`，默认 0）；对比 beacon 路径 `:2204` 有信道约束
+- 影响：连接态快速扫描（会离开工作信道）期间，被扫信道上的伪造 CSA Action 帧即可触发信道切换流程（重启 vdev、重建 peer、重协商速率）。
+- 建议：Action 帧路径同样强制 `rxChannel == s.operatingChannel` 才允许变更。
+
+### R27 低｜阶段超时从"进入阶段"计时，未提交也可能判定超时
+- 位置：`src/kext/Ath10kNetwork.cpp:1191`
+- 问题：超时判据是 `nowMs - s.sinceMs >= 5000 && !wmiOwned && !txOwned`，但真正提交还要等 `txPauseMask`/credits 清空；固件 TX pause 或前序事务占用 worker 数秒就会在**尚未提交**时超时。
+- 影响：高负载下正常 Auth/Assoc 被误判为 `connection-stage-timeout`，表现为偶发连不上。
+- 建议：单独记录"首次提交时刻"，未提交阶段只受更长的等待上限约束。
+
+### R28 低｜组播白名单超容量时静默降级为"全放行"
+- 位置：`src/kext/Ath10kMulticast.hpp:19-20`（`all = n > capacity; count = all ? 0 : n;`）
+- 影响：上层以为在过滤，内核实际接受全部组播，无日志/计数器提示。
+- 建议：降级时提高日志级别并暴露计数。
+
+### R29 低｜缓冲零余量（易被后续改动破坏）
+- 位置：`src/kext/Ath10kConnection.hpp:2238-2240`（`bytes > 280` + `UInt8 ecsa[256]`，280 时写入到 255，余量 0）；同类 `Ath10kBSS.hpp:12`（`rsn[257]` 精确尺寸）
+- 建议：判据用 `sizeof` 推导（如 `bytes > 30 + sizeof(ecsa) - 6`），并加 `static_assert`。
+
+### R30 低｜看门狗在 rekey/扫描窗口被完全抑制
+- 位置：`src/kext/Ath10kConnection.hpp:820-831`（窗口内直接 `lastBeaconMs = nowMs` 并清空 `probe`）
+- 影响：这些窗口内 AP 消失不会被及时检测，最坏要等 15 s 握手超时或扫描结束，用户感知为"卡住"。
+- 建议：只暂停探测动作，保留 `lastBeaconMs` 基准，并对超长挂起主动判失效。
+
+### R31 低｜隐藏 SSID 的 `Connect index 1` 是死路径
+- 位置：`app/Main.mm:2448`、`:2645`（过滤 `flags & 2`），对端已实现 `Ath10kUserClient.cpp:394-399`；`Ath10kControl.hpp:86` 文档声称可用
+- 影响：ABI 文档与实现能力不一致（功能一致性，无安全影响）。
+- 建议：实现该表单，或在 ABI 注释/界面明确"不支持隐藏网络"。
+
+### R32 低｜App 用系统区域设置推断监管国家码
+- 位置：`app/Main.mm:2339-2350`（`[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode]` → `request.data[0..1]`）
+- 问题：把用户区域/语言设置当作物理所在国，传给 kext 用于扫描监管过滤。
+- 影响：在非本国使用或系统区域被改动时，会按错误的功率/信道上限扫描与关联（合规风险）。
+- 建议：由驱动监管配置或显式用户设置决定；区域与配置冲突时保守回退为"不做国家过滤"。
+
+### R33 低｜退出应用无确认，直接断开链路
+- 位置：`app/Main.mm:3355-3366`（`applicationWillTerminate:` 中 `_supplicant.reset()` + `IOServiceClose`，全文件无 `applicationShouldTerminate:`）
+- 影响：Cmd+Q/注销/强退会静默断开 Wi-Fi，与"保持 App 打开"的使用假设冲突。
+- 建议：实现 `applicationShouldTerminate:`，会话中断链前提示确认。
+
+---
+
+## E. 构建与供应链
+
+### R34 高｜CI 在缺 MacKernelSDK 时拉取未固定版本的默认分支并静态链接
+- 位置：`.github/workflows/ath10kmac-release.yml:88-91`
+```
+if [[ ! -d MacKernelSDK ]]; then git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK; fi
+```
+- 问题：无 commit/branch 固定、无校验和，产物 `libkmod.a` 直接静态链接进内核二进制。同时 `.gitmodules` 声称是 submodule，但仓库中 `MacKernelSDK/` 是 1232 个普通文件（无 gitlink），因此 `submodules: recursive` 与 README/Makefile 提示的 `git submodule update --init --recursive` 都是空操作，pin 事实上不存在。
+- 影响：CI 或任何裁剪检出都能被上游 HEAD 的改动影响内核代码。
+- 建议：删除回退 clone（缺失即失败），或固定到 tag/commit 并校验 sha256；`.gitmodules` 与目录形态统一。
+
+### R35 中｜第三方 action 未按 commit SHA 固定
+- 位置：`ath10kmac-release.yml:40`、`:72`（`actions/checkout@v6.1.0`）、`:202`（`upload-artifact@v7.0.2`）、`:220`（`download-artifact@v8.0.2`）
+- 问题：tag 可变，被改指向等同在本仓库执行任意代码（含带写权限的 release job）。
+- 建议：改为 `uses: action@<40 位 commit sha> # vX.Y.Z`。
+
+### R36 中｜发布件校验和"自产自消"，且无签名/公证
+- 位置：`ath10kmac-release.yml:190`、`:225-229`；`Makefile:103-106`（kext 从不 `codesign`）；`scripts/build-connectivity.sh:34`（仅 ad-hoc）
+- 问题：`.sha256` 与被校验包由同一 job 生成并同批上传，只能证明传输未损坏；`codesign --verify` 对 ad-hoc 签名恒通过，无法证明来源。
+- 影响：用户只能以降低安全策略（无签名 kext + `OSBundleRequired Network-Root`）方式使用。
+- 建议：Developer ID 签名 + 公证；确无条件时在发布说明中显式声明"未签名"并给出独立摘要校验方法。
+
+### R37 中｜固件准备脚本使用固定 `.tmp` 名并直接改写受版本控制的生成头
+- 位置：`scripts/prepare-firmware.py:402-404`
+```python
+tmp = path.with_name(path.name + ".tmp"); tmp.write_text(text); tmp.replace(path)
+```
+- 问题：固定临时文件名、无 `O_EXCL`/锁；目标 `src/kext/Ath10kPayload.hpp`（10.9 MB）受版本控制，目标为 `.PHONY` 每次都跑；而其它对象的头依赖用 `$(wildcard src/kext/*.hpp)`（`Makefile:71-81`）在解析期展开，`make -j` 下可能读到旧头或半写头。
+- 影响：不同 TU 间 payload 常量（`kFirmwareSize`/段表）不一致，且 CI 无 `git diff --exit-code` 检查。
+- 建议：`mkstemp` + `fsync` + `rename`；给所有对象加显式头依赖；CI 断言生成后工作树无差异。
+
+### R38 中｜监管数据生成器无输入校验且未接入构建
+- 位置：`scripts/generate-regulatory.py:39`（直读 `regulatory/db.txt`）、`:98`（写回 `Ath10kRegulatoryData.hpp`）、`:100-105`（事后才把 SHA256 写进 `SOURCE.md`）
+- 问题：输入没有强制校验和（对比 `prepare-firmware.py:39-51` 的 container SHA256 强校验），生成器未接入 Makefile/CI，提交的头文件与 `db.txt` 是否一致无人验证。
+- 影响：篡改 `db.txt` 或直接改生成头（放宽功率/信道）可静默进入构建。
+- 建议：对输入硬编码 SHA256 断言，并把"生成 + 比对"接入构建/CI。
+
+### R39 中｜配置脚本直接改模板 `Info.plist`，可能把测试 AP 凭据提交进仓库
+- 位置：`scripts/configure-open-network.py:33-36`、`:58-61`；`scripts/configure-regulatory.py:55`；`Makefile:103-105`（原样 `cp` 模板进发布 kext）
+- 影响：一次 `--ssid/--bssid` 配置就会把测试 AP 的 SSID/BSSID 明文留在受版本控制的模板里，并随 zip 分发。
+- 建议：配置写入独立、被 `.gitignore` 忽略的 profile，构建时合并。
+
+### R40 中｜Makefile 变量未加引号，`rm -rf $(BUILD_DIR)` 在含空格路径下有误删风险
+- 位置：`Makefile:1-2`（`PROJ_ROOT := $(shell pwd)`）、`:109`（`rm -rf $(BUILD_DIR)`）、`:106`、`:32-34`（`-isysroot $(SDK)` 等）
+- 问题：仓库自身产物名就含空格（`Ath10k Connectivity.app`）；工作区路径含空格时 `rm -rf` 会被拆成多个参数（例如 `/Users/me/My Project/build` → 删除 `/Users/me/My`）。
+- 建议：全部加引号：`rm -rf "$(BUILD_DIR)"`、`"$(OUT_BIN)"`、`"$(SDK)"`、`"$(MKSDK)"`。
+
+### R41 低｜脚本参数未校验
+- 位置：`scripts/build-connectivity.sh:4-5`、`:14-29`（`app_name=${1:-...}` → `build/$app_name`；heredoc 内 `${app_version}` 未校验格式）
+- 影响：`./scripts/build-connectivity.sh ../../x` 可把产物写到 `build/` 之外；版本号可注入 plist XML。
+- 建议：`app_name` 做 basename + 允许字符校验；版本号用 `^[0-9]+\.[0-9]+\.[0-9]+$` 断言。
+
+### R42 低｜忽略规则与仓库体积
+- 位置：`.gitignore:1-4`
+- 问题：未忽略 `*.tmp`（`prepare-firmware.py` 中断会留下 `Ath10kPayload.hpp.tmp`，`git add -A` 会提交）；仓库已提交 10.9 MB 生成头、2.5 MB 固件二进制与 1232 个 vendored SDK 文件，且无版本/SHA 记录。
+- 建议：忽略 `*.tmp` 与生成头，或由 CI 校验生成物哈希。
+
+### R43 低｜fork 未改 bundle identifier 与版本号
+- 位置：`templates/Ath10kMac.kext/Contents/Info.plist`（`br.com.jonasw8.driver.ath10kmac`、`1.0.0`）、`scripts/build-connectivity.sh:18`（`br.com.jonasw8.Ath10kConnectivity`）
+- 影响：与上游同名，同一机器上两个分支的 kext/App 会互相覆盖或冲突；版本号无法区分本分支改动。
+- 建议：换成本分支独立 identifier，并按语义化版本推进（`test_version_sync.py` 已保证 kext/App 一致）。
+
+---
+
+## F. 设计可维护性
+
+### R44 中｜连接状态机靠"枚举自增 + 区间比较"推进，无显式转移表
+- 位置：`src/kext/Ath10kConnection.hpp:25-36`（`LinkStage` 枚举）、`:156-345`（`ConnectionState` 约 200 个扁平字段）；`src/kext/Ath10kNetwork.cpp:1283`（`s.stage = static_cast<LinkStage>(static_cast<UInt32>(s.stage) + 1);`）、`:1810-1822`（`while` 跳阶段循环）
+- 问题：阶段推进与判定分散在约 500 行的 `serviceConnection` 中，安全不变式（密钥/重放/节流）散落在 5 处以上；新增阶段会使所有区间比较静默失效。
+- 影响：回归风险高，非法状态转移无断言可捕获。
+- 建议：改为显式 `(stage,event) → stage` 转移表 + 允许集断言，并把密钥/重放/端口状态收敛为独立子结构。
+
+### R45 低｜`Ath10kPCIDevice` 职责过重
+- 位置：`src/kext/Ath10kPCIDevice.hpp/.cpp`（8318 行；同时承担 probe/start/stop、DMA、CE、WMI、HTC、扫描、连接、电源、UserClient 端口）
+- 问题：单文件单类聚合所有子系统的入口，用户态请求、中断、定时器、PM 四类上下文共享同一批成员。
+- 影响：上下文约束只能靠注释维持（如 R07/R08 的阻塞问题正是这类约束被打破的产物），改动耦合度高。
+- 建议：按 DMA/传输/连接/电源拆出协作类，至少把 UserClient 控制路径独立成 `Ath10kControlChannel`。
+
+### R46 低｜`Ath10kPayload.hpp` 生成数据入库
+- 位置：`src/kext/Ath10kPayload.hpp`（108779 行）
+- 影响：diff 噪声巨大、评审不可行、合并冲突高发；其接口已带 `static_assert` 与范围校验，安全风险可控，但工程负担明显。
+- 建议：改为构建期生成 + 缓存（`PAYLOAD_CACHE=1` 已支持），不入库。
+
+---
+
+## 附：已核对且未发现问题的关键面（避免重复排查）
+
+- 寄存器访问：全部经 `Ath10kRegisterIO`，`valid32()` 校验 4 字节对齐与 `offset + 4 <= _length`；未发现由设备数据直接派生寄存器偏移的路径。
+- 环形缓冲索引：CE 环要求 entries 为 2 的幂，HTT 环一律 `& (kHTTRingEntries - 1)`；`id >= kHTTRxPosted`、`slot >= dstEntries`、链表超额在写入前拦截。
+- 设备可控长度：`htcSubmitControlFrame`、`bmiExchange`、`runWMIBootstrap`、`runWMIInit`、`drainWMIRuntime` 都校验描述符 `nbytes` 不超缓冲，再使用。
+- RX 路径：`decodeEthernetRX` 的 `length > bytes - 300`、`length > capacity`、`length < headerLength + 8` 约束齐全；A-MSDU 子帧与 802.11 分片重组有独立上界与 PN 连续性校验；非授权端口下普通数据帧无法进入 EAPOL 队列。
+- 固件/OTP 加载：`bmiMemoryRangeValid`、段 `offset/length` 对 `kFirmwareSize` 的校验、4 GiB 上界与 `boardAddressValid()` 完备；`Ath10kPayload` 全部为 `static constexpr` 且带 `sizeof` 断言。
+- 常量时间比较：`AthSecurity::equal` 用于 MIC/密钥比较；PTK 派生输入顺序、KEK/KCK/TK 偏移、RFC3394 解包与 `wpa_supplicant`/ath10k 一致。
+- 用户态-内核 ABI：`AthControl::Request/Response` 尺寸断言、`validRequestShape()` 逐操作校验、BSS 回复最大 309 B / 512 B、Info 112 B 偏移与 App 端 `BSSView::parse` 一致。
+- 并发：TX/RX/停接口/UserClient 全部串行在同一 `getWorkLoop()`；RX reserve 用独立 work loop + 自旋锁；中断侧只用 `IOSimpleLock`，锁序统一。
+- 密钥清理：`wipeConnectionSecrets` 覆盖 stop/free/`endWMIRuntime`；日志未输出 PSK/密钥明文（仅 R21 的 key-info 元数据）。
+- App：无 `NSURLSession`/网络请求，无 XPC/特权 helper（仅 `SMAppService`），`LSUIElement` + `applicationShouldTerminateAfterLastWindowClosed = NO`，未发现 root 提权路径；中英 `.strings` 263 键占位符一致。
+
+---
+
+## 建议修复批次（待确认）
+
+| 批次 | 内容 | 预计影响 |
+| --- | --- | --- |
+| P0 | R01、R02、R03、R05、R16、R34 | 权限与凭据边界、密钥残留、CI 供应链 |
+| P1 | R07、R08、R09、R10、R11、R12、R24 | 内核上下文阻塞、资源泄漏、可用性 |
+| P2 | R04、R06、R22、R23、R25、R26 | 协议状态机与帧解析健壮性 |
+| P3 | R17、R18、R19、R20、R21、R35–R40 | 隐私、App、构建脚本 |
+| P4 | R13–R15、R27–R33、R41–R46 | 低危、健壮性与可维护性 |
+
+---
+
+## P0 修复记录（2026-12-15，已实现，未提交）
+
+工作区改动，尚未 commit。验证：`sh scripts/run-tests.sh`、`sh scripts/run-maintenance-tests.sh` 全绿，`make kext` 构建 + 符号检查通过。
+
+### R01 → 控制端口单客户端 + 可选管理员策略
+- `Ath10kPCIDevice` 新增 `_controlPortLock`（`IOSimpleLock`，`start()` 分配、`free()` 释放）与 `_controlPortOwner`；`newUserClient` 在创建客户端前 `claimControlPort(client)`，第二个并发客户端返回 `kIOReturnExclusiveAccess`；`closeControl` 按客户端身份释放（幂等，不会误清别人的占用）。
+- 新增 Info.plist 开关 `Ath10kControlAdminOnly`（两个 personality 均默认 `false`）。置 `true` 时 `newUserClient` 只接受管理员。
+- 实现位置：[Ath10kUserClient.cpp](src/kext/Ath10kUserClient.cpp)、[Ath10kPCIDevice.hpp](src/kext/Ath10kPCIDevice.hpp)。
+- **残留风险（需产品决策）**：默认策略仍是"本地会话用户"，因此**第一个**打开端口的进程依然被信任；真正的收敛需要在 kext 内校验客户端代码签名/entitlement，而这与当前 ad-hoc 签名的配套 App 冲突。若你的使用场景允许，建议把 `Ath10kControlAdminOnly` 设为 `true` 并由管理员启动 App。
+
+### R05 → 内核侧 EAPOL-Key 类型与重放约束
+- 新增 `Ath10k::eapolKeyHeader()`（[Ath10kConnection.hpp](src/kext/Ath10kConnection.hpp)）：校验以太类型、EAPOL 版本/类型、RSN 描述符版本 2、802.1X 长度上界，并解析 Key Information（大端）与重放计数（大端）。
+- `releaseRXBatch` 在入队前丢弃非 EAPOL-Key、描述符版本非 2、以及重放计数回退的帧（计数新增 `eapolTypeDrops` / `eapolReplayDrops`，首帧记一次日志）。
+- `ConnectionState` 新增 `eapolRxReplay` / `eapolM3Replay` / `eapolM3Accepted` / `eapolTxReplay` / `eapolTxKeyInfo`；`wipeConnectionSecrets` 与 `Connect` 都会复位，保证跨关联不复用旧计数。
+
+### R02 → Authorize 与这一轮握手绑定（部分收敛）
+- `SendEAPOL` 现在拒绝 Ack 位置位的帧（AP 侧语义），并记录本次发送的 Key Information 与重放计数。
+- `Authorize` 额外要求：内核侧必须已收下 M3（Key Information `0x13ca`），且刚发出的必须是同一重放计数、带 MIC 位的 EAPOL-Key（M4）。
+- **说明**：MIC 只有用户态持有 KCK，kext 无法验签，因此这只能拒绝"跳过握手/乱序/复用旧报文"的授权，无法阻挡已经持有端口的恶意进程。彻底解决需要把 supplicant 移入内核，属于架构级改动，不在 P0 范围。
+
+### R03 → GTK 索引限定 1..3
+- `InstallKeys` / `RekeyGroup` / `RekeyPair` 的判据由 `r.data[49] > 3` 改为 `r.data[49] < 1 || r.data[49] > 3`，与 802.11（index 0 属 pairwise）一致。
+
+### R16 → 密钥命令缓冲全出口清零
+- 新增 `Ath10kPCIDevice::wipeSecurityCommand()`（[Ath10kPCIDevice.cpp](src/kext/Ath10kPCIDevice.cpp)），在 `stop()`、`free()`、`endWMIRuntime()` 三处清理路径调用；此前只有"命令正常完成"分支清零。
+
+### R34 → 移除 CI 中未固定版本的 MacKernelSDK 回退
+- [ath10kmac-release.yml](.github/workflows/ath10kmac-release.yml) 不再 `git clone` 上游默认分支；目录缺失直接失败并提示检出完整。
+- **遗留**：`.gitmodules` 仍声明 MacKernelSDK 为 submodule，而目录实际是 vendored 文件（无 gitlink）。删除该条目属于删文件操作，需要你确认后再做。
+
+### 同步更新的测试
+- [test_control.cpp](tests/test_control.cpp)：新增 GTK 索引 0 拒绝、Authorize 的 M3/M4 绑定（含反例）、合法 EAPOL-Key 帧构造。
+- [test_network_rx.cpp](tests/test_network_rx.cpp)：新增 `eapolDescriptor()`，EAPOL 用例改为形状合法的 RSN 帧。
+- [test_board_flow.cpp](tests/test_board_flow.cpp)：WMI runtime mock 补 `wipeSecurityCommand()` 空实现。
+
+---
+
+## P0 真机验证（2026-12-15 22:36，macOS 15.8.3 / QCA9377）
+
+kext `1.0.1` 注入 USB EFI 后启动即验证：
+
+| 项 | 结果 |
+| --- | --- |
+| 加载版本 | `kmutil showloaded` → `br.com.jonasw8.driver.ath10kmac (1.0.1)`，`Ath10kDriverVersion = 1.0.1` |
+| 关联与安全 | `Ath10kConnectionState = connected-wpa2`，`Ath10kSecurityPhase = 5`，`Ath10kSecurityGeneration = 1` |
+| 射频 | `HT40-1SS`，中心信道 38（5 GHz），`Ath10kLinkRXRateKbps = 135000` |
+| DHCP | `en2: inet 192.168.1.11`，默认路由经 `en2`，另获 IPv6 全局地址 |
+| 流量 | ping 网关 3/3 丢包 0%、3.6 ms；DNS 正常；HTTP 200 / 67 ms |
+| 运行态 | `Ath10kWMIRuntimeStatus = active-msi-worker`，`Ath10kDataTxErrors = 0` |
+
+结论：`securityPhase = 5` 只能由 `Authorize` 成功后推进，而 `Authorize` 现在要求"内核侧已收下 M3 + 刚发出同重放计数的 M4"，说明真实 AP 的帧形状、大端 Key Information 与重放计数与实现假设一致，P0 的 EAPOL 校验与握手绑定没有误伤真实链路。
+
+## P1 修复进展（2026-12-15）
+
+已完成（工作区改动，未提交；`run-tests.sh` / `run-maintenance-tests.sh` 全绿，`make kext` 通过）：
+
+- **R10 内核栈数组**：`serviceHTTRxOne` 的 5 个 256 元素数组（约 2 KB）移到 `Ath10kPCIDevice::_rxServiceScratch`。实测该函数栈帧 **2168 B → 184 B**。
+- **R11 属性写放大**：RX 解码失败路径的 7 次 `setProperty` 改为"首个样本 + 每 256 次刷新"，新增累计计数 `Ath10kDataRxDecodeFailures`。
+- **R24（前半）瞬时错误误拆链路**：新增 `Ath10k::dataTxErrorRetryable()`，把描述符发布前判出的 CE 快照/环同步错误按可重试处理（`kIOReturnOutputStall`，不释放 mbuf），最多 `kDataTxTransientRetries = 8` 次后才判定链路失效；新增 `stallTransient` / `txTransientRetries` 计数。
+- **R09（可见性）**：`publishDiagnosticProperties()` 输出 `Ath10kRebootRequired`，隔离态同时写到 PCI provider 属性上。**DMA 映射本身仍不释放**——释放会让仍在 DMA 的设备写已释放内存，那是这次泄漏的成因而非可修点。
+
+明确延后（需设计决策或真机时序验证）：
+
+- **R07 中断上下文 30 ms 忙等**：正确做法是 ISR 只做一次"已醒"检查（读一次 `RTC_STATE`），实际唤醒交给工作环；但 `Ath10kRegisterIO` 的读写钩子不区分上下文，需要给寄存器访问加"中断上下文"变体，并重新验证 INTx/MSI 两条路径的丢中断与 mask 失败处理。
+- **R08 work loop 内 `IOSleep`**：需要把 reset/quiesce 拆成可重入分步动作（每步 `setTimeoutMS` 续跑）或移到 `thread_call`，会改变 teardown 的同步语义。
+- **R12 RX 重排序内存上限**：改按字节预算需要实测吞吐与乱序场景，避免用内存换出丢包。
+- **R24（后半）构建类错误拆 runtime**：`serviceRuntime` 的错误分类会影响 WMI 各阶段的重试语义，需逐阶段梳理。

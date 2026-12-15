@@ -1325,6 +1325,15 @@ static void disconnectTests()
 }
 static void pipelineTests()
 {
+    // 只有"描述符发布前"的错误可以重试；doorbell/所有权不确定的错误必须致命。
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ce-state"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ce-not-idle"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ce-producer"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ring-sync"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-buffer-sync"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ring-publish"));
+    assert(!Ath10k::dataTxErrorRetryable("data-tx-doorbell"));
+    assert(!Ath10k::dataTxErrorRetryable(nullptr));
     ConnectionDriver d;
     d.connect();
     assert(d.networkUp);

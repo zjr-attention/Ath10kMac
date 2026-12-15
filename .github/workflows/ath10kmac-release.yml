@@ -85,9 +85,12 @@ jobs:
           command -v codesign
           python3 --version
 
-          # Also support source uploads that omit the SDK submodule.
+          # The SDK is vendored in this repository. A missing directory means the
+          # checkout is incomplete, not that an unpinned upstream branch should
+          # be fetched: libkmod.a is linked straight into the kext binary.
           if [[ ! -d MacKernelSDK ]]; then
-            git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+            echo "MacKernelSDK is missing; the checkout is incomplete." >&2
+            exit 1
           fi
           test -f MacKernelSDK/Headers/Availability.h
           test -f MacKernelSDK/Library/x86_64/libkmod.a

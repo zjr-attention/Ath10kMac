@@ -58,6 +58,15 @@ private:
         return payload().matchesTarget(_bmiTargetVersion, _bmiTargetType, _bmiTargetInfoLength);
     }
     IOUserClient *_controlOwner = nullptr;
+    // 控制端口是用户态唯一的特权入口。同一时刻只允许一个客户端持有它，
+    // 避免第二个进程与持有者竞争连接状态、或窃取 EAPOL 帧。
+    IOSimpleLock *_controlPortLock = nullptr;
+    IOUserClient *_controlPortOwner = nullptr;
+    // Ath10kControlAdminOnly=true 时要求管理员；默认保持本地会话用户，
+    // 因为配套 App 以普通用户身份运行（菜单栏 App，无特权 helper）。
+    bool _controlAdminOnly = false;
+    bool claimControlPort(IOUserClient *);
+    void releaseControlPort(IOUserClient *);
     bool _reprobeRequested = false, _systemSuspended = false;
     // Restart attempt/failure bookkeeping is serialized by the hardware gate.
     UInt32 _restartTerminationFailures = 0;
@@ -142,6 +151,8 @@ private:
     void publishConnection();
     void deliverNetworkRX(const UInt8 *, UInt8, UInt16, UInt16 indicatedLength = 0, UInt32 availableBytes = 2048, bool discardFlagSource = false);
     const char *serviceConnection(UInt64);
+    // 清零密钥命令 DMA 缓冲：TK/GTK 只在该事务存活期间驻留。
+    void wipeSecurityCommand();
     const char *serviceDisconnect(UInt64);
     const char *serviceChannelSwitch(UInt64);
     const char *serviceRadioMaintenance(UInt64);
@@ -352,6 +363,18 @@ private:
     UInt8 _rxAssembly[Ath10k::kRXAssemblyBytes] {};
     UInt8 _rxNormalized[Ath10k::kRXAssemblyBytes] {};
     const UInt8 *_rxServiceData[256] {};
+    // RX 解码失败诊断的采样状态：属性发布被限流，失败总数继续累加。
+    struct {
+        UInt32 failures = 0;
+        bool valid = false;
+    } _rxDecodeSample;
+    // HTT RX 单次服务批次的归属暂存区。ring 有 1023 条描述符，但一次最多
+    // 处理 256 个 buffer，5 个数组合计约 2 KB；放在 IOService 上而不是内核栈。
+    struct RxServiceScratch {
+        UInt16 ids[256] {}, lengths[256] {}, peers[256] {};
+        UInt8 statuses[256] {}, chainCounts[256] {};
+    };
+    RxServiceScratch _rxServiceScratch {};
     const char *chipName() const;
 
     IOPCIDevice *_pci = nullptr;

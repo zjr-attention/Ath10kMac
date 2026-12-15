@@ -578,6 +578,16 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet, void *)
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now, &ns);
     const char *error = submitDataPacket(data, length, ns / 1000000u);
+    // 提交前的 CE 快照/同步失败是瞬时状态：先让队列重试同一个 mbuf，
+    // 连续多次仍失败才拆链路。此处不能释放 packet，否则队列重试会用到
+    // 已释放的 mbuf。
+    if (error && Ath10k::dataTxErrorRetryable(error) && _connection.txTransientRetries < Ath10k::kDataTxTransientRetries) {
+        ++_connection.txTransientRetries;
+        ++_connection.stallTransient;
+        ATH10K_LOG_WARN_RL("tx", 64, "submit-retry reason=%s retries=%u stage=%u",
+                           error, _connection.txTransientRetries, static_cast<UInt32>(_connection.stage));
+        return kIOReturnOutputStall;
+    }
     freePacket(packet);
     if (error) {
         ATH10K_LOG_ERROR("tx", "submit-failed reason=%s stage=%u security=%u tx-errors=%u",
@@ -589,6 +599,7 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet, void *)
         // timer will tear down the runtime after this action has returned.
         return kIOReturnOutputDropped;
     }
+    _connection.txTransientRetries = 0;
     return kIOReturnOutputSuccess;
 }
 void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 peer, UInt16 indicatedLength, UInt32 availableBytes, bool discardFlagSource)
@@ -627,12 +638,21 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         indicatedLength = 0;
     }
     if (!Ath10k::appendRXBatch(_connection, _rxBatch, data, availableBytes, status, peer, indicatedLength, discardFlagSource)) {
-        setProperty("Ath10kDataRxLastAttention", Ath10k::connLE32(data + 4), 32);
-        setProperty("Ath10kDataRxLastDecap", (Ath10k::connLE32(data + 32) >> 8) & 3, 32);
-        setProperty("Ath10kDataRxLastDescriptorLength", Ath10k::connLE32(data + 24) & 0x3fff, 32);
-        setProperty("Ath10kDataRxLastIndicatedLength", indicatedLength, 32);
-        setProperty("Ath10kDataRxLastPeer", peer, 32);
-        setProperty("Ath10kDataRxLastStatus", status, 32);
+        // 这 6 个属性由对端完全控制的内容触发。每个失败帧都写注册表会被
+        // 空口速率放大（每拍最多 64 帧 × 6 次 setProperty），因此只保留
+        // 首个样本，之后每 256 次刷新一次，其余仅计数。
+        auto &sample = _rxDecodeSample;
+        ++sample.failures;
+        if (!sample.valid || (sample.failures & 0xffu) == 0) {
+            sample.valid = true;
+            setProperty("Ath10kDataRxDecodeFailures", sample.failures, 32);
+            setProperty("Ath10kDataRxLastAttention", Ath10k::connLE32(data + 4), 32);
+            setProperty("Ath10kDataRxLastDecap", (Ath10k::connLE32(data + 32) >> 8) & 3, 32);
+            setProperty("Ath10kDataRxLastDescriptorLength", Ath10k::connLE32(data + 24) & 0x3fff, 32);
+            setProperty("Ath10kDataRxLastIndicatedLength", indicatedLength, 32);
+            setProperty("Ath10kDataRxLastPeer", peer, 32);
+            setProperty("Ath10kDataRxLastStatus", status, 32);
+        }
     }
 }
 void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
@@ -689,6 +709,32 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                                    length, s.eapolCount, static_cast<UInt32>(s.stage), b.peer);
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                 continue;
+            }
+            // 内核侧只校验 EAPOL-Key 的形状与重放单调性（不含密钥材料）：
+            // 非 RSN 描述符或重放计数回退的握手帧一律不进队列，避免旧的
+            // 未认证 M1/M3 反复驱动用户态进入候选重密钥状态。
+            UInt16 keyInfo = 0;
+            UInt64 replay = 0;
+            if (!Ath10k::eapolKeyHeader(frame, length, keyInfo, replay)) {
+                if (++s.eapolTypeDrops == 1)
+                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-type-drop length=%u key-info=0x%04x dropped=%u",
+                                       length, keyInfo, s.eapolTypeDrops);
+                Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
+                continue;
+            }
+            if (replay < s.eapolRxReplay) {
+                if (++s.eapolReplayDrops == 1)
+                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-replay-drop replay=%llu accepted=%llu dropped=%u",
+                                       static_cast<unsigned long long>(replay),
+                                       static_cast<unsigned long long>(s.eapolRxReplay), s.eapolReplayDrops);
+                Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
+                continue;
+            }
+            s.eapolRxReplay = replay;
+            if (keyInfo == 0x13ca) {
+                // Message 3：记录重放计数，Authorize 必须与这轮 M4 对应。
+                s.eapolM3Replay = replay;
+                s.eapolM3Accepted = true;
             }
             bcopy(frame, s.eapolFrames[s.eapolWrite], length);
             s.eapolLength[s.eapolWrite] = static_cast<UInt16>(length);

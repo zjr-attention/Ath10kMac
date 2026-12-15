@@ -67,6 +67,11 @@ public:
     void freePacket(mbuf_t p) { delete p; }
     template <class... T>
     void setProperty(T...) { }
+    // 生产实现用它给解码失败属性做限流采样（属性发布本身在测试里是空操作）。
+    struct {
+        UInt32 failures = 0;
+        bool valid = false;
+    } _rxDecodeSample;
     void deliverNetworkRX(const UInt8 *, UInt8, UInt16, UInt16, UInt32, bool discardFlagSource = false);
     void finishNetworkRX();
     void releaseRXBatch(RXBatch &);
@@ -100,6 +105,29 @@ static void descriptor(UInt8 *d, const ConnectionState &s, UInt16 seq, UInt64 pn
     memcpy(d + 306, s.bssid, 6);
     d[312] = 8;
     d[314] = 0x45;
+}
+// 构造形状合法的明文 EAPOL-Key（默认 M1）。内核侧现在会校验 RSN 描述符、
+// 大端 802.1X 长度与重放计数，测试不能只写 0x88/0x8e 两个字节。
+static void eapolDescriptor(UInt8 *d, const ConnectionState &s, UInt16 seq, UInt64 pn, UInt16 keyInfo = 0x008a, UInt64 replay = 1)
+{
+    descriptor(d, s, seq, pn, false);
+    const UInt32 length = 113, body = length - 18;
+    htcWriteLE32(d + 24, length);
+    UInt8 *p = d + 300;
+    memset(p, 0, 128);
+    memcpy(p, s.local, 6);
+    memcpy(p + 6, s.bssid, 6);
+    p[12] = 0x88;
+    p[13] = 0x8e;
+    p[14] = 2;
+    p[15] = 3;
+    p[16] = static_cast<UInt8>(body >> 8);
+    p[17] = static_cast<UInt8>(body & 0xff);
+    p[18] = 2;
+    p[19] = static_cast<UInt8>(keyInfo >> 8); // Key Information 是大端
+    p[20] = static_cast<UInt8>(keyInfo & 0xff);
+    for (unsigned i = 0; i < 8; ++i)
+        p[23 + i] = static_cast<UInt8>((replay >> (8 * (7 - i))) & 0xff);
 }
 static void aggregate(UInt8 *d, const ConnectionState &s, bool invalid = false, bool plaintext = false)
 {
@@ -254,9 +282,7 @@ static void authorizationTransition()
     assert(d.interface.frames.size() == 1);
     s.portAuthorized = false;
     d._rxBatch.reset();
-    descriptor(desc, s, 4, 4, false);
-    desc[312] = 0x88;
-    desc[313] = 0x8e;
+    eapolDescriptor(desc, s, 4, 4);
     d.deliverNetworkRX(desc, 1, 7, 0, 2048);
     d.finishNetworkRX();
     assert(s.eapolCount == 1 && d.interface.frames.size() == 1);
@@ -324,9 +350,7 @@ int main()
     feed();
     assert(d.interface.frames.size() == 6 && s.rxReasons[ConnectionState::Plaintext] == 1);
     // Loss classification and secure EAPOL receive queue.
-    descriptor(desc, s, 3, 7, false);
-    desc[312] = 0x88;
-    desc[313] = 0x8e;
+    eapolDescriptor(desc, s, 3, 7);
     feed();
     assert(s.eapolCount == 1 && d.interface.frames.size() == 6);
     descriptor(desc, s, 4, 7);

@@ -10,6 +10,14 @@ OSDefineMetaClassAndStructors(Ath10kUserClient, IOUserClient)
 {
     return task && (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess || IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
 }
+// 叠加可选的管理员策略（Info.plist 的 Ath10kControlAdminOnly）。默认保持
+// 本地会话用户，因为配套 App 以普通用户身份运行；开启后该端口只接受管理员。
+static bool athControlAllowed(task_t task, bool adminOnly)
+{
+    if (adminOnly)
+        return task && IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    return athControlAllowed(task);
+}
 bool Ath10kUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
 {
     if (!athControlAllowed(task) || !super::initWithTask(task, security, type, properties))
@@ -61,27 +69,56 @@ IOReturn Ath10kPCIDevice::newUserClient(task_t task, void *security, UInt32 type
 {
     if (type != AthControl::clientType)
         return IOEthernetController::newUserClient(task, security, type, properties, out);
-    if (!athControlAllowed(task))
+    if (!athControlAllowed(task, _controlAdminOnly))
         return kIOReturnNotPrivileged;
     auto *client = new Ath10kUserClient;
     if (!client)
         return kIOReturnNoMemory;
+    // 控制端口是用户态唯一的特权入口：同一时刻只允许一个客户端。第二个
+    // 进程既不能与持有者竞争连接/密钥状态，也不能借端口读取别人的 EAPOL。
+    if (!claimControlPort(client)) {
+        client->release();
+        return _controlPortLock ? kIOReturnExclusiveAccess : kIOReturnNotReady;
+    }
     if (!client->initWithTask(task, security, type, properties)) {
         client->release();
+        releaseControlPort(client);
         return kIOReturnError;
     }
     client->setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
     if (!client->attach(this)) {
         client->release();
+        releaseControlPort(client);
         return kIOReturnError;
     }
     if (!client->start(this)) {
         client->detach(this);
         client->release();
+        releaseControlPort(client);
         return kIOReturnError;
     }
     *out = client;
     return kIOReturnSuccess;
+}
+bool Ath10kPCIDevice::claimControlPort(IOUserClient *client)
+{
+    if (!_controlPortLock || !client)
+        return false;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_controlPortLock);
+    const bool claimed = _controlPortOwner == nullptr;
+    if (claimed)
+        _controlPortOwner = client;
+    IOSimpleLockUnlockEnableInterrupt(_controlPortLock, state);
+    return claimed;
+}
+void Ath10kPCIDevice::releaseControlPort(IOUserClient *client)
+{
+    if (!_controlPortLock || !client)
+        return;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_controlPortLock);
+    if (_controlPortOwner == client)
+        _controlPortOwner = nullptr;
+    IOSimpleLockUnlockEnableInterrupt(_controlPortLock, state);
 }
 bool Ath10kPCIDevice::requestDeviceRestart()
 {
@@ -144,7 +181,7 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o)
     Ath10k::htcWriteLE32(o.data + 28, (_systemSuspended ? 1u : 0u) | (_dmaQuarantine ? 2u : 0u) | (_power.needsRestart ? 4u : 0u));
     o.data[32] = _connection.ssidLength;
     bcopy(_connection.ssid, o.data + 33, _connection.ssidLength);
-    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.0", 16);
+    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.2", 16);
     o.length = 112;
     const auto &r = _connection.radio;
     Ath10k::htcWriteLE32(o.data + 84, (r.requestedPS ? 1u : 0u) | (r.appliedPS ? 2u : 0u) | (r.step ? 4u : 0u));
@@ -188,6 +225,8 @@ IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client, const AthControl:
 }
 void Ath10kPCIDevice::closeControl(IOUserClient *client)
 {
+    // 端口占用必须在客户端关闭时释放，否则一次异常退出会永久挡住后续 App。
+    releaseControlPort(client);
     if (_wmiWorkLoop)
         _wmiWorkLoop->runAction(controlAction, this, client, nullptr, nullptr);
 }
@@ -413,6 +452,13 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             return kIOReturnUnsupported;
         }
         Ath10k::commitBSSSelection(s, candidate);
+        // A new association starts a new EAPOL-Key sequence: reset the replay
+        // baseline and the M3/M4 binding so an earlier handshake can never
+        // authorize this one.
+        s.eapolRxReplay = s.eapolM3Replay = s.eapolTxReplay = 0;
+        s.eapolTxKeyInfo = 0;
+        s.eapolM3Accepted = false;
+        s.eapolReplayDrops = s.eapolTypeDrops = 0;
         bcopy(self->_wmiInit.mac, s.local, 6);
         self->_controlOwner = static_cast<IOUserClient *>(who);
         s.error = "none";
@@ -480,6 +526,12 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             return reject(kIOReturnBusy, "eapol-busy");
         if (r.length < 18 || r.data[12] != 0x88 || r.data[13] != 0x8e || !Ath10k::sameMAC(r.data, s.bssid) || !Ath10k::sameMAC(r.data + 6, s.local) || AthSecurity::be16(r.data + 16) != r.length - 18)
             return reject(kIOReturnBadArgument, "eapol-argument");
+        // STA 只发送不带 Ack 的 EAPOL-Key（M2/M4/组密钥确认）。Ack 是 AP 侧
+        // 的语义，转发 AP 报文等于伪造握手方向，直接拒绝。
+        UInt16 keyInfo = 0;
+        UInt64 replay = 0;
+        if (!Ath10k::eapolKeyHeader(r.data, r.length, keyInfo, replay) || (keyInfo & 0x0080))
+            return reject(kIOReturnBadArgument, "eapol-key-header");
         uint64_t now = 0, ns = 0;
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now, &ns);
@@ -489,12 +541,13 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             self->endWMIRuntime(e);
             return kIOReturnError;
         }
-        const UInt16 keyInfo = r.data[15] == 3 && r.length >= 21 ? AthSecurity::be16(r.data + 19) : 0;
+        s.eapolTxKeyInfo = keyInfo;
+        s.eapolTxReplay = replay;
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] eapol-tx-submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n", s.txId, r.data[15], keyInfo, r.length, s.securityPhase);
         return kIOReturnSuccess;
     }
     if (r.operation == RekeyGroup || r.operation == RekeyPair) {
-        if (s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || r.length != 56 || r.data[48] != s.groupCipher || r.data[49] > 3 || !s.portAuthorized || s.securityPhase != 5 || s.wmiOwned || s.rekeyKind)
+        if (s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || r.length != 56 || r.data[48] != s.groupCipher || r.data[49] < 1 || r.data[49] > 3 || !s.portAuthorized || s.securityPhase != 5 || s.wmiOwned || s.rekeyKind)
             return reject(kIOReturnBusy, "rekey-busy");
         const UInt32 groupKeyLength = s.groupCipher == AthSecurity::cipherTKIP ? 32 : 16;
         if (groupKeyLength == 16)
@@ -531,7 +584,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         return kIOReturnSuccess;
     }
     if (r.operation == InstallKeys) {
-        if (r.length != 56 || r.data[48] != s.groupCipher || r.data[49] > 3 || s.securityPhase || s.portAuthorized)
+        if (r.length != 56 || r.data[48] != s.groupCipher || r.data[49] < 1 || r.data[49] > 3 || s.securityPhase || s.portAuthorized)
             return reject(kIOReturnBadArgument, "install-argument");
         if (s.groupCipher == AthSecurity::cipherCCMP)
             for (unsigned i = 16; i < 32; ++i)
@@ -553,6 +606,11 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
     if (r.operation == Authorize) {
         if (s.securityPhase != 3 || !s.lastTxEAPOL || s.txOwned || !s.txComplete || s.txStatus || s.eapolTxFailed)
             return reject(kIOReturnNotReady, "authorize-precondition");
+        // 把端口授权绑定到这一轮握手：必须先在内核侧收到 M3，且刚刚发出的
+        // 必须是同一重放计数、带 MIC 的 EAPOL-Key（M4）。虽然 MIC 本身只在
+        // 用户态可验证，这仍能拒绝跳过握手、乱序或复用旧报文才授权的情形。
+        if (!s.eapolM3Accepted || !(s.eapolTxKeyInfo & 0x0100) || s.eapolTxReplay != s.eapolM3Replay)
+            return reject(kIOReturnNotReady, "authorize-handshake-binding");
         s.authorizeRequested = true;
         return kIOReturnSuccess;
     }

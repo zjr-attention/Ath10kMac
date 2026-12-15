@@ -98,7 +98,11 @@ bool Ath10kPCIDevice::start(IOService *provider)
         const UInt32 value = timeout->unsigned32BitValue();
         _connection.beaconTimeoutMs = value >= 10000 && value <= 120000 ? value : 30000;
     }
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.0 (deferred device initialization)\n");
+    // 控制端口的权限策略：默认本地会话用户（配套 App 无特权 helper），
+    // 可由 Info.plist 收窄为只接受管理员。
+    if (auto *adminOnly = OSDynamicCast(OSBoolean, getProperty("Ath10kControlAdminOnly")))
+        _controlAdminOnly = adminOnly->isTrue();
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.2 (deferred device initialization)\n");
     setProperty("Ath10kPMInitialOnConfirmed", false);
     setProperty("Ath10kPowerDriverRegistered", false);
     setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
@@ -108,6 +112,9 @@ bool Ath10kPCIDevice::start(IOService *provider)
 
     _pmTraceLock = IOLockAlloc();
     setProperty("Ath10kPMTraceAvailable", _pmTraceLock != nullptr);
+    // 端口占用锁必须早于服务发布，newUserClient 依赖它做单客户端互斥。
+    _controlPortLock = IOSimpleLockAlloc();
+    setProperty("Ath10kControlAdminOnly", _controlAdminOnly);
     setProperty("Ath10kPMDriverGeneration", getRegistryEntryID(), 64);
     pmTraceSnapshot(Ath10k::PMTraceEvent::BeforeSuperStart, provider);
     if (!super::start(provider)) {
@@ -375,6 +382,7 @@ void Ath10kPCIDevice::stop(IOService *provider)
     }
     releaseWMIRuntime();
     Ath10k::wipeConnectionSecrets(_connection);
+    wipeSecurityCommand();
     releaseRXReserve();
 
     if (_reprobeRequested) {
@@ -459,6 +467,7 @@ void Ath10kPCIDevice::free()
     }
     releaseWMIRuntime();
     Ath10k::wipeConnectionSecrets(_connection);
+    wipeSecurityCommand();
     releaseRXReserve();
     if (releaseDMA) {
         _ceDiagBounce.release();
@@ -500,7 +509,21 @@ void Ath10kPCIDevice::free()
         IOLockFree(_pmTraceLock);
         _pmTraceLock = nullptr;
     }
+    if (_controlPortLock) {
+        IOSimpleLockFree(_controlPortLock);
+        _controlPortLock = nullptr;
+    }
+    _controlPortOwner = nullptr;
     super::free();
+}
+
+// 密钥命令缓冲必须在该事务的所有出口清零。只写"命令成功完成"路径会让
+// TK/GTK 在失败、超时、取消或运行时重置之后继续驻留已映射的 DMA 内存。
+void Ath10kPCIDevice::wipeSecurityCommand()
+{
+    if (!_connectionCommand.allocated())
+        return;
+    AthSecurity::wipe(_connectionCommand.virtualAddress(), static_cast<size_t>(_connectionCommand.length()));
 }
 
 bool Ath10kPCIDevice::prepareDeviceDMAMapper()
@@ -1327,6 +1350,7 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     // has the independent bus-master-disable verification as a fallback.
     const bool resetOK = quiesceTargetAfterBMI();
     Ath10k::wipeConnectionSecrets(_connection);
+    wipeSecurityCommand();
     if (resetOK)
         releaseTargetWake(_runtimeWakeAsserted);
     if (!wakeOK || !irqOK || !resetOK)
@@ -2661,9 +2685,14 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
     // on the IOService. Never place an aggregate-sized array on the kernel
     // stack, even though the ring itself has 1023 posted entries.
     static constexpr UInt32 kServiceBuffers = 256;
-    UInt16 ids[kServiceBuffers] {};
-    UInt16 lengths[kServiceBuffers] {}, peers[kServiceBuffers] {};
-    UInt8 statuses[kServiceBuffers] {}, chainCounts[kServiceBuffers] {};
+    // 5 个 256 元素数组（约 2 KB）挂在 IOService 上：它们在每次调用开头被
+    // 整体重置，没有跨调用状态，但留在栈上会吃掉中断/RX worker 的栈预算。
+    bzero(&_rxServiceScratch, sizeof(_rxServiceScratch));
+    auto &ids = _rxServiceScratch.ids;
+    auto &lengths = _rxServiceScratch.lengths;
+    auto &peers = _rxServiceScratch.peers;
+    auto &statuses = _rxServiceScratch.statuses;
+    auto &chainCounts = _rxServiceScratch.chainCounts;
     UInt32 count = 0, logical = 0, metadataConsumed = 0;
     bool last = false, splitMPDU = false;
     bzero(_rxServiceData, sizeof(_rxServiceData));
@@ -3527,7 +3556,7 @@ void Ath10kPCIDevice::validateRegisterLayer()
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO layer attached=%s length=0x%llx\n",
                       _regs.attached() ? "yes" : "no",
                       (unsigned long long)_regs.length());
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.0\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.2\n");
 
     if (!_regs.valid32(0))
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: ERROR BAR0 cannot satisfy even a 32-bit MMIO access\n");
@@ -7712,6 +7741,11 @@ const char *Ath10kPCIDevice::chipName() const
 void Ath10kPCIDevice::publishDiagnosticProperties()
 {
     publishWMIRuntimeProperties();
+    // DMA 隔离态下这些映射只能随重启回收（释放会让仍在 DMA 的设备写已释放
+    // 内存）。该状态必须由用户可见，而不是只留在日志里。
+    setProperty("Ath10kRebootRequired", _dmaQuarantine);
+    if (_dmaQuarantine && _pci)
+        _pci->setProperty("Ath10kRebootRequired", true);
     setProperty("Vendor", "Qualcomm Atheros");
     setProperty("Model", chipName());
     setProperty("Ath10kChip", chipName());
@@ -7821,7 +7855,7 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kPreparedOTPSHA256", payload().kOTPSHA256);
     setProperty("Ath10kOTPMilestoneSucceeded", _otpDownloadSucceeded && _otpExecuteSucceeded && _otpResultAccepted && (_bmiQuiesceSucceeded || _runtimeActive) && !_dmaQuarantine);
     setProperty("Ath10kBMIDoneSent", _boot.doneSent);
-    setProperty("Ath10kDriverVersion", "1.0.0");
+    setProperty("Ath10kDriverVersion", "1.0.2");
     setProperty("Ath10kHTCAttempted", _htcAttempted);
     setProperty("Ath10kWMIInitStatus", _wmiInit.status);
     setProperty("Ath10kWMIInitSubmitted", _wmiInit.submitted);

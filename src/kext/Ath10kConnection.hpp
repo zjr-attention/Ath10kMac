@@ -6,6 +6,8 @@
 namespace Ath10k {
 // Ethernet MTU excludes headers. Permit at most two in-band VLAN tags, not jumbo payloads.
 static constexpr UInt32 kEthernetMTU = 1500, kEthernetFrameMax = 14 + kEthernetMTU + 8;
+// 提交前的 CE 快照不一致最多重试这么多次，之后才判定链路失效。
+static constexpr UInt32 kDataTxTransientRetries = 8;
 inline bool ethernetFrameAllowed(const UInt8 *p, UInt32 n)
 {
     if (!p || n < 14 || n > kEthernetFrameMax)
@@ -248,6 +250,9 @@ struct ConnectionState {
     DataTxSlot dataTX[kDataTxSlots] {};
     UInt32 dataPending = 0, dataWrite = 0, dataRead = 0, dataHigh = 0, dataStalls = 0;
     UInt32 stallManagement = 0, stallFirmwarePause = 0, stallSlots = 0, stallOther = 0;
+    // 可重试的瞬时提交失败（CE 快照/环同步在描述符发布前判出）。
+    UInt32 stallTransient = 0;
+    UInt32 txTransientRetries = 0;
     UInt32 dataCompleted = 0, dataNoAck = 0, dataDiscard = 0;
     UInt64 txBytes = 0, rxBytes = 0, dataLatencyMs = 0, dataLatencyMaxMs = 0;
     DisconnectStage disconnect = DisconnectStage::None;
@@ -300,6 +305,12 @@ struct ConnectionState {
     UInt8 eapolFrames[4][512] {};
     UInt32 eapolRead = 0, eapolWrite = 0, eapolCount = 0;
     bool lastTxEAPOL = false, eapolTxFailed = false;
+    // EAPOL-Key 重放与类型跟踪（只有协议元数据，不含密钥材料）。内核侧用它
+    // 丢弃回退的旧握手、拒绝非 RSN 描述符，并把 Authorize 绑定到刚发出的 M4。
+    UInt64 eapolRxReplay = 0, eapolM3Replay = 0, eapolTxReplay = 0;
+    UInt16 eapolTxKeyInfo = 0;
+    bool eapolM3Accepted = false;
+    UInt32 eapolReplayDrops = 0, eapolTypeDrops = 0;
     RegulatoryPolicy regulatory {};
     WMIBSS ap {};
     UInt8 local[6] {}, ssid[32] {}, bssid[6] {}, ssidLength = 0;
@@ -391,10 +402,55 @@ inline void wipeConnectionSecrets(ConnectionState &s)
     for (auto &installed : s.groupInstalled)
         installed = false;
     s.eapolRead = s.eapolWrite = s.eapolCount = 0;
+    // 下一次关联必须重新建立 EAPOL-Key 重放基准，不能沿用上一条链路的计数。
+    s.eapolRxReplay = s.eapolM3Replay = s.eapolTxReplay = 0;
+    s.eapolTxKeyInfo = 0;
+    s.eapolM3Accepted = false;
+    s.txTransientRetries = 0;
     s.rekeyKind = 0;
     s.securityPhase = 0;
     ++s.securityGeneration;
     ++s.rxKeyEpoch;
+}
+// EAPOL-Key 头部的固定偏移（已被 802.11 头剥离的以太网视图）：
+// 14 EAPOL 版本、15 EAPOL 类型、16..17 802.1X 长度、18 描述符类型、
+// 19..20 Key Information、23..30 重放计数。只接受 RSN 描述符版本 2；
+// 返回 false 表示这帧不是可处理的 EAPOL-Key，调用方必须丢弃。
+inline bool eapolKeyHeader(const UInt8 *f, UInt32 bytes, UInt16 &keyInfo, UInt64 &replay)
+{
+    if (!f || bytes < 31 || f[12] != 0x88 || f[13] != 0x8e)
+        return false;
+    if (f[14] != 1 && f[14] != 2)
+        return false;
+    if (f[15] != 3 || f[18] != 2)
+        return false;
+    // 802.1X 长度字段（大端）不能超过帧长：截断的帧一律拒绝，尾部填充
+    // 允许存在（部分固件会把 802.11 填充带进上报长度）。
+    if (UInt32(AthSecurity::be16(f + 16)) + 18u > bytes)
+        return false;
+    keyInfo = AthSecurity::be16(f + 19); // Key Information 与重放计数都是大端。
+    if ((keyInfo & 7u) != 2)
+        return false;
+    replay = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        replay = (replay << 8) | f[23 + i];
+    return true;
+}
+// 这些错误都在 CE 描述符发布之前判出，设备没有取得缓冲区所有权，因此可以
+// 安全重试。CE 寄存器快照不一致通常是对端可见性滞后一拍，不应据此拆链路。
+inline bool sameText(const char *a, const char *b)
+{
+    if (!a || !b)
+        return false;
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+inline bool dataTxErrorRetryable(const char *reason)
+{
+    return sameText(reason, "data-tx-ce-state") || sameText(reason, "data-tx-ce-not-idle") || sameText(reason, "data-tx-ce-producer") || sameText(reason, "data-tx-ring-sync") || sameText(reason, "data-tx-buffer-sync") || sameText(reason, "data-tx-ring-publish");
 }
 inline int dataTxSlotForID(const ConnectionState &s, UInt16 id)
 {
