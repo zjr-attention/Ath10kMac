@@ -342,6 +342,9 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kDataTxPauseEvents", _connection.txPauseEvents, 32);
     setProperty("Ath10kDataTxPackets", _connection.txPackets, 32);
     setProperty("Ath10kDataTxErrors", _connection.txErrors, 32);
+    // 提交前 CE 快照/同步失败的保守重试次数；持续增长说明硬件可见性异常，
+    // 但仍远小于把整条链路拆掉一次的代价。
+    setProperty("Ath10kDataTxTransientRetries", _connection.stallTransient, 32);
     setProperty("Ath10kDataRxPackets", _connection.rxPackets, 32);
     setProperty("Ath10kDataRxDropped", _connection.rxDropped, 32);
     setProperty("Ath10kPacketDMAOwned", _connection.txOwned || _connection.dataPending);
