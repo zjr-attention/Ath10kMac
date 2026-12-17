@@ -324,6 +324,7 @@ public:
     void pmTraceEvent(Ath10k::PMTraceEvent, UInt32 = 0, UInt32 = 0, UInt32 = 0) { }
     void pmTraceRuntimeSample(UInt64) { }
     bool _pmStopping = false, _pmTeardownSafe = false, pmReady = true;
+    bool _publishBSSDetails = false; // 邻近 AP 明细默认不写 IORegistry（R17）
     bool pmReadyForRuntime() { return pmReady; }
     bool pmCanQuiesce() { return true; }
     void quarantineRuntimeWithoutMMIO(const char *) { assert(false); }

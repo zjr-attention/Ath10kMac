@@ -407,3 +407,95 @@ kext `1.0.1` 注入 USB EFI 后启动即验证：
 - **R08 work loop 内 `IOSleep`**：需要把 reset/quiesce 拆成可重入分步动作（每步 `setTimeoutMS` 续跑）或移到 `thread_call`，会改变 teardown 的同步语义。
 - **R12 RX 重排序内存上限**：改按字节预算需要实测吞吐与乱序场景，避免用内存换出丢包。
 - **R24（后半）构建类错误拆 runtime**：`serviceRuntime` 的错误分类会影响 WMI 各阶段的重试语义，需逐阶段梳理。
+
+## P1 第二批（2026-12-16，版本 1.0.3）
+
+已完成：
+
+- **R07（受限修复）中断上下文唤醒等待**：`RuntimePowerState::wake()` 增加 `maxWaitUs` 参数；`runtimeIRQFilter` 用 RAII 作用域维护 `_interruptDepth`，中断上下文只给 `kInterruptWakeTimeoutUs = 200 µs` 的"一次已醒"窗口，工作环路径保持原 30 ms。目标睡着且唤醒超时时按既有 MMIO 失败路径降级，不再关中断忙等数十毫秒。附测试：`test_runtime_power.cpp` 断言中断预算下延迟累计 < 30 ms 且失败计数 +1。
+- **R12 RX 重排序上限**：`held == 128`（≈2 MB）改为按字节预算推导的 `kReorderMaxHeld`（1 MB / (16 KB + 512 B) ≈ 61 批），仍由 `Ath10kRxReorder*` 属性可观测溢出。
+
+维持现状并说明理由：
+
+- **R08 work loop 内 `IOSleep`**：IOKit 的 work loop 跑在内核线程上，睡眠合法，只是阻塞同环的其它 action；该路径只在 teardown 时触发一次（两次 20 ms）。改为分步续跑会把同步 teardown 变异步，风险显著大于收益，**建议按可接受风险关闭**。
+- **R24 后半（构建类错误拆 runtime）**：需要逐阶段梳理 `serviceRuntime` 的重试语义，并重新验证 App 的 cancel/重连恢复路径，单独一批做。
+
+## P2 批次（2026-12-16，版本 1.0.4）
+
+已完成：
+
+- **R04 组重密钥载荷**：`RekeyGroup` 不再把载荷里的 TK 字段写进 `s.temporalKey`（只有 `RekeyPair` 才有新的成对密钥），消除"改一处阶段机就装进全 0 单播密钥"的隐式契约。测试：组重密钥前把 `temporalKey` 填 `0x5a`、载荷前 16 字节填 `0xff`，事后断言 `temporalKey` 未被改写。
+- **R23 EAPOL 队列满**：删除"批内 EAPOL 超配额就丢弃整批"的提前返回，改为逐帧丢弃并计数（数据帧不再被牵连）。测试：`eapolCount = 4` 时再投递一帧 EAPOL，断言只增加一次 EAPOL 丢弃、已投递帧数不变。
+- **R26 CSA/ECSA Action 帧信道校验**：`receiveStationManagement` 的 Action 路径现在要求 `rxChannel` 等于当前工作信道（未知时保持原行为），阻止快速扫描期间在被扫信道上伪造 CSA 触发切换。测试：同一帧在 149 信道被忽略、在工作信道被受理。
+- **R22 QoS 头长度判定**：改为显式的 `llcAt24 / llcAt26` 双向判定，两者都成立时取未剥离的 26 字节头。
+
+**对 R22 原判断的更正**：复查后确认原"可被构造帧误导导致载荷错位"的结论**不成立**——`p[24] == 0xaa` 会同时置上 QoS Control 的 A-MSDU 位，代码会先走 A-MSDU 路径；而 26 字节头布局里 `p[26]` 必然是 LLC 的 DSAP（0xaa），与 24 字节布局要求的 `p[26] == 3` 互斥。真实缺陷只是"两个位置都像 LLC 时缺一条确定性 tie-break"，风险等级应为**低**（健壮性），本次改动属防御性收紧，行为对合法帧无变化。
+
+维持延后：
+
+- **R06 未认证 M1 回退候选态**：要把"候选 PTK/nonce"与"已建立状态"分离，属 supplicant 状态机重构，需要新增重密钥固定向量并重跑 App 侧握手测试，单独一批做。
+- **R25 无 PMF**：需要引入 PMF capable 协商或策略层禁用明文 MLML 断链，属能力级改动。
+
+## P3 前两条（2026-12-17，版本 1.0.5）
+
+已完成：
+
+- **R17 邻近 AP 明细默认不发布**：`publishWMIRuntimeProperties()` 的 `Ath10kBSS<n>` 明细循环改由 Info.plist 的 `Ath10kPublishBSSDetails`（默认 `false`）控制，统计计数（`Ath10kBSSAccepted` / `Malformed` / `UnsupportedDropped` 等）照旧发布；`Ath10kPublishBSSDetails` 自身也作为属性暴露。配套 App 走 UserClient 的 BSS 请求，不依赖这些属性。
+- **R39 配置脚本不再改写受版本控制的模板**：`configure-open-network.py` / `configure-regulatory.py` 默认写入 `build/local/Info.plist`（首次调用从模板复制），Makefile 用 `KEXT_INFO` 在有覆盖层时优先打包它并打印来源。模板因此不会再出现测试 AP 的 SSID/BSSID。
+- 新增契约测试：`tests/test_local_config_overlay.py`（脚本默认目标 + Makefile 优先级）、`test_scan_coverage_contract.test_bss_details_are_opt_in`（明细必须 opt-in）。
+
+打开现场调试明细的方法：
+
+```bash
+python3 scripts/configure-regulatory.py --country CN          # 生成 build/local/Info.plist
+plutil -replace IOKitPersonalities.QCA6174.Ath10kPublishBSSDetails -bool true build/local/Info.plist
+plutil -replace IOKitPersonalities.QCA9377.Ath10kPublishBSSDetails -bool true build/local/Info.plist
+make kext                                                     # 自动用上覆盖层
+```
+
+## P3 第二批（2026-12-17，版本 1.0.6）
+
+已完成：
+
+- **R21 EAPOL 发送日志降级**：`eapol-tx-submit` 从 Info 降为 Verbose（默认构建不再输出握手元数据）。
+- **R40 Makefile 路径加引号 + 空格守卫**：`-isysroot`/`-I`/`-F`/`libkmod*.a`/`mkdir -p`/`-o`/`rm -rf` 全部加引号；仓库路径含空格时 make 直接报错（`仓库路径包含空格：…`），避免 `rm -rf` 被拆参数误删。
+- **R41 App 构建脚本参数校验**：`build-connectivity.sh` 拒绝含 `/`、`.`、`..` 的 bundle 名（防止产物写到 build/ 之外），并校验版本号为 `major.minor.patch`（版本号会原样嵌入 Info.plist XML）。
+- **R42 `.gitignore`**：新增 `*.tmp`（`prepare-firmware.py` 中断会留下 `Ath10kPayload.hpp.tmp`）。
+- 契约测试：`test_makefile_dependencies.test_path_variables_are_quoted_and_spaced_root_is_rejected`、`test_local_config_overlay.test_app_build_validates_name_and_version`。
+
+明确延后（需要产品决策或 UI 验证）：
+
+- **R18 / R20 App 口令内存与回填**：这两条要重排 `Main.mm` 的口令流转（用 `NSMutableData` 承载并显式擦除、取消 Keychain 明文回填），改完必须在真机上点一遍"选网络→输密码→连接→重连"的完整流程，不适合盲改。
+- **R43 bundle identifier**：改名会影响 Keychain 条目、`SMAppService` 登录项注册与既有用户数据迁移，属发布决策。
+- **R35 CI action 按 SHA 固定**：需要各 action 的实际 40 位 commit SHA，我不能凭空生成（写错会让 CI 直接失败）。
+
+## P3 第三批：构建完整性（2026-12-17，不改变内核二进制）
+
+已完成：
+
+- **R37 生成头与固件准备**：`prepare-firmware.py` 改为 `tempfile.mkstemp` + `fsync` + `os.replace`（唯一临时文件，无固定 `.tmp` 竞争）；Makefile 增加 `$(OBJS): src/kext/Ath10kPayload.hpp`，使 `make -j` 不会早于生成步骤开始编译。
+- **R38 监管数据钉死**：`generate-regulatory.py` 新增 `PINNED_SHA256`（`db.txt` / `regd.h` / `regd_common.h`），输入被改动直接报错；新增 `--check` 模式比对提交的 `Ath10kRegulatoryData.hpp` 是否逐字节一致；`make kext` 依赖新的 `check-regulatory` 目标，CI 与本地同时生效。
+- **R36 发布件签名透明化**：CI 不再依赖对 ad-hoc 签名恒通过的 `codesign --verify` 作为来源证明，改为在 `BUILD-INFO.txt` 里显式记录 `Kext signing` / `App signing` / `Notarized: no` 与两个二进制的 SHA-256，并在步骤摘要里声明"未做 Developer ID 签名与公证，--verify 只证明 bundle 完整性"。
+- 新增契约测试：`test_release_packaging.py`（3 条）、`test_regulatory_data_sync.py`（2 条）、`test_makefile_dependencies` 增加 payload 依赖与原子写断言。
+
+**本批不需要重新部署**：内核源码未改动，`make -B kext` 重建后的二进制与已部署的 1.0.6 逐字节一致（SHA-256 `3275197090d8d6bd…`、UUID `1FE09E64-…`）。
+
+## R06 supplicant 候选态隔离（2026-12-17，版本 1.0.7）
+
+问题回顾：`state` 同时表示"已建立"和"候选重密钥"，未认证的 M1 会把 `state` 从 3 打回 2，于是
+(a) 组密钥重密钥分支（要求 `state >= 3`）被冻结最长 10 秒且可被反复刷新；
+(b) 攻击者可用自选 ANonce 无限次驱动 STA 生成 M2（离线爆破素材）。
+
+改动（`src/shared/Ath10kSupplicant.hpp`）：
+
+1. **候选与已建立状态分离**：候选期间 `state` 保持 3，改由 `pairRekey` 标记候选；`pairwisePending()` 只看 `pairRekey`。新 M1 只有在没有候选时才创建候选材料（SNonce/PTK），已有候选时只接受同一轮重传（重发同一份 M2），不再重新生成 nonce。
+2. **组密钥重密钥不再被冻结**：`mic()` / `unwrap()` / `response()` 增加 KCK/KEK 参数；组密钥路径固定用 `establishedPTK`，因此候选存在时真实 GTK 重密钥照常可用。
+3. **候选 M3 走校验路径**：`state >= 3 && !pairRekey` 才进入"已建立 M3 重传"快捷分支；有候选时走正常 MIC 校验与密钥提升（`PairKeys`）。候选密钥数据非法时取消候选并返回 `Ignore`，不再 `Fatal` 拆链路。
+4. **未认证 M1 冷却**：`receiveAt()` 提供时间戳，两次候选创建之间至少间隔 `kPairRekeyCooldownMs = 5000`；直接调用 `receive()`（时间戳为 0）保持原行为，旧调用方与测试不受影响。
+
+新增回归（`tests/test_security.cpp::candidateIsolationTests`）：
+
+- 候选存在期间真实 GTK 重密钥仍返回 `GroupKeys`，随后真实 M3 仍能把候选提升为 `PairKeys`（改动前这里会 `Ignore`，属结构性验证）；
+- 伪造 M1 在冷却窗口内被拒（3000/5999 ms → `Ignore`），窗口结束后（6000 ms）恢复，且已建立 PTK 未被破坏。
+
+部署说明：supplicant 只在 `app/Main.mm` 中使用，**kext 逻辑未变**；本次需要替换的是 App bundle。

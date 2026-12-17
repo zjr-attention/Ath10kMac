@@ -1,6 +1,11 @@
 #pragma once
 #include "Ath10kTarget.hpp"
 namespace Ath10k {
+// 目标唤醒轮询上界。工作环路径沿用既有 30 ms；中断 filter 只留一次"已醒"
+// 窗口——正常路径下 awake 为真，根本不会进入轮询，所以这条上限只在目标
+// 真的睡着时生效，用来保证 ISR 不会关着中断忙等几十毫秒。
+static constexpr UInt32 kRuntimeWakeTimeoutUs = 30000;
+static constexpr UInt32 kInterruptWakeTimeoutUs = 200;
 // Protected by the driver's short wake lock. No sleep/allocation in the ISR.
 // SOC_WAKE and RTC remain accessible while the target sleeps; all other MMIO
 // must acquire wake before access, as in Linux pci.c wake/sleep references.
@@ -9,7 +14,7 @@ struct RuntimePowerState {
     UInt32 wakes = 0, sleeps = 0, failures = 0, rx = 0, tx = 0, wmi = 0;
     UInt64 activeMs = 0;
     template <class Read, class Write, class Delay>
-    bool wake(Read read, Write write, Delay delay)
+    bool wake(Read read, Write write, Delay delay, UInt32 maxWaitUs = kRuntimeWakeTimeoutUs)
     {
         if (awake)
             return true;
@@ -21,7 +26,7 @@ struct RuntimePowerState {
             return false;
         }
         UInt32 us = 0, poll = 5;
-        while (us < 30000) {
+        while (us < maxWaitUs) {
             UInt32 value = 0;
             if (!read(rtc, value) || value == 0xffffffffu) {
                 ++failures;

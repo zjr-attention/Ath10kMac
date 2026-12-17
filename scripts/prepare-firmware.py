@@ -8,11 +8,13 @@ Only src/kext/Ath10kPayload.hpp is written; no prepared/ directory is needed.
 """
 import argparse
 import hashlib
+import os
 import json
 import re
 from pathlib import Path
 import struct
 import sys
+import tempfile
 
 BOARD_MAGIC = b"QCA-ATH10K-BOARD\0"
 FW_MAGIC = b"QCA-ATH10K\0"
@@ -399,9 +401,18 @@ def prepare(root):
     path = root / "src/kext/Ath10kPayload.hpp"
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.read_text(encoding="utf-8") != text:
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        # 唯一临时文件 + os.replace：并发或中断的生成不会互相覆盖，也不会
+        # 留下固定名字的半写文件（.tmp 已加入 .gitignore）。
+        fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(text)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     report_path = root / "build/firmware-report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

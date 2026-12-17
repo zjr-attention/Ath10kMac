@@ -667,15 +667,13 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
         Ath10k::rxDrop(s, Ath10k::ConnectionState::Key);
         return;
     }
-    UInt32 eapols = 0;
     if (s.secure)
         for (UInt32 i = 0; i < b.count; ++i) {
             const UInt8 *frame = b.data + b.offsets[i];
             if (frame[12] == 0x88 && frame[13] == 0x8e) {
-                ++eapols;
                 if (b.lengths[i] > 512 || !Ath10k::sameMAC(frame + 6, s.bssid)) {
-                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-invalid length=%u batch=%u eapols=%u stage=%u",
-                                       b.lengths[i], b.count, eapols, static_cast<UInt32>(s.stage));
+                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-invalid length=%u batch=%u index=%u stage=%u",
+                                       b.lengths[i], b.count, i, static_cast<UInt32>(s.stage));
                     Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                     return;
                 }
@@ -687,10 +685,8 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 return;
             }
         }
-    if (eapols > 4 - s.eapolCount) {
-        Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
-        return;
-    }
+    // 队列满时只丢该帧（下面的逐帧分支已经处理），不再整批丢弃：同批次的
+    // 普通数据帧不应因为握手报文拥塞被一起丢掉。
     if (!Ath10k::acceptSecureRX(s, b.descriptor, b.data + b.offsets[0], b.lengths[0], b.peer)) {
         if (s.rxLastReason == Ath10k::ConnectionState::Security) {
             s.rxSecurity.msduCount = b.count;

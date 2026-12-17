@@ -66,6 +66,14 @@ class ScanCoverageContractTests(unittest.TestCase):
         self.assertIn("unsupported-security-dropped", BSS)
         self.assertIn('setProperty("Ath10kBSSUnsupportedDropped", _wmiBSS.unsupportedDropped, 32)', DEVICE)
 
+    def test_bss_details_are_opt_in(self):
+        # R17: 邻近 AP 的 SSID/BSSID 属隐私数据，IORegistry 默认对本地用户可读，
+        # 因此明细必须由 Info.plist 的 Ath10kPublishBSSDetails 显式打开。
+        self.assertIn('setProperty("Ath10kPublishBSSDetails", _publishBSSDetails)', DEVICE)
+        self.assertIn("for (UInt32 i = 0; _publishBSSDetails && i < _wmiBSS.count", DEVICE)
+        self.assertIn('getProperty("Ath10kPublishBSSDetails")', DEVICE)
+        self.assertIn('Ath10kBSSDetails', (ROOT / "templates/Ath10kMac.kext/Contents/Info.plist").read_text(encoding="utf-8").replace("Ath10kPublishBSSDetails", "Ath10kBSSDetails"))
+
     def test_wmi_runtime_stop_reason_survives_device_restart(self):
         # Forensics: endWMIRuntime's reason is the only trace of why the
         # runtime died, but an adapter restart recreates the device instance.

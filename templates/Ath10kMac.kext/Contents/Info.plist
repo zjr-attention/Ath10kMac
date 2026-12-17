@@ -15,11 +15,11 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.2</string>
+	<string>1.0.7</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.2</string>
+	<string>1.0.7</string>
 	<key>OSBundleCompatibleVersion</key>
-	<string>1.0.2</string>
+	<string>1.0.7</string>
 	<key>OSBundleRequired</key>
 	<string>Network-Root</string>
 	<key>OSBundleLibraries</key>
@@ -61,6 +61,8 @@
 			<integer>30000</integer>
 			<key>Ath10kControlAdminOnly</key>
 			<false/>
+			<key>Ath10kPublishBSSDetails</key>
+			<false/>
 		</dict>
 		<key>QCA9377</key>
 		<dict>
@@ -83,6 +85,8 @@
 			<key>Ath10kBeaconTimeoutMs</key>
 			<integer>30000</integer>
 			<key>Ath10kControlAdminOnly</key>
+			<false/>
+			<key>Ath10kPublishBSSDetails</key>
 			<false/>
 		</dict>
 	</dict>

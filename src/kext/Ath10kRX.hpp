@@ -3,6 +3,10 @@
 
 namespace Ath10k {
 static constexpr UInt32 kRXAssemblyBytes = 16384 + 300, kRXBatchBytes = 16384, kRXSubframes = 192;
+// 重排序队列按字节预算限流：单批 sizeof(RXBatch) 约 16.6 KB，128 批接近
+// 2 MB 且可由对端通过制造序列号空洞长期占满。上限固定为约 1 MB。
+static constexpr UInt32 kReorderBudgetBytes = 1u << 20;
+static constexpr UInt32 kReorderMaxHeld = kReorderBudgetBytes / (kRXBatchBytes + 512);
 inline const char *rxDropName(ConnectionState::RxDrop reason)
 {
     const char *names[] = { "status", "integrity", "length", "peer", "decap", "aggregate",
@@ -449,7 +453,7 @@ struct RXReorder {
             rxDrop(s, ConnectionState::Duplicate);
             return;
         }
-        if (held == 128) {
+        if (held >= kReorderMaxHeld) {
             ++overflow;
             rxDrop(s, ConnectionState::Allocation);
             return;

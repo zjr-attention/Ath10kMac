@@ -65,6 +65,9 @@ private:
     // Ath10kControlAdminOnly=true 时要求管理员；默认保持本地会话用户，
     // 因为配套 App 以普通用户身份运行（菜单栏 App，无特权 helper）。
     bool _controlAdminOnly = false;
+    // Ath10kPublishBSSDetails=true 时把邻近 AP 的 SSID/BSSID 写进 IORegistry
+    // （现场调试用）。默认关闭：这些是隐私数据，而 IORegistry 对本地用户可读。
+    bool _publishBSSDetails = false;
     bool claimControlPort(IOUserClient *);
     void releaseControlPort(IOUserClient *);
     bool _reprobeRequested = false, _systemSuspended = false;
@@ -247,6 +250,9 @@ private:
     bool unmaskRuntimeWorkerIRQLocked();
     IOSimpleLock *_runtimeIRQLock = nullptr;
     UInt32 _runtimeIRQUnmaskStep = 0, _runtimeIRQUnmaskEnableValue = 0;
+    // 中断 filter 的执行深度（0 = 非中断上下文）。只用来选唤醒轮询预算，
+    // 读到陈旧值最多让一次 MMIO 多等 200 µs，不参与任何状态判断。
+    UInt32 _interruptDepth = 0;
     static bool runtimeIRQFilter(OSObject *, IOFilterInterruptEventSource *);
     static void runtimeIRQAction(OSObject *, IOInterruptEventSource *, int);
     bool prepareRuntimePower();

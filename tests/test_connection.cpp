@@ -302,6 +302,42 @@ static void rxTests(const Ath10k::ConnectionState &s)
     Ath10k::htcWriteLE32(d + 24, 14);
     memcpy(f, s.local, 6);
     assert(Ath10k::decodeEthernetRX(s, d, sizeof(d), 1, s.peerId, out, sizeof(out)) == 14);
+
+    // QoS 头长度判定：固件剥离 QoS Control 时 LLC 紧跟 24 字节头；
+    // 未剥离时 QoS Control 位于 24..25、LLC 位于 26..28。两者都像 LLC
+    // 前缀时必须选 26，否则载荷会整体错位 2 字节。
+    memset(d, 0, sizeof(d));
+    Ath10k::htcWriteLE32(d + 4, 0x80000000);
+    Ath10k::htcWriteLE32(d + 32, 1 << 8);
+    f[0] = 0x88; // QoS data
+    f[1] = 0x02;
+    memcpy(f + 4, s.local, 6);
+    memcpy(f + 10, s.bssid, 6);
+    memcpy(f + 16, source, 6);
+    // 剥离布局：24..26 = aa aa 03
+    f[24] = f[25] = 0xaa;
+    f[26] = 3;
+    f[27] = f[28] = f[29] = 0;
+    f[30] = 8;
+    f[31] = 6;
+    f[32] = 0x5a;
+    Ath10k::htcWriteLE32(d + 24, 33);
+    assert(Ath10k::decodeEthernetRX(s, d, sizeof(d), 1, s.peerId, out, sizeof(out)) == 15);
+    assert(out[12] == 8 && out[13] == 6 && out[14] == 0x5a);
+    // 未剥离布局（QoS Control 在 24..25，LLC 在 26..28，A-MSDU 位为 0）：
+    // 必须按 26 字节头解出 8/7 与载荷。注意 p[24]=0xaa 会置 A-MSDU 位，
+    // 那种帧走 A-MSDU 路径，由 amsduTests 覆盖。
+    f[24] = 0x2a;
+    f[25] = 0x00;
+    f[26] = f[27] = 0xaa;
+    f[28] = 3;
+    f[29] = f[30] = f[31] = 0;
+    f[32] = 8;
+    f[33] = 7;
+    f[34] = 0x6b;
+    Ath10k::htcWriteLE32(d + 24, 35);
+    assert(Ath10k::decodeEthernetRX(s, d, sizeof(d), 1, s.peerId, out, sizeof(out)) == 15);
+    assert(out[12] == 8 && out[13] == 7 && out[14] == 0x6b);
 }
 static void amsduTests(const Ath10k::ConnectionState &source)
 {
@@ -1334,6 +1370,20 @@ static void pipelineTests()
     assert(Ath10k::dataTxErrorRetryable("data-tx-ring-publish"));
     assert(!Ath10k::dataTxErrorRetryable("data-tx-doorbell"));
     assert(!Ath10k::dataTxErrorRetryable(nullptr));
+    // 关联级错误只结束本次关联；WMI 引导链的构建失败必须仍拆运行时。
+    assert(Ath10k::associationLevelError("connection-command-build"));
+    assert(Ath10k::associationLevelError("management-build"));
+    assert(Ath10k::associationLevelError("security-command-build"));
+    assert(Ath10k::associationLevelError("disconnect-command-build"));
+    assert(Ath10k::associationLevelError("channel-switch-build"));
+    assert(Ath10k::associationLevelError("stats-maintenance-build"));
+    assert(Ath10k::associationLevelError("scan-build"));
+    assert(!Ath10k::associationLevelError("wmi-echo-build"));
+    assert(!Ath10k::associationLevelError("vdev-create-build"));
+    assert(!Ath10k::associationLevelError("rx-setup-build"));
+    assert(!Ath10k::associationLevelError("radio-build"));
+    assert(!Ath10k::associationLevelError("data-tx-completion-timeout"));
+    assert(!Ath10k::associationLevelError(nullptr));
     ConnectionDriver d;
     d.connect();
     assert(d.networkUp);

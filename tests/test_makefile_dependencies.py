@@ -20,6 +20,29 @@ class MakefileDependencyTests(unittest.TestCase):
         self.assertGreaterEqual(len(compile_lines), 2)
         self.assertTrue(all("$(DEPFLAGS)" in line for line in compile_lines), compile_lines)
 
+    def test_path_variables_are_quoted_and_spaced_root_is_rejected(self):
+        # R40: 工作区路径含空格时，未加引号的 rm -rf / -I / -F 会被拆成多个
+        # 参数（rm 可能删错目录），因此路径必须加引号并由 make 直接拒绝空格路径。
+        text = MAKEFILE.read_text(encoding="utf-8")
+        self.assertIn('rm -rf "$(BUILD_DIR)"', text)
+        self.assertIn('-isysroot "$(SDK)"', text)
+        self.assertIn('-I"$(MKSDK)/Headers"', text)
+        self.assertIn('-o "$@" $(OBJS)', text)
+        self.assertIn("仓库路径包含空格", text)
+        self.assertRegex(text, r"(?m)^make_space := \$\(subst ,, \)$")
+
+    def test_generated_payload_header_is_an_explicit_prerequisite(self):
+        # R37: make -j 下对象不能早于 payload 头生成步骤开始编译。
+        text = MAKEFILE.read_text(encoding="utf-8")
+        self.assertIn("$(OBJS): src/kext/Ath10kPayload.hpp", text)
+
+    def test_firmware_generator_writes_atomically(self):
+        # R37: 固定 .tmp 名在并发/中断下会留下半写文件；必须用唯一临时文件。
+        text = (ROOT / "scripts/prepare-firmware.py").read_text(encoding="utf-8")
+        self.assertIn("tempfile.mkstemp", text)
+        self.assertIn("os.replace(temporary, path)", text)
+        self.assertNotIn('path.with_name(path.name + ".tmp")', text)
+
     @unittest.skipUnless(
         shutil.which("make") and shutil.which(os.environ.get("CXX", "clang++")), "make and a C++ compiler are required"
     )

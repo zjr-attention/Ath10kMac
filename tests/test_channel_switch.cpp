@@ -100,6 +100,22 @@ static void parserTests()
     f.insert(f.end(), { 196, 4, 194, 3, 1, 42 });
     Ath10k::receiveStationManagement(s, f.data(), f.size(), 0, 6);
     assert(s.csa.phase == P::Idle);
+    // CSA Action 帧路径同样受工作信道约束：连接态快速扫描会临时离开工作信道，
+    // 被扫信道上伪造的 Action 帧不得触发切换流程。
+    std::vector<UInt8> action(26, 0);
+    action[0] = 0xd0;
+    memcpy(action.data() + 4, s.local, 6);
+    memcpy(action.data() + 10, s.bssid, 6);
+    memcpy(action.data() + 16, s.bssid, 6);
+    action[24] = 0; // spectrum management
+    action[25] = 4; // channel switch announcement
+    action.insert(action.end(), { 37, 3, 1, 11, 3 });
+    Ath10k::receiveStationManagement(s, action.data(), action.size(), 0, 149);
+    assert(s.csa.phase == P::Idle);
+    // 工作信道上的同一帧必须被受理（在副本上验证，避免污染后续断言）。
+    Ath10k::ConnectionState probe = s;
+    Ath10k::receiveStationManagement(probe, action.data(), action.size(), 0, 6);
+    assert(probe.csa.phase != P::Idle);
     deliverBeacon(d, 11, 3);
     assert(s.csa.phase == P::Announced && s.csa.blocked);
     d.releaseWMIRuntime();

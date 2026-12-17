@@ -181,7 +181,7 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o)
     Ath10k::htcWriteLE32(o.data + 28, (_systemSuspended ? 1u : 0u) | (_dmaQuarantine ? 2u : 0u) | (_power.needsRestart ? 4u : 0u));
     o.data[32] = _connection.ssidLength;
     bcopy(_connection.ssid, o.data + 33, _connection.ssidLength);
-    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.2", 16);
+    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.7", 16);
     o.length = 112;
     const auto &r = _connection.radio;
     Ath10k::htcWriteLE32(o.data + 84, (r.requestedPS ? 1u : 0u) | (r.appliedPS ? 2u : 0u) | (r.step ? 4u : 0u));
@@ -543,7 +543,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         }
         s.eapolTxKeyInfo = keyInfo;
         s.eapolTxReplay = replay;
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] eapol-tx-submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n", s.txId, r.data[15], keyInfo, r.length, s.securityPhase);
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: [connection] eapol-tx-submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n", s.txId, r.data[15], keyInfo, r.length, s.securityPhase);
         return kIOReturnSuccess;
     }
     if (r.operation == RekeyGroup || r.operation == RekeyPair) {
@@ -563,7 +563,11 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
                 return kIOReturnBadArgument;
         if (sameGroup && (!pair || r.data[49] != s.groupIndex))
             return kIOReturnBadArgument;
-        bcopy(r.data, s.temporalKey, 16);
+        // 只有 RekeyPair 携带新的成对密钥；组重密钥不重装成对密钥，载荷里的
+        // TK 字段（ABI 上保留）不得写进 s.temporalKey，否则一旦阶段机调整就会
+        // 把全 0 的单播密钥装进固件。
+        if (pair)
+            bcopy(r.data, s.temporalKey, 16);
         bcopy(r.data + 16, s.groupKey, 32);
         s.groupIndex = r.data[49];
         bcopy(r.data + 50, s.groupRSC, 6);

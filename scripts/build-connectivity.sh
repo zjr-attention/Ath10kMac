@@ -2,9 +2,21 @@
 set -eu
 cd "$(dirname "$0")/.."
 app_name=${1:-"Ath10k Connectivity.app"}
+# R41: 只接受 build/ 下的应用名，避免 ../.. 把产物写到 build/ 之外。
+case "$app_name" in
+    "" | . | .. | */*)
+        echo "invalid app bundle name: $app_name" >&2
+        exit 1
+        ;;
+esac
 app_dir="$PWD/build/$app_name"
 iconset="$PWD/build/Ath10kAppIcon.iconset"
 app_version=$(plutil -extract CFBundleShortVersionString raw -o - templates/Ath10kMac.kext/Contents/Info.plist)
+# 版本号会原样嵌进 Info.plist 的 XML，必须是 major.minor.patch。
+printf '%s' "$app_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
+    echo "invalid CFBundleShortVersionString: $app_version" >&2
+    exit 1
+}
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 ATH10K_ICONSET="$iconset" swift scripts/generate-app-icon.swift
 iconutil --convert icns --output "$app_dir/Contents/Resources/AppIcon.icns" "$iconset"

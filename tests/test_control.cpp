@@ -194,7 +194,12 @@ static void extensionTests()
     assert(call(RekeyGroup) == kIOReturnBusy && s.portAuthorized);
     s.stats.step = 0;
     const auto rxEpoch = s.rxKeyEpoch;
+    // 组重密钥只更新组密钥：载荷里的 TK 字段（此处故意写成非零）不得覆盖
+    // 已安装的成对密钥，否则阶段机一旦调整就会装进全 0 的单播密钥。
+    memset(s.temporalKey, 0x5a, sizeof(s.temporalKey));
+    memset(r.data, 0xff, 16);
     assert(call(RekeyGroup) == 0 && d._wmiScan.cancelRequested && s.rekeyKind == 1 && s.securityPhase == 2 && !s.portAuthorized && s.rxKeyEpoch == rxEpoch + 1);
+    assert(s.temporalKey[0] == 0x5a && s.temporalKey[15] == 0x5a);
     assert(call(RekeyGroup) == kIOReturnBusy);
     d._wmiScan.completed = true;
     s.rekeyKind = 0;

@@ -353,6 +353,14 @@ int main()
     eapolDescriptor(desc, s, 3, 7);
     feed();
     assert(s.eapolCount == 1 && d.interface.frames.size() == 6);
+    // 队列满时只丢这一个 EAPOL 帧，不再整批丢弃——同批次的普通数据帧不应
+    // 因为握手报文拥塞被牵连。
+    s.eapolCount = 4;
+    const UInt32 eapolDrops = s.rxReasons[ConnectionState::EAPOL];
+    eapolDescriptor(desc, s, 8, 8);
+    feed();
+    assert(s.eapolCount == 4 && s.rxReasons[ConnectionState::EAPOL] == eapolDrops + 1 && d.interface.frames.size() == 6);
+    s.eapolCount = 0;
     descriptor(desc, s, 4, 7);
     d.failAllocation = true;
     feed();

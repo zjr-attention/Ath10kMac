@@ -130,6 +130,51 @@ static std::vector<uint8_t> tkipM3(const uint8_t *rsn, size_t rsnBytes, const ui
     memcpy(p + 81, digest, 16);
     return frame;
 }
+// 构造一个"未认证 M1"：高重放计数 + 自定义 ANonce。M1 本身没有 MIC，
+// 所以这就是攻击者能发出的全部内容。
+static std::vector<uint8_t> forgedM1(uint8_t replayByte, uint8_t nonce)
+{
+    std::vector<uint8_t> f(r_pair1, r_pair1 + sizeof(r_pair1));
+    for (unsigned i = 23; i < 30; ++i)
+        f[i] = 0;
+    f[30] = replayByte; // 重放计数最低字节，确保 > replay3
+    f[31] = nonce;
+    f[32] = uint8_t(nonce ^ 0x5a);
+    return f;
+}
+static void candidateIsolationTests()
+{
+    // 1) 候选重密钥期间，真实组密钥重密钥仍被受理（用已建立 PTK 校验），
+    //    随后真实 M3 仍能把候选提升为已建立密钥。
+    {
+        S s;
+        start(s);
+        assert(s.receive(v_m1, sizeof(v_m1)) == S::Reply);
+        assert(s.receive(v_m3, sizeof(v_m3)) == S::Keys);
+        assert(s.receive(r_pair1, sizeof(r_pair1)) == S::Reply && s.pairwisePending());
+        assert(s.receive(r_group_new, sizeof(r_group_new)) == S::GroupKeys);
+        assert(s.receive(r_pair3, sizeof(r_pair3)) == S::PairKeys && !s.pairwisePending());
+    }
+    // 2) 未认证 M1 不能无限制地驱动 M2：创建受冷却限制，且失败不破坏已建立状态。
+    {
+        S s;
+        start(s);
+        assert(s.receiveAt(v_m1, sizeof(v_m1), 100) == S::Reply);
+        assert(s.receiveAt(v_m3, sizeof(v_m3), 200) == S::Keys);
+        auto first = forgedM1(0x40, 0x11);
+        assert(s.receiveAt(first.data(), first.size(), 1000) == S::Reply && s.pairwisePending());
+        s.cancelPairwiseAttempt();
+        assert(!s.pairwisePending());
+        auto second = forgedM1(0x41, 0x22);
+        // 冷却窗口内（1000 + 5000 ms 之前）不得创建新候选。
+        assert(s.receiveAt(second.data(), second.size(), 3000) == S::Ignore && !s.pairwisePending());
+        assert(s.receiveAt(second.data(), second.size(), 5999) == S::Ignore && !s.pairwisePending());
+        // 窗口结束后恢复正常，已建立 PTK 未被破坏。
+        assert(s.receiveAt(second.data(), second.size(), 6000) == S::Reply && s.pairwisePending());
+        s.cancelPairwiseAttempt();
+        assert(s.receiveAt(r_group_new, sizeof(r_group_new), 6001) == S::GroupKeys);
+    }
+}
 static void rekeyTests()
 {
     S s;
@@ -192,6 +237,7 @@ static void rekeyTests()
 int main()
 {
     rekeyTests();
+    candidateIsolationTests();
     S s;
     start(s);
     assert(s.receive(v_m1, sizeof(v_m1)) == S::Reply);

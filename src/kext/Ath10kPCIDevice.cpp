@@ -102,7 +102,10 @@ bool Ath10kPCIDevice::start(IOService *provider)
     // 可由 Info.plist 收窄为只接受管理员。
     if (auto *adminOnly = OSDynamicCast(OSBoolean, getProperty("Ath10kControlAdminOnly")))
         _controlAdminOnly = adminOnly->isTrue();
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.2 (deferred device initialization)\n");
+    // 邻近 AP 明细默认不发布（隐私）；现场调试时可在本地 Info.plist 打开。
+    if (auto *bssDetails = OSDynamicCast(OSBoolean, getProperty("Ath10kPublishBSSDetails")))
+        _publishBSSDetails = bssDetails->isTrue();
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.7 (deferred device initialization)\n");
     setProperty("Ath10kPMInitialOnConfirmed", false);
     setProperty("Ath10kPowerDriverRegistered", false);
     setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
@@ -1255,6 +1258,18 @@ const char *Ath10kPCIDevice::serviceRuntime()
         _wmiLive.lastMaintenanceMs = tickMs;
         publishWMIRuntimeProperties();
     }
+    // 关联级错误只结束本次关联：保留运行时，让 App 重新发起连接。
+    if (error && Ath10k::associationLevelError(error)) {
+        ATH10K_LOG_WARN("conn", "association-aborted reason=%s stage=%u security=%u peers=%u",
+                        error, static_cast<UInt32>(_connection.stage), _connection.securityPhase, _connection.peerCount);
+        Ath10k::connectionFailure(_connection, error);
+        _connection.cancelRequested = true;
+        _connection.portAuthorized = false;
+        if (_networkLinkUp)
+            networkLink(false);
+        publishConnection();
+        error = nullptr;
+    }
     return error;
 }
 
@@ -1624,7 +1639,12 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kBSSLastStatus", _wmiBSS.lastStatus, 32);
     setProperty("Ath10kBSSLastChannel", _wmiBSS.lastChannel, 32);
     setProperty("Ath10kBSSLastBytes", _wmiBSS.lastBytes, 32);
-    for (UInt32 i = 0; i < _wmiBSS.count && i < Ath10k::kWMIBSSMax; ++i) {
+    // 邻近 AP 的 SSID/BSSID 是隐私数据，IORegistry 默认对所有本地用户可读，
+    // 因此明细默认不发布，只留统计计数；需要现场调试时用 Info.plist 的
+    // Ath10kPublishBSSDetails=true 显式打开。配套 App 走 UserClient 的 BSS
+    // 请求拿列表，不依赖这些属性。
+    setProperty("Ath10kPublishBSSDetails", _publishBSSDetails);
+    for (UInt32 i = 0; _publishBSSDetails && i < _wmiBSS.count && i < Ath10k::kWMIBSSMax; ++i) {
         const auto &entry = _wmiBSS.entries[i];
         char ssid[129] {};
         Ath10k::formatWMISSID(entry, ssid);
@@ -3556,7 +3576,7 @@ void Ath10kPCIDevice::validateRegisterLayer()
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO layer attached=%s length=0x%llx\n",
                       _regs.attached() ? "yes" : "no",
                       (unsigned long long)_regs.length());
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.2\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.7\n");
 
     if (!_regs.valid32(0))
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: ERROR BAR0 cannot satisfy even a 32-bit MMIO access\n");
@@ -7855,7 +7875,7 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kPreparedOTPSHA256", payload().kOTPSHA256);
     setProperty("Ath10kOTPMilestoneSucceeded", _otpDownloadSucceeded && _otpExecuteSucceeded && _otpResultAccepted && (_bmiQuiesceSucceeded || _runtimeActive) && !_dmaQuarantine);
     setProperty("Ath10kBMIDoneSent", _boot.doneSent);
-    setProperty("Ath10kDriverVersion", "1.0.2");
+    setProperty("Ath10kDriverVersion", "1.0.7");
     setProperty("Ath10kHTCAttempted", _htcAttempted);
     setProperty("Ath10kWMIInitStatus", _wmiInit.status);
     setProperty("Ath10kWMIInitSubmitted", _wmiInit.submitted);

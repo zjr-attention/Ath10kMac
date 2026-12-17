@@ -69,6 +69,7 @@ public:
     UInt8 _pcieCapOffset = 0x40;
     UInt16 _pcieLinkControlBefore = 0x8146;
     IOSimpleLock *_runtimeWakeLock = nullptr;
+    UInt32 _interruptDepth = 0; // 生产实现用它给中断上下文的唤醒等待限流
     Ath10k::RuntimePowerState _runtimePower {};
     bool _runtimeWakeAsserted = true, _runtimePowerCleanup = false, _runtimeASPM = false, _runtimeIRQArmed = true, _dmaQuarantine = false, blocked = false;
     Ath10k::ConnectionState _connection {};
@@ -157,6 +158,15 @@ int main()
     d.bar[rtc / 4] = 0;
     onDelay = nullptr;
     assert(!d._regs.read32(0x100, v) && d._runtimePower.failures == 2); // bounded timeout, no access
+    // 中断上下文只给一次"已醒"窗口：同样睡着的目标在 filter 里快速失败。
+    UInt32 isrDelays = 0;
+    onDelay = [&](UInt32 us) {isrDelays += us; };
+    const UInt32 failuresBefore = d._runtimePower.failures;
+    d._interruptDepth = 1;
+    assert(!d._regs.read32(0x100, v) && d._runtimePower.failures == failuresBefore + 1);
+    d._interruptDepth = 0;
+    onDelay = nullptr;
+    assert(isrDelays >= Ath10k::kInterruptWakeTimeoutUs && isrDelays < Ath10k::kRuntimeWakeTimeoutUs);
     d.bar[rtc / 4] = l.rtcStateValueOn;
     assert(d._regs.read32(0x100, v) && v == 42);
     d._pcieLinkControlBefore = 0x8144;

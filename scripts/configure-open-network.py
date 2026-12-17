@@ -8,7 +8,23 @@ import re
 import tempfile
 
 
+def ensure_local_copy(path):
+    """把配置写到本地覆盖层而不是受版本控制的模板。
+
+    模板 templates/.../Info.plist 随仓库分发，一次 --ssid/--bssid 配置就会把
+    测试 AP 的 SSID/BSSID 留在里面并可能被提交。这里默认写入 build/local/，
+    Makefile 会优先使用该覆盖层；首次调用时从模板复制一份。
+    """
+    path = Path(path)
+    if not path.exists():
+        template = Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(template.read_bytes())
+    return path
+
+
 def configure(path, ssid=None, bssid=None, power=10, disable=False):
+    path = ensure_local_copy(path)
     if not disable:
         encoded = ssid.encode("utf-8") if ssid is not None else b""
         if not 1 <= len(encoded) <= 32:
@@ -57,7 +73,7 @@ def main():
     parser.add_argument(
         "--plist",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist",
+        default=Path(__file__).resolve().parents[1] / "build/local/Info.plist",
     )
     args = parser.parse_args()
     if args.disable and (args.ssid is not None or args.bssid is not None):

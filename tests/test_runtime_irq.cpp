@@ -15,6 +15,7 @@ constexpr int kIOReturnSuccess = 0;
 constexpr UInt16 kIOPCIConfigCommand = 4;
 #define OSDynamicCast(type, obj) (obj)
 static void OSIncrementAtomic(volatile SInt32 *p) { ++*p; }
+static void OSDecrementAtomic(volatile SInt32 *p) { --*p; }
 using IOInterruptState = bool;
 struct IOSimpleLock {
     std::mutex mutex;
@@ -156,6 +157,7 @@ public:
     }
     IOSimpleLock *_runtimeIRQLock = nullptr;
     UInt32 _runtimeIRQUnmaskStep = 0, _runtimeIRQUnmaskEnableValue = 0;
+    UInt32 _interruptDepth = 0; // 生产实现用它给中断上下文的唤醒等待限流
     bool powerBlocked = false;
     bool powerIOBlocked() { return powerBlocked; }
     bool maskRuntimeWorkerIRQ();

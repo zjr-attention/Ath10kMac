@@ -33,7 +33,10 @@ bool Ath10kPCIDevice::runtimeMMIOBegin(void *context, UInt32 offset, UInt64 &tok
         return false;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->_runtimeWakeLock);
     token = static_cast<UInt64>(state);
-    const bool ok = (!self->powerIOBlocked() || self->_runtimePowerCleanup) && self->_runtimePower.wake([self](UInt32 o, UInt32 &v) { return self->_regs.read32Direct(o, v); }, [self](UInt32 o, UInt32 v) { return self->_regs.write32Direct(o, v); }, [](UInt32 us) { IODelay(us); });
+    // 中断 filter 持自旋锁且已关中断：只给一次"已醒"窗口，唤醒失败按 MMIO
+    // 失败处理，由调用方走既有的降级路径；工作环路径保持原来的等待预算。
+    const UInt32 wakeBudget = self->_interruptDepth ? Ath10k::kInterruptWakeTimeoutUs : Ath10k::kRuntimeWakeTimeoutUs;
+    const bool ok = (!self->powerIOBlocked() || self->_runtimePowerCleanup) && self->_runtimePower.wake([self](UInt32 o, UInt32 &v) { return self->_regs.read32Direct(o, v); }, [self](UInt32 o, UInt32 v) { return self->_regs.write32Direct(o, v); }, [](UInt32 us) { IODelay(us); }, wakeBudget);
     self->_runtimeWakeAsserted = self->_runtimePower.asserted;
     if (!ok)
         IOSimpleLockUnlockEnableInterrupt(self->_runtimeWakeLock, state);
@@ -194,6 +197,12 @@ bool Ath10kPCIDevice::runtimeIRQFilter(OSObject *owner, IOFilterInterruptEventSo
     auto *self = OSDynamicCast(Ath10kPCIDevice, owner);
     if (!self || !self->_runtimeIRQLock)
         return false;
+    // 标记中断上下文：期间所有 MMIO 的唤醒等待被压缩到一次"已醒"窗口。
+    struct InterruptScope {
+        UInt32 *depth;
+        explicit InterruptScope(UInt32 *d) : depth(d) { OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(depth)); }
+        ~InterruptScope() { OSDecrementAtomic(reinterpret_cast<volatile SInt32 *>(depth)); }
+    } interruptScope(&self->_interruptDepth);
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->_runtimeIRQLock);
     if (!self->_runtimeIRQArmed || self->powerIOBlocked()) {
         IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);

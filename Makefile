@@ -4,7 +4,18 @@ OUT_DIR   := $(BUILD_DIR)/out
 OUT_KEXT  := $(OUT_DIR)/Ath10kMac.kext
 OUT_BIN   := $(OUT_KEXT)/Contents/MacOS/Ath10kMac
 KEXT_TEMPLATE := $(PROJ_ROOT)/templates/Ath10kMac.kext
+# configure-open-network.py / configure-regulatory.py 把改动写到本地覆盖层，
+# 而不是受版本控制的模板：避免把测试 AP 的 SSID/BSSID 提交进仓库。
+# 覆盖层存在时优先打包它，否则用模板。
+KEXT_INFO_LOCAL := $(BUILD_DIR)/local/Info.plist
+KEXT_INFO := $(if $(wildcard $(KEXT_INFO_LOCAL)),$(KEXT_INFO_LOCAL),$(KEXT_TEMPLATE)/Contents/Info.plist)
 
+# 含空格的路径会让 make 把 -I/-F/rm 的参数拆开（rm -rf 甚至可能删错目录），
+# 这里直接报错而不是静默产生错误行为。
+make_space := $(subst ,, )
+ifneq ($(findstring $(make_space),$(PROJ_ROOT)),)
+$(error 仓库路径包含空格：$(PROJ_ROOT)。请移动到不含空格的路径后再构建)
+endif
 SDK   = $(shell xcrun --show-sdk-path)
 PYTHON ?= python3
 MKSDK := $(PROJ_ROOT)/MacKernelSDK
@@ -29,24 +40,24 @@ RX_BATCH ?= 1
 RX_RESERVE ?= 1
 DEPFLAGS = -MMD -MP
 KFLAGS = -fstack-usage -Wframe-larger-than=4096 -Werror=frame-larger-than $(OPT) -DATH10K_PAYLOAD_CACHE=$(PAYLOAD_CACHE) -DATH10K_RUNTIME_IRQ=$(RUNTIME_IRQ) -DATH10K_RX_BATCH=$(RX_BATCH) -DATH10K_RX_RESERVE=$(RX_RESERVE) -DATH10K_MAX_WIDTH=$(MAX_WIDTH) -DATH10K_MAX_NSS=$(MAX_NSS) -DATH10K_AMPDU_LIMIT=$(AMPDU_LIMIT) -DATH10K_AMSDU_LIMIT=$(AMSDU_LIMIT) -DATH10K_HT_VHT=$(HT_VHT) -DATH10K_DATA_TX_SLOTS=$(TX_SLOTS) -DATH10K_DEBUG_LOG=$(DEBUG_LOG) -DATH10K_DEBUG_LEVEL=$(DEBUG_LEVEL) -fno-stack-check -fno-stack-protector -mkernel $(ARCH) $(MINOS) \
-          -isysroot $(SDK) \
-          -I$(MKSDK)/Headers \
-          -I$(SDK)/System/Library/Frameworks/Kernel.framework/Headers
+          -isysroot "$(SDK)" \
+          -I"$(MKSDK)/Headers" \
+          -I"$(SDK)/System/Library/Frameworks/Kernel.framework/Headers"
 
 CXXFLAGS = $(KFLAGS) -fapple-kext -fno-exceptions -fno-rtti -std=c++17 \
             -DKERNEL -Wno-deprecated-declarations -Wno-nullability-completeness
 
 LDFLAGS = $(ARCH) -static -nostdlib -Xlinker -kext \
-           $(MKSDK)/Library/x86_64/libkmod.a \
-           $(MKSDK)/Library/universal/libkmodc++.a \
-           -F$(SDK)/System/Library/Frameworks
+           "$(MKSDK)/Library/x86_64/libkmod.a" \
+           "$(MKSDK)/Library/universal/libkmodc++.a" \
+           -F"$(SDK)/System/Library/Frameworks"
 
 OBJS := $(BUILD_DIR)/Ath10kUserClient.o $(BUILD_DIR)/Ath10kNetwork.o $(BUILD_DIR)/Ath10kRuntime.o $(BUILD_DIR)/Ath10kPower.o $(BUILD_DIR)/Ath10kPCIDevice.o $(BUILD_DIR)/kmod_info.o
 DEPS := $(OBJS:.o=.d)
 
 .PHONY: all kext clean check-sdk prepare-firmware
 all: kext
-kext: check-sdk $(OUT_BIN)
+kext: check-sdk check-regulatory $(OUT_BIN)
 	$(PYTHON) scripts/check-kext-symbols.py "$(OUT_BIN)"
 	@echo "Built and symbol-checked: $(OUT_KEXT)"
 
@@ -54,6 +65,12 @@ kext: check-sdk $(OUT_BIN)
 # The header dependency serializes preparation before compiling with make -j.
 prepare-firmware:
 	$(PYTHON) scripts/prepare-firmware.py
+
+# 监管域数据由钉死 SHA256 的 db.txt/regd.h/regd_common.h 生成；这里比对
+# 提交的头文件是否逐字节一致，防止数据被替换或头文件被手改。
+.PHONY: check-regulatory
+check-regulatory:
+	@$(PYTHON) scripts/generate-regulatory.py --check
 
 src/kext/Ath10kPayload.hpp: prepare-firmware
 	@test -f "$@"
@@ -63,7 +80,7 @@ check-sdk:
 	  (echo "ERROR: MacKernelSDK missing. Run: git submodule update --init --recursive"; exit 1)
 
 $(BUILD_DIR):
-	@mkdir -p $@
+	@mkdir -p "$@"
 
 $(BUILD_DIR)/Ath10kPCIDevice.o: src/kext/Ath10kPCIDevice.cpp src/kext/Ath10kPCIDevice.hpp src/kext/Ath10kHw.hpp src/kext/Ath10kRegisterIO.hpp src/kext/Ath10kTarget.hpp src/kext/Ath10kCE.hpp src/kext/Ath10kCERing.hpp src/kext/Ath10kDMA.hpp src/kext/Ath10kBMI.hpp src/kext/Ath10kPLL.hpp src/kext/Ath10kBoot.hpp src/kext/Ath10kHTC.hpp src/kext/Ath10kWMI.hpp src/kext/Ath10kRxSetup.hpp src/kext/Ath10kScanPlan.hpp src/kext/Ath10kRegulatory.hpp src/kext/Ath10kRegulatoryData.hpp src/kext/Ath10kBSS.hpp src/kext/Ath10kConnection.hpp src/kext/Ath10kRX.hpp src/kext/Ath10kPerformance.hpp src/kext/Ath10kRXRate.hpp src/kext/Ath10kPayload.hpp src/kext/Ath10kPayloadProfile.hpp src/kext/Ath10kInPlace.hpp src/kext/Ath10kPower.hpp src/kext/Ath10kPMTrace.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
@@ -94,19 +111,22 @@ $(BUILD_DIR)/experiment-config: FORCE | $(BUILD_DIR)
 $(OBJS): Makefile $(BUILD_DIR)/experiment-config
 $(OBJS): src/kext/Ath10kMulticast.hpp src/kext/Ath10kConnection.hpp src/shared/Ath10kControl.hpp
 $(OBJS): src/kext/Ath10kRuntimePower.hpp src/kext/Ath10kFirmwareStats.hpp
+# R37: 生成的 payload 头必须先生成再编译，否则 make -j 可能读到旧/半写文件。
+$(OBJS): src/kext/Ath10kPayload.hpp
 
 # Compiler-generated transitive dependencies cover every included header, including
 # headers added later and the generated firmware payload header. -MP keeps a
 # removed header from making make fail before the source can be corrected.
 -include $(DEPS)
 
-$(OUT_BIN): Makefile $(OBJS) $(KEXT_TEMPLATE)/Contents/Info.plist
+$(OUT_BIN): Makefile $(OBJS) $(KEXT_INFO)
 	@mkdir -p "$(OUT_KEXT)/Contents/MacOS"
-	@cp "$(KEXT_TEMPLATE)/Contents/Info.plist" "$(OUT_KEXT)/Contents/Info.plist"
-	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+	@cp "$(KEXT_INFO)" "$(OUT_KEXT)/Contents/Info.plist"
+	@echo "Info.plist source: $(KEXT_INFO)"
+	$(LD) $(LDFLAGS) -o "$@" $(OBJS)
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf "$(BUILD_DIR)"
 
 .PHONY: app
 app:

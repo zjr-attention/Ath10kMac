@@ -452,6 +452,15 @@ inline bool dataTxErrorRetryable(const char *reason)
 {
     return sameText(reason, "data-tx-ce-state") || sameText(reason, "data-tx-ce-not-idle") || sameText(reason, "data-tx-ce-producer") || sameText(reason, "data-tx-ring-sync") || sameText(reason, "data-tx-buffer-sync") || sameText(reason, "data-tx-ring-publish");
 }
+// 关联级错误：本机状态机无法构造出下一条命令（参数/阶段不自洽）。这类错误
+// 只说明本次关联失败，不代表固件或运行时损坏；拆掉整个 WMI/HTT 运行时意味
+// 着重载固件、重建环与中断，代价远大于让 App 重新发起一次连接。
+// 注意：WMI 引导链（wmi-echo/vdev-create/rx-setup/radio）的构建失败不在此列，
+// 那些说明运行时无法继续推进，必须拆除。
+inline bool associationLevelError(const char *reason)
+{
+    return sameText(reason, "connection-command-build") || sameText(reason, "management-build") || sameText(reason, "ap-probe-build") || sameText(reason, "ap-maintenance-build") || sameText(reason, "security-command-build") || sameText(reason, "disconnect-command-build") || sameText(reason, "channel-switch-build") || sameText(reason, "stats-maintenance-build") || sameText(reason, "radio-maintenance-build") || sameText(reason, "scan-build") || sameText(reason, "scan-stop-build") || sameText(reason, "scan-channels-build");
+}
 inline int dataTxSlotForID(const ConnectionState &s, UInt16 id)
 {
     for (UInt32 i = 0; i < kDataTxSlots; ++i)
@@ -2270,7 +2279,11 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
             }
         }
     }
-    if (subtype == 0xd0 && bytes >= 26 && f[24] == 0 && f[25] == 4) {
+    // CSA/ECSA Action 帧必须来自当前工作信道：连接态快速扫描会临时离开工作
+    // 信道，期间在被扫信道上伪造一个源地址等于 BSSID 的 Action 帧就能触发
+    // 信道切换流程（重启 vdev、重建 peer、重协商速率）。
+    const bool onOperatingChannel = !rxChannel || !s.operatingChannel || rxChannel == s.operatingChannel;
+    if (subtype == 0xd0 && bytes >= 26 && f[24] == 0 && f[25] == 4 && onOperatingChannel) {
         channelSwitchIEs(s, f + 26, bytes - 26, true);
         return;
     }
@@ -2290,7 +2303,7 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
         }
     }
     // Extended Channel Switch Announcement action (Public category, action 4).
-    if (subtype == 0xd0 && bytes >= 30 && f[24] == 4 && f[25] == 4) {
+    if (subtype == 0xd0 && bytes >= 30 && f[24] == 4 && f[25] == 4 && onOperatingChannel) {
         if (bytes > 280)
             return;
         UInt8 ecsa[256] = { 60, 4, f[26], f[27], f[28], f[29] };
@@ -3009,10 +3022,15 @@ inline UInt32 decodeEthernetRX(const ConnectionState &s, const UInt8 *d, UInt32 
         return 0;
     const UInt16 fc = htcReadLE16(p);
     const bool qos = (fc & 0x80) != 0;
-    // RM.4.4.1 normally keeps QoS control in rx_hdr_status, but older
-    // QCA6174 builds strip those two bytes before the native payload.  The
-    // LLC signature disambiguates both layouts and preserves compatibility.
-    const UInt32 headerLength = qos && !(p[24] == 0xaa && p[25] == 0xaa && p[26] == 3) ? 26 : 24;
+    // RM.4.4.1 normally keeps QoS control in rx_hdr_status, but older QCA6174
+    // builds strip those two bytes before the native payload. The LLC signature
+    // disambiguates the two layouts. When an LLC prefix appears at both offsets
+    // the unstripped 26-byte header wins: taking 24 there would treat QoS
+    // Control as an LLC prefix and shift the whole payload by two bytes.
+    const bool llcAt24 = p[24] == 0xaa && p[25] == 0xaa && p[26] == 3;
+    const bool llcAt26 = p[26] == 0xaa && p[27] == 0xaa && p[28] == 3;
+    const bool strippedQoS = qos && llcAt24 && !llcAt26;
+    const UInt32 headerLength = qos && !strippedQoS ? 26 : 24;
     if ((fc & (s.secure ? 0x037cu : 0x437cu)) != 0x0208 || length < headerLength + 8 || (htcReadLE16(p + 22) & 15) || !sameMAC(p + 10, s.bssid))
         return 0;
     if (!(p[4] & 1) && !sameMAC(p + 4, s.local))

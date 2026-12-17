@@ -186,9 +186,20 @@ jobs:
           cp firmware/QCA9377/hw1.0/notice_ath10k_firmware-6.txt "$stage/Licenses/QCA9377-firmware-notice.txt"
           cp regulatory/LICENSE "$stage/Licenses/wireless-regdb.txt"
 
+          # R36: ad-hoc 签名下 codesign --verify 恒通过，不能当作来源证明；这里
+          # 显式记录签名状态、公证状态与每个二进制的 SHA-256，让使用者能自己核对。
+          kext_signing=$(codesign -dv build/out/Ath10kMac.kext 2>&1 | sed -n 's/^Signature=//p' || true)
+          app_signing=$(codesign -dv "build/Ath10k Connectivity.app" 2>&1 | sed -n 's/^Signature=//p' || true)
           # Record the exact repository and source commit without changing the driver version.
-          printf 'Ath10kMac package: %s\nRepository: %s/%s\nSource commit: %s\nArchitecture: x86_64\nComponents: Ath10kMac.kext, Ath10k Connectivity.app\n' \
-            "$PACKAGE_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$stage/BUILD-INFO.txt"
+          printf 'Ath10kMac package: %s\nRepository: %s/%s\nSource commit: %s\nArchitecture: x86_64\nComponents: Ath10kMac.kext, Ath10k Connectivity.app\nKext signing: %s\nApp signing: %s\nNotarized: no\n' \
+            "$PACKAGE_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "${kext_signing:-unsigned}" "${app_signing:-unsigned}" > "$stage/BUILD-INFO.txt"
+          {
+            printf 'Artifact SHA-256:\n'
+            shasum -a 256 "$stage/Ath10kMac.kext/Contents/MacOS/Ath10kMac" \
+              "$stage/Ath10k Connectivity.app/Contents/MacOS/Ath10kConnectivity" \
+              | sed "s|$stage/||"
+          } >> "$stage/BUILD-INFO.txt"
           ditto -c -k --norsrc "$stage" "build/dist/$archive"
           (cd build/dist && shasum -a 256 "$archive" > "$archive.sha256")
           unzip -t "build/dist/$archive"
@@ -199,6 +210,8 @@ jobs:
             printf 'Package includes Ath10kMac.kext and Ath10k Connectivity.app.\n\n'
             printf 'Package: \x60%s\x60\n\n' "$archive"
             cat "build/dist/$archive.sha256"
+            printf '\nArtifacts are **not** Developer ID signed or notarized; \x60codesign --verify\x60 only\n'
+            printf 'proves bundle integrity. Check the SHA-256 above and \x60BUILD-INFO.txt\x60 inside the zip.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build artifacts
