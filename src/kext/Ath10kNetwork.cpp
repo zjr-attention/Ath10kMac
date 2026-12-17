@@ -340,6 +340,8 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kCSACompleted", UInt64(_connection.csa.completed), 32);
     setProperty("Ath10kCSARejected", UInt64(_connection.csa.rejected), 32);
     setProperty("Ath10kDataTxPauseEvents", _connection.txPauseEvents, 32);
+    setProperty("Ath10kMulticastOverflow", _connection.multicast.overflow, 32);
+    setProperty("Ath10kMulticastDropped", _connection.multicast.dropped, 32);
     setProperty("Ath10kDataTxPackets", _connection.txPackets, 32);
     setProperty("Ath10kDataTxErrors", _connection.txErrors, 32);
     // 提交前 CE 快照/同步失败的保守重试次数；持续增长说明硬件可见性异常，
@@ -1233,7 +1235,11 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         if (!_connectionCommand.allocated() && !_connectionCommand.allocate(256, 128, _dmaMapper))
             return "connection-command-allocation";
     }
-    if (nowMs - s.sinceMs >= 5000 && !s.wmiOwned && !s.txOwned) {
+    // 只有命令真正发出子之后才按 5 s 计时；还没提交（在等 CE、信用或 TX
+    // pause）时用更长的上界，避免把排队时间误判成阶段超时。
+    const UInt64 timeoutBase = (s.submitted && s.stageSubmitMs) ? s.stageSubmitMs : s.sinceMs;
+    const UInt64 timeoutWindow = s.submitted ? 5000 : 15000;
+    if (nowMs >= timeoutBase && nowMs - timeoutBase >= timeoutWindow && !s.wmiOwned && !s.txOwned) {
         Ath10k::connectionFailure(s, "connection-stage-timeout");
         s.cancelRequested = true;
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: [connection] timeout stage=%u cmd=0x%x start-reply=%u peer-mapped=%u echo-reply=%u peers=%u\n",
@@ -1260,6 +1266,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             if (!length)
                 return "management-build";
             s.submitted = true;
+            s.stageSubmitMs = nowMs;
             const char *error = submitNetworkPacket(frame, length, true, nowMs);
             if (error)
                 return error;
@@ -1284,6 +1291,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             if (s.stage == LinkStage::Peer)
                 s.peerCreateIssued = true;
             s.submitted = true;
+            s.stageSubmitMs = nowMs;
             const char *error = submitNetworkCE(3, _connectionCommand, bytes, s.wmiNext);
             if (error)
                 return error;

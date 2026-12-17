@@ -9,6 +9,9 @@ struct MulticastFilter {
     UInt32 count = 0;
     bool enabled = true, all = true;
     UInt32 dropped = 0;
+    // 订阅数超过容量时只能全放行（否则会丢组播）；这条计数让降级可见，
+    // 而不是让上层以为过滤仍在生效。
+    UInt32 overflow = 0;
     bool configure(const UInt8 *list, UInt32 n)
     {
         if (n && !list)
@@ -17,6 +20,8 @@ struct MulticastFilter {
             if (!(list[6 * i] & 1))
                 return false;
         all = n > capacity;
+        if (all)
+            ++overflow;
         count = all ? 0 : n;
         for (UInt32 i = 0; i < count; ++i)
             for (UInt32 j = 0; j < 6; ++j)

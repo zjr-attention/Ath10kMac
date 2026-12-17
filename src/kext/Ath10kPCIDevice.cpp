@@ -105,7 +105,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     // 邻近 AP 明细默认不发布（隐私）；现场调试时可在本地 Info.plist 打开。
     if (auto *bssDetails = OSDynamicCast(OSBoolean, getProperty("Ath10kPublishBSSDetails")))
         _publishBSSDetails = bssDetails->isTrue();
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.7 (deferred device initialization)\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.9 (deferred device initialization)\n");
     setProperty("Ath10kPMInitialOnConfirmed", false);
     setProperty("Ath10kPowerDriverRegistered", false);
     setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
@@ -618,6 +618,13 @@ void Ath10kPCIDevice::unmapBAR0()
     }
 }
 
+// PCI 能力结构必须完整落在 256 字节配置空间内（能力区从 0x40 开始）。
+// 设备/固件给出异常链表时，宁可直接失败也不要读写无关寄存器。
+static bool pciCapabilityWindowValid(UInt32 offset, UInt32 length)
+{
+    return offset >= 0x40 && length && offset + length <= 0x100;
+}
+
 void Ath10kPCIDevice::dumpPCIConfig()
 {
     const UInt16 command = _pci->configRead16(kIOPCIConfigCommand);
@@ -687,6 +694,16 @@ void Ath10kPCIDevice::dumpPCICapabilities()
             break;
         ptr = next;
     }
+    // 链表可能指向异常偏移：只有整段结构能落进 256 字节配置空间时才算可用，
+    // 否则后续所有读写都会落到无关寄存器上（此处一次性关掉，下游只看到 0）。
+    if (_hasMSI && !pciCapabilityWindowValid(_msiCapOffset, 16))
+        _hasMSI = false, _msiCapOffset = 0;
+    if (_hasMSIX && !pciCapabilityWindowValid(_msixCapOffset, 12))
+        _hasMSIX = false, _msixCapOffset = 0;
+    if (_hasPCIe && !pciCapabilityWindowValid(_pcieCapOffset + kPCIeLinkControlOffset, 2))
+        _hasPCIe = false, _pcieCapOffset = 0;
+    if (_hasPM && !pciCapabilityWindowValid(_pmCapOffset, 8))
+        _hasPM = false, _pmCapOffset = 0;
 
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: capabilities PM=%s MSI=%s MSI-X=%s PCIe=%s offsets pm=%02x msi=%02x msix=%02x pcie=%02x\n",
                       _hasPM ? "yes" : "no",
@@ -710,7 +727,11 @@ bool Ath10kPCIDevice::disableASPMForBringup()
         return false;
     }
 
-    const UInt8 offset = static_cast<UInt8>(_pcieCapOffset + kPCIeLinkControlOffset);
+    const UInt32 offset = _pcieCapOffset + kPCIeLinkControlOffset;
+    if (!pciCapabilityWindowValid(offset, 2)) {
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: PCIe bring-up ERROR link control offset out of config space offset=%u\n", offset);
+        return false;
+    }
     _pcieLinkControlBefore = _pci->configRead16(offset);
     const UInt16 aspmBefore = _pcieLinkControlBefore & kPCIeLinkControlASPMMask;
     const UInt16 desired = static_cast<UInt16>(_pcieLinkControlBefore & ~kPCIeLinkControlASPMMask);
@@ -734,7 +755,9 @@ void Ath10kPCIDevice::restoreASPM()
     if (!_aspmDisableAttempted || !_pci || !_hasPCIe || _pcieCapOffset == 0)
         return;
 
-    const UInt8 offset = static_cast<UInt8>(_pcieCapOffset + kPCIeLinkControlOffset);
+    const UInt32 offset = _pcieCapOffset + kPCIeLinkControlOffset;
+    if (!pciCapabilityWindowValid(offset, 2))
+        return;
     const UInt16 current = _pci->configRead16(offset);
     const UInt16 restored = static_cast<UInt16>((current & ~kPCIeLinkControlASPMMask) | (_pcieLinkControlBefore & kPCIeLinkControlASPMMask));
     _pci->configWrite16(offset, restored);
@@ -754,6 +777,9 @@ void Ath10kPCIDevice::logMSIState(const char *stage)
         return;
     }
 
+    // 64 位 MSI 能力结构约 24 字节：整段必须落在配置空间内。
+    if (!pciCapabilityWindowValid(_msiCapOffset, 16))
+        return;
     const UInt16 control = _pci->configRead16(_msiCapOffset + kMSIMessageControlOffset);
     const bool is64 = (control & kMSIControl64Bit) != 0;
     const bool pvm = (control & kMSIControlPerVectorMask) != 0;
@@ -783,7 +809,8 @@ void Ath10kPCIDevice::interruptHandler(OSObject *target, void *refCon,
     (void)source;
     auto *self = OSDynamicCast(Ath10kPCIDevice, target);
     if (self) {
-        ++self->_irqObservedCount;
+        // 多 CPU 上可能并发进入：用原子自增，避免诊断计数丢失。
+        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_irqObservedCount));
         // Keep the interrupt path bounded: a later work-loop/HTC step will
         // synchronize and consume the descriptor.  This MMIO read is enough
         // to prove that the CE1 read pointer moved without doing DMA mapping
@@ -3576,7 +3603,7 @@ void Ath10kPCIDevice::validateRegisterLayer()
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO layer attached=%s length=0x%llx\n",
                       _regs.attached() ? "yes" : "no",
                       (unsigned long long)_regs.length());
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.7\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.9\n");
 
     if (!_regs.valid32(0))
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: ERROR BAR0 cannot satisfy even a 32-bit MMIO access\n");
@@ -7875,7 +7902,7 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kPreparedOTPSHA256", payload().kOTPSHA256);
     setProperty("Ath10kOTPMilestoneSucceeded", _otpDownloadSucceeded && _otpExecuteSucceeded && _otpResultAccepted && (_bmiQuiesceSucceeded || _runtimeActive) && !_dmaQuarantine);
     setProperty("Ath10kBMIDoneSent", _boot.doneSent);
-    setProperty("Ath10kDriverVersion", "1.0.7");
+    setProperty("Ath10kDriverVersion", "1.0.9");
     setProperty("Ath10kHTCAttempted", _htcAttempted);
     setProperty("Ath10kWMIInitStatus", _wmiInit.status);
     setProperty("Ath10kWMIInitSubmitted", _wmiInit.submitted);

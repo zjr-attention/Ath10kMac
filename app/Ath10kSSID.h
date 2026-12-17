@@ -28,14 +28,26 @@ static inline NSString* SSIDDisplay(NSData* ssid) {
 	NSString* decoded = SSIDLegacyString(ssid);
 	return decoded.length ? decoded : [NSString stringWithFormat:@"SSID 0x%@", SSIDHex(ssid)];
 }
-static inline NSDictionary* SSIDKeychainQuery(NSData* ssid) {
+// 数据保护钥匙串（kSecUseDataProtectionKeychain）的条目不绑定到 ad-hoc 签名
+// 的 cdhash，重建 App 后不会反复弹授权；文件型（legacy）钥匙串则相反。
+// 读取顺序是"先 data protection，再 legacy"，读到 legacy 条目后会在下次保存
+// 时迁移过去。若本机环境不支持 data protection（ad-hoc 签名可能返回
+// errSecMissingEntitlement），读取会自动回退到 legacy，行为与改动前一致。
+static inline NSDictionary* SSIDKeychainBaseQuery(NSData* ssid, BOOL dataProtection) {
 	NSString* decoded = SSIDLegacyString(ssid);
 	// Preserve existing UTF-8 accounts; binary accounts use a separate service
 	// so a literal textual SSID cannot collide with a hex-encoded binary SSID.
-	return @{(__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-			 (__bridge id)kSecAttrService : decoded ? @"br.com.jonasw8.Ath10kConnectivity" : @"br.com.jonasw8.Ath10kConnectivity.BinarySSID",
-			 (__bridge id)kSecAttrAccount : decoded ?: SSIDHex(ssid)};
+	NSMutableDictionary* query = [@{(__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+					(__bridge id)kSecAttrService : decoded ? @"br.com.jonasw8.Ath10kConnectivity" : @"br.com.jonasw8.Ath10kConnectivity.BinarySSID",
+					(__bridge id)kSecAttrAccount : decoded ?: SSIDHex(ssid)} mutableCopy];
+	if (dataProtection)
+		query[(__bridge id)kSecUseDataProtectionKeychain] = @YES;
+	return query;
 }
+// 新写入（以及删除、更新）目标：数据保护钥匙串。
+static inline NSDictionary* SSIDKeychainQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, YES); }
+// 旧的文件型钥匙串查询，只用于读取迁移前的条目与清理。
+static inline NSDictionary* SSIDLegacyKeychainQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, NO); }
 static inline BOOL SSIDDeletionSucceeded(OSStatus status) { return status == errSecSuccess || status == errSecItemNotFound; }
 
 // Read both old string profiles and byte profiles without changing priority.

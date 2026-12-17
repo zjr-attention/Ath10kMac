@@ -411,10 +411,12 @@ private:
     bool _hasMSI = false;
     bool _hasMSIX = false;
     bool _hasPCIe = false;
-    UInt8 _pmCapOffset = 0;
-    UInt8 _msiCapOffset = 0;
-    UInt8 _msixCapOffset = 0;
-    UInt8 _pcieCapOffset = 0;
+    // 能力结构偏移用 UInt32：UInt8 在 offset+0x10 时会绕回配置空间低地址，
+    // 读写会落到 Vendor/Device ID 等无关寄存器上。使用点仍需窗口校验。
+    UInt32 _pmCapOffset = 0;
+    UInt32 _msiCapOffset = 0;
+    UInt32 _msixCapOffset = 0;
+    UInt32 _pcieCapOffset = 0;
 
     bool _pcieParityAttempted = false;
     bool _pcieParityPrepared = false;

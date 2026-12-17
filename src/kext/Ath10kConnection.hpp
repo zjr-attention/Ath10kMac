@@ -330,6 +330,12 @@ struct ConnectionState {
     bool wmiOwned = false, txOwned = false, txComplete = false, txManagement = false;
     UInt32 wmiNext = 0, txNext = 0, txStatus = 0, associationStatus = 0;
     UInt64 sinceMs = 0, txSinceMs = 0, lastBeaconMs = 0;
+    // 抑制窗口（扫描/CSA/rekey/EAPOL 暂停）的起点与最长时限：窗口内不计丢
+    // 信标，但超过时限仍要判定链路失效。扫描最长约 19 s，留到 30 s。
+    UInt64 suppressSinceMs = 0;
+    static constexpr UInt64 kSuppressLimitMs = 30000;
+    // 阶段命令真正提交的时刻（R27）：未提交时用更长的等待上界。
+    UInt64 stageSubmitMs = 0;
     UInt32 txPackets = 0, txErrors = 0, rxPackets = 0, rxDropped = 0;
     UInt32 rxAmsduSubframes = 0, rxChainedBuffers = 0, rxChainDrops = 0;
     enum RxDrop : UInt32 { Status,
@@ -885,14 +891,31 @@ inline UInt8 stationOperationalPowerLimit(const ConnectionState &s)
 inline bool stationWatchdog(ConnectionState &s, UInt64 nowMs, bool scanActive)
 {
     if (s.stage != LinkStage::Connected || !s.portAuthorized || s.csa.phase != ChannelSwitchPhase::Idle || scanActive || s.rekeyKind || s.eapolPause) {
-        s.lastBeaconMs = nowMs;
+        // 窗口内不计丢信标，但基准只在窗口开始时固定一次：扫描最长约 19 s，
+        // 这里给到 30 s 仍能发现"AP 已经消失"，而不是把基准一直往后推、
+        // 永远检测不到断链。
+        if (!s.suppressSinceMs)
+            s.suppressSinceMs = nowMs ? nowMs : 1;
+        if (!s.lastBeaconMs)
+            s.lastBeaconMs = nowMs;
         if (s.beaconWarning)
             s.beaconWarningSinceMs = nowMs;
         if (s.probe.active)
             s.txWakePending = true;
         s.probe = {};
+        if (nowMs >= s.suppressSinceMs && nowMs - s.suppressSinceMs >= ConnectionState::kSuppressLimitMs) {
+            ++s.beaconMisses;
+            ATH10K_LOG_WARN("conn", "suppress-timeout elapsed-ms=%llu channel=%u stage=%u scan=%u rekey=%u eapol=%u",
+                            static_cast<unsigned long long>(nowMs - s.suppressSinceMs), s.operatingChannel,
+                            static_cast<UInt32>(s.stage), scanActive, s.rekeyKind, s.eapolPause);
+            s.suppressSinceMs = 0;
+            s.probe.active = true;
+            s.probe.deadlineMs = nowMs;
+            return true;
+        }
         return false;
     }
+    s.suppressSinceMs = 0;
     if (s.radio.blocked) {
         if (!s.probe.active)
             s.lastBeaconMs = nowMs;
@@ -2304,9 +2327,11 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
     }
     // Extended Channel Switch Announcement action (Public category, action 4).
     if (subtype == 0xd0 && bytes >= 30 && f[24] == 4 && f[25] == 4 && onOperatingChannel) {
-        if (bytes > 280)
-            return;
         UInt8 ecsa[256] = { 60, 4, f[26], f[27], f[28], f[29] };
+        // 6 字节合成头 + 剩下 (bytes - 30) 字节 IE 必须落在缓冲内。用 sizeof
+        // 推导上限，改缓冲尺寸时不会静默变成栈溢出。
+        if (bytes > 30 + (sizeof(ecsa) - 6))
+            return;
         for (UInt32 i = 30; i < bytes; ++i)
             ecsa[6 + i - 30] = f[i];
         channelSwitchIEs(s, ecsa, 6 + bytes - 30, true);

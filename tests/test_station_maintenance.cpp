@@ -74,6 +74,21 @@ static void modelTests()
     assert(!Ath10k::stationWatchdog(s, 100000, true));
     s.rxPackets++;
     assert(!Ath10k::stationWatchdog(s, 100001, false));
+    // R30: 抑制窗口（扫描/CSA/rekey/EAPOL 暂停）不能无限后移看门狗基准：
+    // 窗口内不计丢信标，但超过 kSuppressLimitMs 仍要判定链路失效。
+    {
+        Ath10k::ConnectionState sup;
+        sup.stage = LinkStage::Connected;
+        sup.portAuthorized = true;
+        assert(!Ath10k::stationWatchdog(sup, 1000, true)); // 进入抑制窗口
+        assert(!Ath10k::stationWatchdog(sup, 30999, true));
+        assert(sup.beaconMisses == 0 && !sup.probe.active && sup.suppressSinceMs == 1000);
+        assert(Ath10k::stationWatchdog(sup, 31000, true) && sup.beaconMisses == 1 && sup.probe.active);
+        assert(sup.suppressSinceMs == 0);
+        sup.probe = {};
+        sup.beaconSerial++;
+        assert(!Ath10k::stationWatchdog(sup, 31001, false)); // 离开窗口后基准恢复
+    }
     s.operatingChannel = s.centerChannel = 6;
     s.regulatory.country = Ath10k::regulatoryCountry("US");
     s.powerConstraintDb = 25;

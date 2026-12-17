@@ -610,8 +610,9 @@ class AppContract(unittest.TestCase):
             "disconnect-complete",
             "link-authorized",
             "restart-request",
-            "keychain-update",
-            "keychain-add",
+            "keychain-write",
+            "keychain-write-legacy",
+            "keychain-read",
             "keychain-delete",
             "auto-reconnect-start",
         ):

@@ -56,7 +56,9 @@ bool Ath10kPCIDevice::runtimeASPM(bool enabled)
 {
     if (!_pci || !_hasPCIe || !_pcieCapOffset || !_aspmDisableAttempted || _pcieLinkControlBefore == 0xffff)
         return !enabled;
-    const UInt8 offset = static_cast<UInt8>(_pcieCapOffset + 0x10);
+    const UInt32 offset = _pcieCapOffset + 0x10;
+    if (offset < 0x40 || offset + 2 > 0x100)
+        return false;
     const UInt16 current = _pci->configRead16(offset);
     if (current == 0xffff)
         return false;

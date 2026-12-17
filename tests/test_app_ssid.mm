@@ -45,6 +45,11 @@ int main() {
 	assert([old[(__bridge id)kSecAttrAccount] isEqual:@"Test network"]);
 	assert([raw[(__bridge id)kSecAttrAccount] isEqual:@"ff0080"]);
 	assert(![raw isEqualToDictionary:text]);
+	// 新写入目标是数据保护钥匙串；旧的 file-based 查询只在迁移与清理时使用。
+	assert([old[(__bridge id)kSecUseDataProtectionKeychain] isEqual:@YES]);
+	assert(SSIDLegacyKeychainQuery(normal)[(__bridge id)kSecUseDataProtectionKeychain] == nil);
+	assert([old[(__bridge id)kSecAttrService] isEqual:SSIDLegacyKeychainQuery(normal)[(__bridge id)kSecAttrService]]);
+	assert([old[(__bridge id)kSecAttrAccount] isEqual:SSIDLegacyKeychainQuery(normal)[(__bridge id)kSecAttrAccount]]);
 	assert(SSIDDeletionSucceeded(errSecSuccess) && SSIDDeletionSucceeded(errSecItemNotFound));
 	assert(!SSIDDeletionSucceeded(errSecAuthFailed) && !SSIDDeletionSucceeded(errSecInteractionNotAllowed));
 	for (OSStatus status : std::initializer_list<OSStatus>{errSecSuccess, errSecItemNotFound, errSecAuthFailed, errSecInteractionNotAllowed}) {

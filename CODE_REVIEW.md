@@ -499,3 +499,79 @@ make kext                                                     # 自动用上覆�
 - 伪造 M1 在冷却窗口内被拒（3000/5999 ms → `Ignore`），窗口结束后（6000 ms）恢复，且已建立 PTK 未被破坏。
 
 部署说明：supplicant 只在 `app/Main.mm` 中使用，**kext 逻辑未变**；本次需要替换的是 App bundle。
+
+## R24 后半：运行时错误分级（2026-12-17，版本 1.0.8）
+
+问题：`serviceRuntime()` 的任何错误都经调用方 `endWMIRuntime(error)` 拆掉整个 WMI/HTT 运行时——包括"状态机无法构造下一条命令"这类纯参数/阶段不自洽的错误，代价是重载固件、重建环与中断。
+
+改动：
+
+- `Ath10kConnection.hpp` 新增 `associationLevelError()`：只把**关联/维护/扫描/信道切换**的命令构建失败（`connection-command-build`、`management-build`、`ap-probe-build`、`ap-maintenance-build`、`security-command-build`、`disconnect-command-build`、`channel-switch-build`、`stats-maintenance-build`、`radio-maintenance-build`、`scan-build`、`scan-stop-build`、`scan-channels-build`）判为关联级。**WMI 引导链**（`wmi-echo-build` / `vdev-create-build` / `rx-setup-build` / `radio-build`）与所有 `*-timeout`、DMA 不确定错误仍按运行时级处理。
+- `serviceRuntime()` 出口：关联级错误改为 `connectionFailure()` + `cancelRequested` + `networkLink(false)` + 发布状态，并返回 `nullptr`，运行时保持存活。
+- 测试：`test_connection.cpp` 增加 13 条分类断言（含"引导链构建失败必须仍拆运行时"的反例）。
+
+## R19 Keychain 迁移到数据保护钥匙串（2026-12-17，仅 App 改动）
+
+问题：条目落在文件型 login keychain，ACL 绑定 ad-hoc 签名的 cdhash——每次重建 App 都可能读取被拒或反复弹授权；新增条目才设 `kSecAttrAccessible`，`SecItemUpdate` 路径没有。
+
+改动：
+
+- `app/Ath10kSSID.h`：`SSIDKeychainBaseQuery(ssid, dataProtection)` 统一构造查询；`SSIDKeychainQuery()` 现在带 `kSecUseDataProtectionKeychain = YES`，新增 `SSIDLegacyKeychainQuery()` 只用于迁移读取与清理。
+- `app/Main.mm`：
+  - 读取：**先 data protection，再 legacy**，两条都找不到才算没有；非 `errSecItemNotFound` 的状态照旧记日志（含 `data-protection=` 标记）。
+  - 保存：写 data protection，accessibility 用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`；成功后删除旧文件型条目（避免一份口令两份副本）。**若 data protection 写入失败（ad-hoc 签名可能返回 `errSecMissingEntitlement`），自动退回旧钥匙串**，保存能力不因迁移丢失。
+  - 删除：新旧两份都删，任一失败则返回失败。
+- 测试：`test_app_ssid.mm` 增加 4 条断言（新查询带 DP 标志、legacy 查询不带、service/account 一致）。
+
+环境前提（需真机确认）：数据保护钥匙串通常要求正式签名（Team ID/entitlement）。ad-hoc 签名的 App 可能直接返回 `errSecMissingEntitlement`；届时会走 legacy 回退，功能不变但"换 App 不再弹授权"的收益不成立——日志里 `keychain-write status=-34018 data-protection=1` 就是这种情况的标志。
+
+---
+
+# 剩余任务总表（2026-12-17 状态）
+
+已完成 28 条：R01–R07、R09–R12、R16、R17、R19、R21–R24、R26、R34、R36–R42（详见上文各批记录；版本 1.0.1→1.0.8）。
+
+| ID | 级别 | 问题 | 阻塞/依赖 | 建议批次 |
+| --- | --- | --- | --- | --- |
+| R02 残留 | 架构 | 四次握手密码学校验仍在用户态，内核只做形状与 M3/M4 绑定 | 需把 supplicant 移入内核 | 长期（另行立项） |
+| R08 | 中→已决定关闭 | work loop 内 `IOSleep` 40 ms（仅 teardown） | 无 | 记录理由后关闭 |
+| R13 | 低 | 中断 handler 用非原子自增计数 | 无 | A |
+| R14 | 低 | PCIe/MSI 能力偏移截断为 `UInt8`（当前不可达） | 无 | A |
+| R15 | 低 | `Ath10kDMABuffer` 未禁用拷贝语义 | 无 | A |
+| R27 | 低 | 阶段超时从"进入阶段"计时，未提交也可能超时 | 无 | A |
+| R28 | 低 | 组播白名单超 64 条静默降级为全放行 | 无 | A |
+| R29 | 低 | 缓冲零余量（`ecsa[256]` 判据 280） | 无 | A |
+| R30 | 低 | 看门狗在 rekey/扫描窗口被完全抑制 | 无 | A |
+| R18 | 中 | App 明文口令以 NSString/NSData 常驻，不擦除 | 需真机 UI 验证 | B |
+| R20 | 低 | 选中网络即把 Keychain 明文回填输入框 | 需真机 UI 验证 | B |
+| R32 | 低 | 用 `NSLocale` 推断监管国家码 | 需产品决策 | B |
+| R33 | 低 | App 退出无确认直接断链 | 无 | B |
+| R25 | 中 | 无 PMF，明文 deauth/CSA 仅按 MAC 过滤 | 能力级改动 | C（独立周期） |
+| R31 | 低 | hidden SSID 的 `Connect index 1` 是死路径 | 需产品决策 | 决策 |
+| R35 | 中 | CI 第三方 action 未按 commit SHA 固定 | **需要真实 40 位 SHA** | 阻塞 |
+| R43 | 低 | bundle id 仍为上游 `br.com.jonasw8.*` | Keychain/登录项迁移决策 | 决策 |
+| R44 | 中 | 连接状态机无显式转移表 | 3000 行重构 | D（最后） |
+| R45 | 低 | `Ath10kPCIDevice` 职责过重（只 8318 行） | 大重构 | D |
+| R46 | 低 | 108779 行生成头入库 | 工程决策 | D |
+
+批次建议：
+
+- **A（内核小修，一次部署）**：R13/R14/R15/R27/R28/R29/R30，全部低危、局部、host 测试可覆盖。
+- **B（App 形态）**：R18/R20/R32/R33，需你在真机走一次完整连接流程。
+- **C（协议能力）**：R25 PMF，单独测试周期。
+- **D（工程化）**：R44/R45/R46，建议与功能开发分开排期。
+- **决策项**：R08 关闭确认、R31 是否支持隐藏网络、R43 bundle id 是否改名。
+
+## 批次 A：内核低危小修（2026-12-17，版本 1.0.9）
+
+| ID | 改动 |
+| --- | --- |
+| R13 | 原始中断 handler 的计数改为 `OSIncrementAtomic`（与 filter 路径一致，多 CPU 并发不丢计数） |
+| R14 | PCI 能力偏移字段 `UInt8` → `UInt32`；新增 `pciCapabilityWindowValid(offset,len)`，在能力扫描阶段一次性关掉越界能力（MSI/MSI-X/PCIe/PM），并在 `configureASPM`/`restoreASPM`/`logMSIState`/`runtimeASPM` 使用点显式校验，`offset+0x10` 不再可能绕回配置空间低地址 |
+| R15 | `Ath10kDMABuffer` 删除拷贝构造与拷贝赋值（独占 `IODMACommand`/描述符所有权，拷贝会导致双重释放与设备写已释放内存） |
+| R27 | 阶段超时改为以"命令真正提交"为基准：`submitted` 后 5 s（`stageSubmitMs`），未提交时 15 s；避免 TX pause/信用等待被误判为阶段超时 |
+| R28 | `MulticastFilter` 新增 `overflow` 计数并在 `publishConnection()` 发布 `Ath10kMulticastOverflow` / `Ath10kMulticastDropped`，白名单超容量降级不再静默 |
+| R29 | ECSA 缓冲判据改用 `sizeof(ecsa) - 6` 推导（等价 280，但改缓冲尺寸时不会静默栈溢出） |
+| R30 | 抑制窗口（扫描/CSA/rekey/EAPOL 暂停）不再无限后移看门狗基准：窗口起点固定一次，超过 `kSuppressLimitMs = 30 s`（扫描最长约 19 s）仍判定链路失效；离开窗口即复位 |
+
+测试：`test_station_maintenance.cpp` 增加抑制窗口有界性用例（29.999 s 内不计丢信标、30 s 触发、离开窗口后基准恢复）。

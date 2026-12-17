@@ -739,43 +739,71 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	return SSIDKeychainQuery(ssid);
 }
 - (NSString*)savedPasswordForSSID:(NSData*)ssid {
-	NSMutableDictionary* query = [[self keychainQueryForSSID:ssid] mutableCopy];
-	query[(__bridge id)kSecReturnData] = @YES;
-	query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-	CFTypeRef result = nullptr;
-	OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-	if (status != errSecSuccess || !result) {
+	// 先读数据保护钥匙串，再回退到旧的文件型钥匙串：迁移期两种条目都要认，
+	// 而 data protection 在没有相应签名的环境里可能直接不可用。
+	for (NSDictionary* base in @[ [self keychainQueryForSSID:ssid], SSIDLegacyKeychainQuery(ssid) ]) {
+		NSMutableDictionary* query = [base mutableCopy];
+		query[(__bridge id)kSecReturnData] = @YES;
+		query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+		CFTypeRef result = nullptr;
+		OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+		if (status == errSecSuccess && result) {
+			NSData* data = CFBridgingRelease(result);
+			return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+		}
 		if (result)
 			CFRelease(result);
-		NSLog(@"Ath10kConnectivity: [connection] keychain-read status=%d", (int)status);
-		return nil;
+		if (status != errSecItemNotFound)
+			NSLog(@"Ath10kConnectivity: [connection] keychain-read status=%d data-protection=%u", (int)status,
+			      (query[(__bridge id)kSecUseDataProtectionKeychain] != nil));
 	}
-	NSData* data = CFBridgingRelease(result);
-	return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+	return nil;
 }
 - (BOOL)savePassword:(NSString*)password forSSID:(NSData*)ssid {
 	NSData* data = [password dataUsingEncoding:NSUTF8StringEncoding];
 	if (!data.length)
 		return NO;
-	NSDictionary* query = [self keychainQueryForSSID:ssid];
 	NSDictionary* values = @{(__bridge id)kSecValueData : data};
+	// 目标：数据保护钥匙串 + 仅本机可读（不随 iCloud 钥匙串同步）。
+	NSDictionary* query = [self keychainQueryForSSID:ssid];
 	OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
-	NSLog(@"Ath10kConnectivity: [connection] keychain-update status=%d", (int)status);
 	if (status == errSecItemNotFound) {
 		NSMutableDictionary* item = [query mutableCopy];
 		[item addEntriesFromDictionary:values];
+		item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
+		status = SecItemAdd((__bridge CFDictionaryRef)item, nullptr);
+	}
+	NSLog(@"Ath10kConnectivity: [connection] keychain-write status=%d data-protection=1", (int)status);
+	if (status == errSecSuccess) {
+		// 迁移完成：清掉旧条目，避免同一口令留两份副本。
+		OSStatus legacy = SecItemDelete((__bridge CFDictionaryRef)SSIDLegacyKeychainQuery(ssid));
+		if (!SSIDDeletionSucceeded(legacy))
+			NSLog(@"Ath10kConnectivity: [connection] keychain-legacy-cleanup status=%d", (int)legacy);
+		return YES;
+	}
+	// data protection 不可用（例如缺少对应签名）时退回旧的文件型钥匙串，
+	// 保证保存口令这个基本能力不因迁移而丢失。
+	NSDictionary* legacyQuery = SSIDLegacyKeychainQuery(ssid);
+	status = SecItemUpdate((__bridge CFDictionaryRef)legacyQuery, (__bridge CFDictionaryRef)values);
+	if (status == errSecItemNotFound) {
+		NSMutableDictionary* item = [legacyQuery mutableCopy];
+		[item addEntriesFromDictionary:values];
 		item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlocked;
 		status = SecItemAdd((__bridge CFDictionaryRef)item, nullptr);
-		NSLog(@"Ath10kConnectivity: [connection] keychain-add status=%d", (int)status);
 	}
+	NSLog(@"Ath10kConnectivity: [connection] keychain-write-legacy status=%d data-protection=0", (int)status);
 	return status == errSecSuccess;
 }
 - (OSStatus)deleteSavedPasswordForSSID:(NSData*)ssid {
 	if (!ssid.length)
 		return errSecParam;
+	// 新旧两种条目都要删：迁移期用户可能各有一份。
 	OSStatus status = SecItemDelete((__bridge CFDictionaryRef)[self keychainQueryForSSID:ssid]);
-	NSLog(@"Ath10kConnectivity: [connection] keychain-delete status=%d", (int)status);
-	return status;
+	OSStatus legacy = SecItemDelete((__bridge CFDictionaryRef)SSIDLegacyKeychainQuery(ssid));
+	NSLog(@"Ath10kConnectivity: [connection] keychain-delete status=%d legacy=%d", (int)status, (int)legacy);
+	if (SSIDDeletionSucceeded(status) && SSIDDeletionSucceeded(legacy))
+		return errSecSuccess;
+	return SSIDDeletionSucceeded(status) ? legacy : status;
 }
 - (NSArray<NSDictionary*>*)savedProfiles {
 	NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
