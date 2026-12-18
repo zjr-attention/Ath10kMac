@@ -5,12 +5,22 @@ ad-hoc 签名下 codesign --verify 恒通过，不能当作来源证明。发布
 """
 import unittest
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/ath10kmac-release.yml").read_text(encoding="utf-8")
 
 
 class ReleasePackagingTests(unittest.TestCase):
+    def test_third_party_actions_are_pinned_to_full_commit_sha(self):
+        uses = re.findall(r"^\s*uses:\s*(\S+)", WORKFLOW, flags=re.MULTILINE)
+        self.assertTrue(uses)
+        for action in uses:
+            self.assertRegex(action, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+        self.assertEqual(WORKFLOW.count("actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"), 2)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", WORKFLOW)
+        self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", WORKFLOW)
+
     def test_build_info_records_signing_and_digests(self):
         self.assertIn("Kext signing: %s", WORKFLOW)
         self.assertIn("App signing: %s", WORKFLOW)

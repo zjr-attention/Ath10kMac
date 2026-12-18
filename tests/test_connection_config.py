@@ -11,13 +11,33 @@ spec.loader.exec_module(config)
 
 
 class ConnectionConfigTests(unittest.TestCase):
+    def test_legacy_local_overlay_migrates_identity_and_version(self):
+        template = plistlib.loads((ROOT / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "Info.plist"
+            old = plistlib.loads((ROOT / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+            old["CFBundleIdentifier"] = "br.com.jonasw8.driver.ath10kmac"
+            old["CFBundleShortVersionString"] = old["CFBundleVersion"] = old["OSBundleCompatibleVersion"] = "1.0.9"
+            for personality in old["IOKitPersonalities"].values():
+                personality["CFBundleIdentifier"] = "br.com.jonasw8.driver.ath10kmac"
+            p.write_bytes(plistlib.dumps(old))
+            config.configure(p, "Legacy", "02:11:22:33:44:55", 5)
+            migrated = plistlib.loads(p.read_bytes())
+            self.assertEqual(migrated["CFBundleIdentifier"], template["CFBundleIdentifier"])
+            self.assertEqual(migrated["CFBundleVersion"], template["CFBundleVersion"])
+            self.assertEqual(migrated["CFBundleShortVersionString"], template["CFBundleShortVersionString"])
+            self.assertEqual(migrated["OSBundleCompatibleVersion"], template["OSBundleCompatibleVersion"])
+            for personality in migrated["IOKitPersonalities"].values():
+                self.assertEqual(personality["CFBundleIdentifier"], template["CFBundleIdentifier"])
+                self.assertEqual(personality["Ath10kConnectSSID"], b"Legacy")
+
     def test_explicit_configuration_and_disable(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "Info.plist"
             p.write_bytes((ROOT / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
             config.configure(p, "Rede teste", "02:11:22:33:44:55", 5)
             obj = plistlib.loads(p.read_bytes())
-            self.assertEqual(obj["CFBundleIdentifier"], "br.com.jonasw8.driver.ath10kmac")
+            self.assertEqual(obj["CFBundleIdentifier"], "io.github.zjrfork.driver.ath10kmac")
             for personality in obj["IOKitPersonalities"].values():
                 self.assertTrue(personality["Ath10kOpenConnect"])
                 self.assertEqual(personality["Ath10kConnectSSID"], b"Rede teste")

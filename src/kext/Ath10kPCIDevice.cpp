@@ -105,7 +105,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     // 邻近 AP 明细默认不发布（隐私）；现场调试时可在本地 Info.plist 打开。
     if (auto *bssDetails = OSDynamicCast(OSBoolean, getProperty("Ath10kPublishBSSDetails")))
         _publishBSSDetails = bssDetails->isTrue();
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.9 (deferred device initialization)\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.10 (deferred device initialization)\n");
     setProperty("Ath10kPMInitialOnConfirmed", false);
     setProperty("Ath10kPowerDriverRegistered", false);
     setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
@@ -3603,7 +3603,7 @@ void Ath10kPCIDevice::validateRegisterLayer()
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO layer attached=%s length=0x%llx\n",
                       _regs.attached() ? "yes" : "no",
                       (unsigned long long)_regs.length());
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.9\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.10\n");
 
     if (!_regs.valid32(0))
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: ERROR BAR0 cannot satisfy even a 32-bit MMIO access\n");
@@ -7902,7 +7902,7 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kPreparedOTPSHA256", payload().kOTPSHA256);
     setProperty("Ath10kOTPMilestoneSucceeded", _otpDownloadSucceeded && _otpExecuteSucceeded && _otpResultAccepted && (_bmiQuiesceSucceeded || _runtimeActive) && !_dmaQuarantine);
     setProperty("Ath10kBMIDoneSent", _boot.doneSent);
-    setProperty("Ath10kDriverVersion", "1.0.9");
+    setProperty("Ath10kDriverVersion", "1.0.10");
     setProperty("Ath10kHTCAttempted", _htcAttempted);
     setProperty("Ath10kWMIInitStatus", _wmiInit.status);
     setProperty("Ath10kWMIInitSubmitted", _wmiInit.submitted);

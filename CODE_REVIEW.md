@@ -527,40 +527,23 @@ make kext                                                     # 自动用上覆�
 
 ---
 
-# 剩余任务总表（2026-12-17 状态）
+# 剩余任务总表（2026-12-18 状态）
 
-已完成 28 条：R01–R07、R09–R12、R16、R17、R19、R21–R24、R26、R34、R36–R42（详见上文各批记录；版本 1.0.1→1.0.8）。
+46 条中已有 **41 项关闭或处理**（含 R08 接受风险关闭）；R02 残留为部分收敛，仅 R25、R44、R45、R46 待办。版本 1.0.1→1.0.10 的批次见下文。
 
 | ID | 级别 | 问题 | 阻塞/依赖 | 建议批次 |
 | --- | --- | --- | --- | --- |
 | R02 残留 | 架构 | 四次握手密码学校验仍在用户态，内核只做形状与 M3/M4 绑定 | 需把 supplicant 移入内核 | 长期（另行立项） |
-| R08 | 中→已决定关闭 | work loop 内 `IOSleep` 40 ms（仅 teardown） | 无 | 记录理由后关闭 |
-| R13 | 低 | 中断 handler 用非原子自增计数 | 无 | A |
-| R14 | 低 | PCIe/MSI 能力偏移截断为 `UInt8`（当前不可达） | 无 | A |
-| R15 | 低 | `Ath10kDMABuffer` 未禁用拷贝语义 | 无 | A |
-| R27 | 低 | 阶段超时从"进入阶段"计时，未提交也可能超时 | 无 | A |
-| R28 | 低 | 组播白名单超 64 条静默降级为全放行 | 无 | A |
-| R29 | 低 | 缓冲零余量（`ecsa[256]` 判据 280） | 无 | A |
-| R30 | 低 | 看门狗在 rekey/扫描窗口被完全抑制 | 无 | A |
-| R18 | 中 | App 明文口令以 NSString/NSData 常驻，不擦除 | 需真机 UI 验证 | B |
-| R20 | 低 | 选中网络即把 Keychain 明文回填输入框 | 需真机 UI 验证 | B |
-| R32 | 低 | 用 `NSLocale` 推断监管国家码 | 需产品决策 | B |
-| R33 | 低 | App 退出无确认直接断链 | 无 | B |
 | R25 | 中 | 无 PMF，明文 deauth/CSA 仅按 MAC 过滤 | 能力级改动 | C（独立周期） |
-| R31 | 低 | hidden SSID 的 `Connect index 1` 是死路径 | 需产品决策 | 决策 |
-| R35 | 中 | CI 第三方 action 未按 commit SHA 固定 | **需要真实 40 位 SHA** | 阻塞 |
-| R43 | 低 | bundle id 仍为上游 `br.com.jonasw8.*` | Keychain/登录项迁移决策 | 决策 |
 | R44 | 中 | 连接状态机无显式转移表 | 3000 行重构 | D（最后） |
 | R45 | 低 | `Ath10kPCIDevice` 职责过重（只 8318 行） | 大重构 | D |
 | R46 | 低 | 108779 行生成头入库 | 工程决策 | D |
 
 批次建议：
 
-- **A（内核小修，一次部署）**：R13/R14/R15/R27/R28/R29/R30，全部低危、局部、host 测试可覆盖。
-- **B（App 形态）**：R18/R20/R32/R33，需你在真机走一次完整连接流程。
+- **真机验证**：在 QCA9377 机器上走一遍新 App 的“选择网络→勾选已保存密码→连接/切换→失败重试→退出确认”，并确认 Keychain 迁移日志。
 - **C（协议能力）**：R25 PMF，单独测试周期。
 - **D（工程化）**：R44/R45/R46，建议与功能开发分开排期。
-- **决策项**：R08 关闭确认、R31 是否支持隐藏网络、R43 bundle id 是否改名。
 
 ## 批次 A：内核低危小修（2026-12-17，版本 1.0.9）
 
@@ -575,3 +558,71 @@ make kext                                                     # 自动用上覆�
 | R30 | 抑制窗口（扫描/CSA/rekey/EAPOL 暂停）不再无限后移看门狗基准：窗口起点固定一次，超过 `kSuppressLimitMs = 30 s`（扫描最长约 19 s）仍判定链路失效；离开窗口即复位 |
 
 测试：`test_station_maintenance.cpp` 增加抑制窗口有界性用例（29.999 s 内不计丢信标、30 s 触发、离开窗口后基准恢复）。
+
+## App/隐私批次（2026-12-18，基于 1.0.9）
+
+本批关闭 R18、R20、R32、R33；仅 App、注释和文档变化，未改 kext 运行逻辑。
+
+### R18 → 口令改用可擦除缓冲区
+
+- 新增 `app/Ath10kPassword.h`：从 `NSString` 直接编码到 `NSMutableData`（`getBytes:...`，不创建长期 `NSData` 副本），提供长度校验、独立复制与 `AthSecurity::wipe` 清零。
+- `app/Main.mm` 的 `_passwordForSave`、`_pendingSwitchPassword`、`_pendingConnectPassword` 全部改为 `NSMutableData*`。读取密码输入框时在局部 `@autoreleasepool` 内编码，并立即清空 `NSSecureTextField`；PBKDF2 后、握手失败、保存 Keychain 后、切换完成、断开、唤醒恢复、连接重试和退出路径都清零并释放缓冲区。
+- 从 Keychain 读取时直接把 `CFData` 复制进 `NSMutableData` 后立即 `CFRelease`；`savePassword:` 改为接收 `NSData`，不再构造或持有 `NSString`。菜单栏、自动重连和切换连接都不再把明文写入输入框。
+- 说明：`NSSecureTextField` 和 Security.framework 内部仍需暂存用户输入/返回的 `CFData`，公开 API 无法清零它们内部拥有的存储；本改动保证 App 自己的跨流程副本不再以不可擦除的 `NSString`/`NSData` 常驻。
+
+### R20 → 已保存密码改显式选择
+
+- 网络选择只调用 `hasSavedPasswordForSSID:`，查询带 `kSecMatchLimitOne` 但不请求 `kSecReturnData`，不会读出秘密。
+- 有保存密码时显示“Use saved password from Keychain / 使用 Keychain 中保存的密码”复选框，默认不勾选；输入框始终不预填。勾选后点击 Connect 才在内部取用，用户开始输入时自动取消勾选。
+- 状态菜单直接连接已保存网络、自动重连和断链切换仍可在内部使用 Keychain 口令，但不经过输入框；失败重试提示继续使用存在性检查。
+
+### R32 → 扫描国家码不再取 `NSLocale`
+
+- App 删除 `fillScanCountry:` 及所有调用，`Scan` 请求保持 `length=0`；不再用 macOS 区域/语言设置推断实际所在地。
+- 监管策略仍由驱动的 `Ath10kCountryCode` 决定，可通过 `scripts/configure-regulatory.py --country XX` 写入 `build/local/Info.plist`；默认 `00` 不启用特定国家规则。`Ath10kControl.hpp` 保留显式调用者传入 `data[0..1]` 的可选 ABI，但配套 App 不使用。
+- README 与 `Ath10kControl.hpp` / `Ath10kUserClient.cpp` 注释已同步。
+
+### R33 → 退出前确认
+
+- 新增 `applicationShouldTerminate:`：没有活动会话时直接退出；`_session` 为真时弹出警告，默认按钮为“Quit and Disconnect / 退出并断开”，取消则返回 `NSTerminateCancel` 并保持连接。中英文文案已补齐。
+
+### 回归覆盖
+
+- `tests/test_app_ssid.mm`：UTF-8 口令缓冲、复制独立性、清零、8–63 字节边界。
+- `tests/test_app_contract.py`：选择不读取/不回填秘密、显式复选框、连接时才取用、三类自动连接不走输入框、口令缓冲清理路径、退出确认及双语文案。
+- `tests/test_scan_coverage_contract.py`：App 不含 `NSLocale`/`fillScanCountry`，README 指向驱动监管配置。
+
+未完成项：尚未在真机 UI 上点验新复选框、连接中退出确认和 Keychain 迁移；这些步骤已列入真机验证清单。R19 的 data-protection Keychain 在 ad-hoc 签名下仍可能回退旧钥匙串，需以真机日志为准。
+
+## 边界收敛批次（2026-12-18，版本 1.0.10）
+
+本批处理 R35、R08、R31、R43，并随独立 bundle identifier 把版本推进到 1.0.10。
+
+### R35 → GitHub Actions 固定到完整 commit SHA
+
+- `actions/checkout` 固定到 `d23441a48e516b6c34aea4fa41551a30e30af803`（v6.1.0，两处）。
+- `actions/upload-artifact` 固定到 `cf430e030ddbb5b0abf93d22962f4752f3646cd9`（v7.0.2）。
+- `actions/download-artifact` 固定到 `9000827ccba6bdab643e8b6fd33ac0654aef8333`（v8.0.2）。
+- `tests/test_release_packaging.py` 新增契约：所有 `uses:` 必须是 `owner/repo@40位十六进制SHA`，并核对上述三个 SHA。
+
+### R08 → 接受风险关闭
+
+决定不改两次 20 ms 的 teardown `IOSleep`。IOKit work loop 运行在内核线程，睡眠合法；该路径只在停止/quiesce 时触发一次，改成可重入分步异步 teardown 会改变资源释放顺序和同步完成语义，风险大于收益。若以后把它移到高频路径或要求 40 ms 级严格延迟，再重新评估。
+
+### R31 → 明确不支持隐藏 SSID
+
+- 选择产品决策：当前版本不提供隐藏网络连接。驱动的 BSS 缓存会丢弃隐藏条目，也没有 directed probe；仅保留 `Connect index 1` 形状并不足以形成可用链路。
+- 删除 `Ath10kControl.hpp` 中“Info bit 128 宣称隐藏网络可用”的错误描述（bit 128 实际表示可重用 Disconnect），注明 `Connect index 1` 仅保留给未来 directed-probe 支持，当前不宣称可用。
+- App 底栏及中英文文案、README 安全支持表均明确写出 hidden-SSID networks are not supported / 不支持隐藏 SSID 网络。
+- 契约测试覆盖 ABI 注释、App 文案和 README；不改变现有 kext 筛选行为。
+
+### R43 → 独立 fork 标识与旧 Keychain 迁移
+
+- Kext：`io.github.zjrfork.driver.ath10kmac`（Info.plist 三处与 `kmod_info.c`）；App：`io.github.zjrfork.ath10kconnectivity`（构建脚本）。版本推进到 **1.0.10**，并同步 `kmod_info.c`、UserClient/PCIDevice 版本与恢复测试。
+- 当前 Keychain 服务改为新 App 标识；读取顺序为：新服务 data-protection → 旧服务 `br.com.jonasw8.Ath10kConnectivity` data-protection → 新服务文件型回退 → 旧服务文件型。旧条目仍可参与“使用已保存密码”和自动重连。
+- 新保存优先写新服务 data-protection，成功后删除旧 data-protection、新文件型回退与旧文件型副本；无 entitlement 环境回退到**新服务**文件型，不回写上游命名空间。删除/Forget 会清理四种位置并仅在全部成功或不存在时报告成功。
+- `configure-open-network.py` / `configure-regulatory.py` 可读取旧 ID 的 `build/local/Info.plist`，在保留本地 SSID/监管配置的同时同步模板的新标识与版本，避免旧覆盖层继续打包成上游 kext。
+- App 标识变化会让 macOS 把 Launch at Login 当作新登录项；README 明确升级后重新勾选一次。Window/菜单栏身份和 Keychain 服务名独立于上游，避免同机覆盖。
+- 测试：`test_app_ssid.mm` 校验新旧服务、二进制 SSID 服务、读取/迁移查询列表；`test_app_contract.py` 校验读取、保存清理、删除都使用统一查询集合；`test_version_sync.py` 校验 kext/App/脚本标识一致且构建产物不残留旧标识；`test_connection_config.py` / `test_regulatory_config.py` 校验旧本地覆盖层会迁移到新标识与当前版本。
+
+未完成项：新 bundle identifier 的 Keychain 迁移、data-protection 权限行为与 Launch at Login 重新注册仍需在真机上确认；旧服务只读迁移逻辑不能通过单元测试模拟真实 Keychain entitlement。

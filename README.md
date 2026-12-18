@@ -33,6 +33,7 @@ Ath10kMac是一个实验性的macOS内核扩展（kext），面向 Intel x86_64 
 - 修复了无 IOMMU 机器上 HTT RX 初始化被 2 MiB 连续 DMA 分配卡死的问题：接收池改为 32 个 64 KiB 分块分配，常规分配失败时回退到 4 GiB 以下的物理地址，stage 4 失败会在运行时内重试 5 次再决定是否停止；新增 `Ath10kHTTRxAllocation*` 属性用于定位具体失败的 buffer、分块、IOKit 状态和物理地址。
 - 改进了 Ath10k Connectivity 配套应用：菜单栏连接状态、带动画的连接中指示、可选的 Keychain 密码存储、按优先顺序重连已保存网络、登录时启动，以及一份不包含 Wi-Fi 密码的可复制 AP 安全报告。
 - Ath10k Connectivity 界面支持英文和简体中文，并根据 macOS 系统语言自动选择；WPA2 握手错误和常见驱动错误也会显示为对应语言。
+- 收紧了 App 的隐私边界：选择网络时不读取或预填 Keychain 口令，改用显式的“使用已保存密码”选项；口令在使用、待保存和切换路径中只保存在可擦除缓冲区并及时清零；扫描国家码改由驱动监管配置决定，不再从 `NSLocale` 推断；活动连接期间退出前会确认。
 
 ### 其他 QCA9377 板卡
 
@@ -88,7 +89,9 @@ sha256:    cb4aa4796ed742722925d82eab92a85d9c400dda05e6f878b492264454b1b81d
 
 Ath10kMac 负责网卡与 Wi-Fi 连接。macOS 通过一个以太网风格的网络接口看到该连接；驱动不会为该网卡添加 macOS 常规的 Wi-Fi 控制界面。
 
-使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，主动探测受监管条件限制，不满足时回退为被动扫描；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描国家码取自 macOS 当前区域设置（`NSLocale`），由 App 随扫描请求传给驱动，不使用写死的国家码；如果系统区域设置与实际所在国家不一致，请先在“系统设置 → 通用 → 语言与地区”中修正。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。菜单栏图标反映 Ath10k 无线电状态：启用时显示普通 Wi-Fi 图标（未关联时为空信号指示），关闭时显示 `wifi.slash`，驱动不可用时显示感叹号。
+使用 **Ath10k Connectivity** 扫描、选择网络、输入密码、连接并查看连接状态。点击菜单栏 Wi-Fi 图标打开面板时会自动扫描附近网络；打开 Wi-Fi 设置窗口不会再次触发扫描，只显示最近一次扫描结果，可点“扫描”手动刷新。连接状态下自动扫描覆盖 2.4G + 5G 的非 DFS 快速信道集合，主动探测受监管条件限制，不满足时回退为被动扫描；手动扫描覆盖监管允许的全部信道，且对 DFS 保持被动扫描。扫描与监管国家码来自驱动配置：`Info.plist` 中的 `Ath10kCountryCode` 是实际使用的策略，可在构建前用 `scripts/configure-regulatory.py --country XX` 生成 `build/local/Info.plist` 覆盖层；默认值 `00` 表示不使用特定国家规则。应用不会把 macOS 区域或语言设置当作实际所在地，也不会随扫描请求发送 `NSLocale` 国家码。连接期间请保持应用运行。若启用，应用会把密码存入 macOS Keychain，并在启动时按优先顺序尝试已保存网络；选择网络时只检查 Keychain 条目是否存在，不读取或回填明文；如需使用已保存密码，勾选“使用 Keychain 中保存的密码”后再连接，或直接输入新密码。正在使用、待保存和切换中的口令保存在可擦除缓冲区，并用后及失败、断开、恢复、退出路径清零；菜单栏直接连接已保存网络时也只在内部取用并立即清零。连接或连接尝试期间退出会在断链前确认。登录时启动可在 Wi-Fi 设置窗口中勾选 `Launch at Login`；该功能需要 macOS 13 或更高版本。状态菜单中的附近网络最多显示信号最强的 10 条；已保存网络只在当前扫描范围内显示，密码和优先顺序仍会保留。菜单栏图标反映 Ath10k 无线电状态：启用时显示普通 Wi-Fi 图标（未关联时为空信号指示），关闭时显示 `wifi.slash`，驱动不可用时显示感叹号。
+
+本 fork 使用独立的 bundle identifier：kext 为 `io.github.zjrfork.driver.ath10kmac`，App 为 `io.github.zjrfork.ath10kconnectivity`。从使用上游标识的旧版本升级时，请**替换**旧 kext，不要让两个不同 bundle ID 的 kext 同时匹配同一 PCI 设备。App 仍会读取旧服务 `br.com.jonasw8.Ath10kConnectivity` 的数据保护钥匙串和文件型条目；下一次成功连接保存密码时写入新服务并清理旧副本。由于 App 标识改变，macOS 会把登录项视为新的注册，升级后请在 Wi-Fi 设置窗口重新勾选一次 `Launch at Login`。若本地仍有旧版 `build/local/Info.plist`，重新运行 `configure-open-network.py` 或 `configure-regulatory.py` 会同步新的标识与版本，同时保留原有 SSID 或监管配置。
 
 ### 应用多语言支持
 
@@ -129,6 +132,7 @@ make app
 | 强制 Protected Management Frames（PMF / 802.11w） | 不支持 |
 | TKIP pairwise 加密 | 不支持 |
 | WPA/WPA2 Enterprise / EAP | 不支持 |
+| 隐藏 SSID（不广播网络名） | 不支持；当前缓存不保留隐藏 BSS，界面会明确提示该限制 |
 | DFS 信道 | 由 `Ath10kStationDFS` 控制；默认开启，但 DFS 连接与雷达行为未在本分支验证 |
 | 接入点/主机模式、AirDrop 与 AWDL | 不支持 |
 
@@ -277,6 +281,7 @@ These paths are local build results, not GitHub release packages. The driver is 
 - Fixed DMA mapping for CE rings: all `IODMACommand` segments are now walked, and a ring is accepted only when those segments contiguously cover the full buffer within the card's 32-bit DMA address range. Also added diagnostics for ring allocation failures. This resolves an issue seen during system restore on the test machine, where a 64 KiB ring received only a 4 KiB segment result.
 - Improved the Ath10k Connectivity companion app: menu bar connection status, an animated connecting indicator, optional Keychain password storage, priority-ordered reconnection to saved networks, launch at login, and a copyable AP security report that excludes Wi-Fi passwords.
 - The Ath10k Connectivity UI is available in English and Simplified Chinese and follows the macOS system language; WPA2 handshake failures and common driver errors are localized as well.
+- Hardened App privacy: selecting a network never reads or pre-fills the Keychain password, which now requires explicit opt-in; passwords in active, pending-save and switch flows stay in wipeable buffers and are cleared promptly; scan country comes from the driver regulatory configuration rather than `NSLocale`; quitting during an active connection asks for confirmation.
 
 ### Other QCA9377 Boards
 
@@ -332,7 +337,9 @@ Not validated: other board entries such as QCA6174 hw3.2 + subsystem `1028:0310`
 
 Ath10kMac handles the card and the Wi-Fi connection. macOS sees that connection as an Ethernet-style network interface; the driver does not add macOS's usual Wi-Fi control interface for the card.
 
-Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz; active probing is subject to regulatory constraints and falls back to passive scanning; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. The scan country code is read from the current macOS region (`NSLocale`) and sent with each scan request; no country code is hardcoded. If the region does not match your actual location, correct it in System Settings → General → Language & Region. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The status icon reflects the Ath10k radio state: normal Wi-Fi when enabled (with an empty signal indicator when not associated), `wifi.slash` when Ath10k Wi-Fi is off, and an exclamation mark when the driver is unavailable.
+Use **Ath10k Connectivity** to scan, choose a network, enter a password, connect, and view connection status. Clicking the menu bar Wi-Fi icon and opening its panel starts a nearby-network scan; opening the Wi-Fi settings window does not trigger another scan and shows the latest results, with a Scan button for a manual refresh. While connected, the automatic scan covers the fast non-DFS channel set across both 2.4 and 5 GHz; active probing is subject to regulatory constraints and falls back to passive scanning; a manual scan covers every channel allowed by the regulatory policy and remains passive on DFS. Scanning and regulatory country selection come from the driver configuration: `Ath10kCountryCode` in `Info.plist` is authoritative and can be set before building with `scripts/configure-regulatory.py --country XX`, which writes the `build/local/Info.plist` overlay; the default `00` uses no country-specific rules. The app never treats the macOS region or language preference as the user's physical location and does not send an `NSLocale` country code with scans. Keep the app running while connecting. If enabled, the app stores passwords in the macOS Keychain and tries saved networks in priority order at startup. Selecting a network only checks whether a Keychain item exists and never reads or pre-fills the plaintext; to use a saved password, explicitly check `Use saved password from Keychain` before connecting, or enter a new password. Active, pending-save and switch passwords live in wipeable buffers and are cleared after use and on failure, disconnect, recovery and termination paths. Direct saved-network connects from the status menu also fetch the password internally and wipe it immediately. Quitting during an active session or connection attempt asks for confirmation before disconnecting. Launch at Login can be enabled with the `Launch at Login` checkbox in the Wi-Fi settings window; it requires macOS 13 or later. The status menu shows at most the 10 strongest nearby networks; saved networks appear only while in range, while their passwords and priority are retained. The status icon reflects the Ath10k radio state: normal Wi-Fi when enabled (with an empty signal indicator when not associated), `wifi.slash` when Ath10k Wi-Fi is off, and an exclamation mark when the driver is unavailable.
+
+This fork uses independent bundle identifiers: `io.github.zjrfork.driver.ath10kmac` for the kext and `io.github.zjrfork.ath10kconnectivity` for the app. When upgrading from a build that used the upstream identifiers, **replace** the old kext instead of keeping both: two kexts with different bundle IDs must not compete for the same PCI device. The app still reads both data-protection and file-based items under the old `br.com.jonasw8.Ath10kConnectivity` service. The next successful saved-password connection writes to the new service and removes old copies. Because the app identity changes, macOS treats Launch at Login as a new registration; re-check `Launch at Login` once after upgrading. If an older `build/local/Info.plist` is still present, rerunning `configure-open-network.py` or `configure-regulatory.py` syncs the new identifier and version while preserving the local SSID or regulatory settings.
 
 ### App Localization
 
@@ -373,6 +380,7 @@ After sleep and wake, the app can reinitialize the card and reconnect. Wi-Fi ass
 | Required Protected Management Frames (PMF / 802.11w) | Not supported |
 | TKIP pairwise encryption | Not supported |
 | WPA/WPA2 Enterprise / EAP | Not supported |
+| Hidden SSID (non-broadcast network name) | Not supported; the current BSS cache drops hidden entries and the UI states this limitation |
 | DFS channels | Controlled by `Ath10kStationDFS`; enabled by default, but DFS connection and radar behavior have not been validated in this branch |
 | Access point / host mode, AirDrop, and AWDL | Not supported |
 

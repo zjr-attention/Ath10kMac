@@ -181,7 +181,7 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o)
     Ath10k::htcWriteLE32(o.data + 28, (_systemSuspended ? 1u : 0u) | (_dmaQuarantine ? 2u : 0u) | (_power.needsRestart ? 4u : 0u));
     o.data[32] = _connection.ssidLength;
     bcopy(_connection.ssid, o.data + 33, _connection.ssidLength);
-    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.9", 16);
+    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.10", 16);
     o.length = 112;
     const auto &r = _connection.radio;
     Ath10k::htcWriteLE32(o.data + 84, (r.requestedPS ? 1u : 0u) | (r.appliedPS ? 2u : 0u) | (r.step ? 4u : 0u));
@@ -358,9 +358,9 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             return reject(kIOReturnNotReady, "rfkill");
         if (s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || !self->_wmiScan.completed || s.wmiOwned || s.txOwned || self->_wmi.credits.outstanding || (s.stage != Ath10k::LinkStage::Disabled && (s.stage != Ath10k::LinkStage::Connected || !s.portAuthorized)))
             return reject(kIOReturnBusy, "scan-busy");
-        // The app supplies the macOS region code; an absent/unknown code keeps the
-        // configured regulatory policy. Never treat a locale region as a hardcoded
-        // country database entry.
+        // An explicit caller may supply a scan restriction; an absent/unknown
+        // code keeps the configured regulatory policy. The companion app leaves
+        // this unset instead of treating the macOS locale as the user's location.
         char requestedCountry[3] {};
         bool requestedCountryValid = false;
         if (r.length >= 2 && r.data[0] && r.data[1]) {

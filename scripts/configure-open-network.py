@@ -38,11 +38,18 @@ def configure(path, ssid=None, bssid=None, power=10, disable=False):
             raise ValueError("Potência de teste deve estar entre 1 e 10 dBm")
     path = Path(path)
     obj = plistlib.loads(path.read_bytes())
-    if obj.get("CFBundleIdentifier") != "br.com.jonasw8.driver.ath10kmac":
+    template = plistlib.loads((Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+    if obj.get("CFBundleIdentifier") not in {template["CFBundleIdentifier"], "br.com.jonasw8.driver.ath10kmac"}:
         raise ValueError("Info.plist não pertence ao Ath10kMac")
+    # R43: upgrade an existing build/local overlay instead of rejecting or
+    # packaging the old upstream identifier/version. Local configuration keys
+    # are preserved; only template-owned identity/version metadata is synced.
+    for key in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion", "OSBundleCompatibleVersion"):
+        obj[key] = template[key]
     personalities = obj["IOKitPersonalities"]
     for name in ("QCA6174", "QCA9377"):
         p = personalities[name]
+        p["CFBundleIdentifier"] = template["CFBundleIdentifier"]
         p["Ath10kOpenConnect"] = not disable
         for key in ("Ath10kConnectSSID", "Ath10kConnectBSSID", "Ath10kConnectPowerHalfDbm"):
             p.pop(key, None)

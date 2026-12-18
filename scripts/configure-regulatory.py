@@ -36,10 +36,16 @@ def configure(path, country="00", indoor=False, power=10, station_dfs=True, beac
         raise ValueError("DFS deve ser booleano; timeout do AP deve ser de 10000 a 120000 ms.")
     path = Path(path)
     obj = plistlib.loads(path.read_bytes())
-    if obj.get("CFBundleIdentifier") != "br.com.jonasw8.driver.ath10kmac":
+    template = plistlib.loads((Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+    if obj.get("CFBundleIdentifier") not in {template["CFBundleIdentifier"], "br.com.jonasw8.driver.ath10kmac"}:
         raise ValueError("Info.plist não pertence ao Ath10kMac.")
+    # R43: upgrade an existing build/local overlay instead of rejecting or
+    # packaging the old upstream identifier/version.
+    for key in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion", "OSBundleCompatibleVersion"):
+        obj[key] = template[key]
     for name in ("QCA6174", "QCA9377"):
         p = obj["IOKitPersonalities"][name]
+        p["CFBundleIdentifier"] = template["CFBundleIdentifier"]
         p["Ath10kCountryCode"] = country
         p["Ath10kIndoor"] = indoor
         p["Ath10kTxPowerDbm"] = power

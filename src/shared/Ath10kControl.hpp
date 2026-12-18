@@ -72,18 +72,20 @@ struct Response {
 // Extensions keep ABI 1 and structure sizes; Status flag 512 advertises them.
 // Scan: index 0 starts a full passive scan, index 1 cancels the active scan,
 // index 2 starts a connected both-band quick scan (2.4 + 5 GHz, non-DFS).
-// Optional data[0..1] carries the uppercase system country code (for example
-// "CN"); length=2 enables country-specific scan filtering.
+// Optional data[0..1] carries an explicit uppercase scan-country restriction
+// (for example "CN"); length=2 enables it. The companion app leaves length=0
+// so the driver's configured regulatory policy remains authoritative.
 // RekeyGroup/RekeyPair: same 56-byte layout as InstallKeys. Same keys are rejected.
 // Info data: [0] capabilities u32, [4] scan generation u32, [8] last channel u32,
 // [12] RSSI signed u32 (INT32_MIN unavailable), [16] width u32, [20] NSS u32,
 // [24] security generation u32, [28] state bits (1 suspended,2 quarantined,4 wake restart required),
 // [32] SSID length + [33..64] raw SSID, [68..83] driver version.
 // BSS extensions after RSN: SNR u32, estimate RSSI = SNR - 95 dBm (Linux convention).
-// After SNR, optional BSS flags u32: bit 1 (value 2) means hidden SSID.
+// After SNR, optional BSS flags u32: bit 1 (value 2) means hidden SSID. Hidden
+// networks are not exposed by the current BSS cache/UI; Connect index 1 remains
+// reserved for future directed-probe support and is not advertised as usable.
 // SecurityHold index 1 pauses ordinary TX so queued data can drain for EAPOL;
 // RadioOptions index 0/1 requests STA power saving (no payload). Info bit 64 advertises it.
-// Connect index 1 supplies the SSID of the selected hidden BSSID; Info bit 128 advertises it.
 // Info bit 256 indicates infrastructure DFS association enabled in the kext policy.
 // Info [84] PS requested/applied/busy bits (1/2/4), [88] beacon misses,
 // [92] applied TX half-dBm, [96] AP Power Constraint dB, [100] radio transactions,

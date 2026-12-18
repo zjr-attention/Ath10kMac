@@ -11,6 +11,7 @@
 #include "../src/shared/Ath10kSupplicant.hpp"
 #include "Ath10kAppWire.hpp"
 #include "Ath10kTrafficRate.hpp"
+#include "Ath10kPassword.h"
 #import "Ath10kSSID.h"
 static const CGFloat kMenuPanelWidth = 300.0;
 static const CGFloat kSettingPanelWidth = 450.0;
@@ -470,7 +471,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	NSPopUpButton* _networks;
 	NSSecureTextField* _password;
 	NSTextField *_status, *_statusHeading;
-	NSButton *_connect, *_disconnect, *_refresh, *_remember, *_copyNetworkDetails, *_launchAtLogin, *_showTrafficRate;
+	NSButton *_connect, *_disconnect, *_refresh, *_remember, *_useSavedPassword, *_copyNetworkDetails, *_launchAtLogin, *_showTrafficRate;
 	NSMenuItem* _wifiToggleMenuItem;
 	AthApp::TrafficRate _trafficRate;
 	NSTimeInterval _lastTrafficSampleAt;
@@ -492,7 +493,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	AthApp::NetworkSecurity _connectRetrySecurity;
 	BOOL _connectRetryActive;
 	NSUInteger _connectRetryAttempts;
-	NSString *_passwordForSave, *_pendingSwitchPassword;
+	// Passwords live only in mutable buffers that are wiped at every exit from
+	// the connection flow. The UI field is cleared immediately after reading.
+	NSMutableData *_passwordForSave, *_pendingSwitchPassword, *_pendingConnectPassword;
+	BOOL _connectWithSavedPassword;
 	// An intentional switch stays sticky: if the new AP kicks the device shortly
 	// after the switch, auto-reconnect returns to the switch target instead of
 	// falling back to the best-signal saved network.
@@ -541,6 +545,16 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (void)updateWiFiEnabledControl:(BOOL)runtimeActive;
 - (void)updateScanSpinner;
 - (void)clearRekeyState;
+- (void)clearPasswordField;
+- (void)clearPasswordForSave;
+- (void)clearPendingSwitchPassword;
+- (void)clearPendingConnectPassword;
+- (void)discardConnectSecrets;
+- (NSMutableData*)takeEnteredPassword;
+- (BOOL)hasSavedPasswordForSSID:(NSData*)ssid;
+- (NSMutableData*)copySavedPasswordForSSID:(NSData*)ssid;
+- (void)resetPasswordControlsForRow:(NSData*)data;
+- (void)savedPasswordChoiceChanged:(id)sender;
 - (kern_return_t)openDriver;
 - (void)beginRecoveryWithHeading:(NSString*)heading message:(NSString*)message;
 - (void)requestSafeAdapterRestartAt:(NSTimeInterval)now;
@@ -549,7 +563,6 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (void)initialScanOrLoad;
 - (void)loadNetworksProgressive:(BOOL)progressive;
 - (void)autoScanForPanel;
-- (void)fillScanCountry:(AthControl::Request&)request;
 - (NSAttributedString*)networkTitleForSSID:(NSString*)ssid needsPassword:(BOOL)needsPassword width:(CGFloat)width;
 - (BOOL)networkData:(NSData*)candidate isBetterThan:(NSData*)current;
 - (NSInteger)rowIndexForSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security;
@@ -568,6 +581,109 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_rekeyResponsePending = NO;
 	_securityHold = NO;
 	_pendingEAPOLSince = 0;
+}
+- (void)clearPasswordField {
+	// Replacing the field value releases AppKit's text storage; any temporary
+	// NSString obtained by stringValue is confined to takeEnteredPassword.
+	if (_password.stringValue.length)
+		_password.stringValue = @"";
+}
+- (void)clearPasswordForSave {
+	AthAppPasswordWipeData(_passwordForSave);
+	_passwordForSave = nil;
+}
+- (void)clearPendingSwitchPassword {
+	AthAppPasswordWipeData(_pendingSwitchPassword);
+	_pendingSwitchPassword = nil;
+}
+- (void)clearPendingConnectPassword {
+	AthAppPasswordWipeData(_pendingConnectPassword);
+	_pendingConnectPassword = nil;
+}
+- (void)discardConnectSecrets {
+	[self clearPasswordField];
+	[self clearPendingConnectPassword];
+	_connectWithSavedPassword = NO;
+	if (_useSavedPassword) {
+		_useSavedPassword.state = NSControlStateValueOff;
+		_password.placeholderString = L(@"WPA2 password (8–63 bytes)");
+	}
+}
+- (NSMutableData*)takeEnteredPassword {
+	@autoreleasepool {
+		NSMutableData* password = AthAppPasswordDataFromString(_password.stringValue);
+		_password.stringValue = @"";
+		return password;
+	}
+}
+- (BOOL)hasSavedPasswordForSSID:(NSData*)ssid {
+	if (!ssid.length)
+		return NO;
+	for (NSDictionary* base in SSIDKeychainReadQueries(ssid)) {
+		NSMutableDictionary* query = [base mutableCopy];
+		query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+		// Existence check only: no kSecReturnData, so the secret is not read
+		// merely because the user selected a network.
+		OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, nullptr);
+		if (status == errSecSuccess)
+			return YES;
+		if (status != errSecItemNotFound)
+			NSLog(@"Ath10kConnectivity: [connection] keychain-presence status=%d data-protection=%u", (int)status,
+			      (query[(__bridge id)kSecUseDataProtectionKeychain] != nil));
+	}
+	return NO;
+}
+- (NSMutableData*)copySavedPasswordForSSID:(NSData*)ssid {
+	if (!ssid.length)
+		return nil;
+	for (NSDictionary* base in SSIDKeychainReadQueries(ssid)) {
+		NSMutableDictionary* query = [base mutableCopy];
+		query[(__bridge id)kSecReturnData] = @YES;
+		query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+		CFTypeRef result = nullptr;
+		OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+		if (status == errSecSuccess && result) {
+			NSMutableData* password = nil;
+			if (CFGetTypeID(result) == CFDataGetTypeID()) {
+				CFDataRef data = (CFDataRef)result;
+				password = AthAppPasswordCopyData((__bridge NSData*)data);
+			}
+			CFRelease(result);
+			return password;
+		}
+		if (result)
+			CFRelease(result);
+		if (status != errSecItemNotFound)
+			NSLog(@"Ath10kConnectivity: [connection] keychain-read status=%d data-protection=%u", (int)status,
+			      (query[(__bridge id)kSecUseDataProtectionKeychain] != nil));
+	}
+	return nil;
+}
+- (void)resetPasswordControlsForRow:(NSData*)data {
+	[self clearPasswordField];
+	[self clearPendingConnectPassword];
+	if (![data isKindOfClass:NSData.class] || data.length < 44) {
+		_useSavedPassword.hidden = YES;
+		_useSavedPassword.state = NSControlStateValueOff;
+		_useSavedPassword.enabled = NO;
+		_password.placeholderString = L(@"WPA2 password (8–63 bytes)");
+		return;
+	}
+	const uint8_t* bytes = static_cast<const uint8_t*>(data.bytes);
+	NSData* ssid = [self ssidForRow:bytes];
+	const BOOL available = bytes[1] && ssid && [self hasSavedPasswordForSSID:ssid];
+	_useSavedPassword.hidden = !available;
+	_useSavedPassword.state = NSControlStateValueOff;
+	_useSavedPassword.enabled = available;
+	_password.placeholderString = L(@"WPA2 password (8–63 bytes)");
+}
+- (void)savedPasswordChoiceChanged:(id)sender {
+	(void)sender;
+	if (_useSavedPassword.state == NSControlStateValueOn) {
+		[self clearPasswordField];
+		_password.placeholderString = L(@"Using saved password from Keychain");
+	} else
+		_password.placeholderString = L(@"WPA2 password (8–63 bytes)");
 }
 - (kern_return_t)call:(uint32_t)op request:(AthControl::Request*)input response:(AthControl::Response*)output {
 	AthControl::Request empty{};
@@ -617,8 +733,11 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_supplicant.reset();
 	AthSecurity::wipe(_pending, sizeof(_pending));
 	[self clearRekeyState];
-	_password.stringValue = @"";
-	_passwordForSave = nil;
+	[self clearPasswordField];
+	[self clearPasswordForSave];
+	[self clearPendingSwitchPassword];
+	[self clearPendingConnectPassword];
+	_connectWithSavedPassword = NO;
 	_pendingSSID = nil;
 	_disconnect.enabled = NO;
 	_remember.enabled = YES;
@@ -653,7 +772,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	// resume reading a healthy Status immediately.
 	_failed = NO;
 	[self rebuildStatusMenu];
-	BOOL prompt = !wasAuthorized && !apKick && ssid.length && [self savedPasswordForSSID:ssid].length && [self selectNetworkForSSID:ssid security:security];
+	BOOL prompt = !wasAuthorized && !apKick && ssid.length && [self hasSavedPasswordForSSID:ssid] && [self selectNetworkForSSID:ssid security:security];
 	NSLog(@"Ath10kConnectivity: [connection] connect-failed prompt=%d authorized=%d ap-kick=%d", prompt ? 1 : 0, wasAuthorized ? 1 : 0, apKick ? 1 : 0);
 	// The AP dropped the session before or after authorization. Retry
 	// automatically against the saved network with the best signal; surface
@@ -698,7 +817,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	}
 	if (!prompt)
 		return;
-	_password.stringValue = @"";
+	[self resetPasswordControlsForRow:_networks.selectedItem.representedObject];
 	[self showWindow:nil];
 	_promptPanelOpen = YES;
 	[_window makeFirstResponder:_password];
@@ -710,6 +829,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (void)controlTextDidChange:(NSNotification*)notification {
 	if (notification.object != _password)
 		return;
+	if (_password.stringValue.length && _useSavedPassword.state == NSControlStateValueOn) {
+		_useSavedPassword.state = NSControlStateValueOff;
+		_password.placeholderString = L(@"WPA2 password (8–63 bytes)");
+	}
 	// The saved-password prompt describes the previous attempt. It becomes
 	// misleading the moment the user starts typing the new password.
 	if ([_statusHeading.stringValue isEqualToString:L(@"Password may have changed")])
@@ -738,32 +861,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (NSDictionary*)keychainQueryForSSID:(NSData*)ssid {
 	return SSIDKeychainQuery(ssid);
 }
-- (NSString*)savedPasswordForSSID:(NSData*)ssid {
-	// 先读数据保护钥匙串，再回退到旧的文件型钥匙串：迁移期两种条目都要认，
-	// 而 data protection 在没有相应签名的环境里可能直接不可用。
-	for (NSDictionary* base in @[ [self keychainQueryForSSID:ssid], SSIDLegacyKeychainQuery(ssid) ]) {
-		NSMutableDictionary* query = [base mutableCopy];
-		query[(__bridge id)kSecReturnData] = @YES;
-		query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-		CFTypeRef result = nullptr;
-		OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-		if (status == errSecSuccess && result) {
-			NSData* data = CFBridgingRelease(result);
-			return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-		}
-		if (result)
-			CFRelease(result);
-		if (status != errSecItemNotFound)
-			NSLog(@"Ath10kConnectivity: [connection] keychain-read status=%d data-protection=%u", (int)status,
-			      (query[(__bridge id)kSecUseDataProtectionKeychain] != nil));
-	}
-	return nil;
-}
-- (BOOL)savePassword:(NSString*)password forSSID:(NSData*)ssid {
-	NSData* data = [password dataUsingEncoding:NSUTF8StringEncoding];
-	if (!data.length)
+- (BOOL)savePassword:(NSData*)password forSSID:(NSData*)ssid {
+	if (!password.length)
 		return NO;
-	NSDictionary* values = @{(__bridge id)kSecValueData : data};
+	NSDictionary* values = @{(__bridge id)kSecValueData : password};
 	// 目标：数据保护钥匙串 + 仅本机可读（不随 iCloud 钥匙串同步）。
 	NSDictionary* query = [self keychainQueryForSSID:ssid];
 	OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
@@ -775,15 +876,17 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	}
 	NSLog(@"Ath10kConnectivity: [connection] keychain-write status=%d data-protection=1", (int)status);
 	if (status == errSecSuccess) {
-		// 迁移完成：清掉旧条目，避免同一口令留两份副本。
-		OSStatus legacy = SecItemDelete((__bridge CFDictionaryRef)SSIDLegacyKeychainQuery(ssid));
-		if (!SSIDDeletionSucceeded(legacy))
-			NSLog(@"Ath10kConnectivity: [connection] keychain-legacy-cleanup status=%d", (int)legacy);
+		// 迁移完成：清掉旧服务与文件型回退条目，避免同一口令留多份副本。
+		for (NSDictionary* cleanup in SSIDKeychainMigrationQueries(ssid)) {
+			OSStatus legacy = SecItemDelete((__bridge CFDictionaryRef)cleanup);
+			if (!SSIDDeletionSucceeded(legacy))
+				NSLog(@"Ath10kConnectivity: [connection] keychain-legacy-cleanup status=%d", (int)legacy);
+		}
 		return YES;
 	}
-	// data protection 不可用（例如缺少对应签名）时退回旧的文件型钥匙串，
-	// 保证保存口令这个基本能力不因迁移而丢失。
-	NSDictionary* legacyQuery = SSIDLegacyKeychainQuery(ssid);
+	// data protection 不可用（例如缺少对应签名）时退回当前服务的文件型钥匙串，
+	// 保证保存能力不因迁移丢失，也不写回上游命名空间。
+	NSDictionary* legacyQuery = SSIDKeychainFallbackQuery(ssid);
 	status = SecItemUpdate((__bridge CFDictionaryRef)legacyQuery, (__bridge CFDictionaryRef)values);
 	if (status == errSecItemNotFound) {
 		NSMutableDictionary* item = [legacyQuery mutableCopy];
@@ -792,18 +895,28 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		status = SecItemAdd((__bridge CFDictionaryRef)item, nullptr);
 	}
 	NSLog(@"Ath10kConnectivity: [connection] keychain-write-legacy status=%d data-protection=0", (int)status);
+	if (status == errSecSuccess) {
+		for (NSDictionary* cleanup in @[ SSIDPreviousKeychainQuery(ssid), SSIDLegacyKeychainQuery(ssid) ])
+			SecItemDelete((__bridge CFDictionaryRef)cleanup);
+	}
 	return status == errSecSuccess;
 }
 - (OSStatus)deleteSavedPasswordForSSID:(NSData*)ssid {
 	if (!ssid.length)
 		return errSecParam;
-	// 新旧两种条目都要删：迁移期用户可能各有一份。
-	OSStatus status = SecItemDelete((__bridge CFDictionaryRef)[self keychainQueryForSSID:ssid]);
-	OSStatus legacy = SecItemDelete((__bridge CFDictionaryRef)SSIDLegacyKeychainQuery(ssid));
-	NSLog(@"Ath10kConnectivity: [connection] keychain-delete status=%d legacy=%d", (int)status, (int)legacy);
-	if (SSIDDeletionSucceeded(status) && SSIDDeletionSucceeded(legacy))
-		return errSecSuccess;
-	return SSIDDeletionSucceeded(status) ? legacy : status;
+	// 当前服务的数据保护条目、文件型回退，以及旧服务的两种条目都要删。
+	unsigned failures = 0;
+	OSStatus firstError = errSecSuccess;
+	for (NSDictionary* query in SSIDKeychainReadQueries(ssid)) {
+		OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+		if (!SSIDDeletionSucceeded(status)) {
+			if (!failures)
+				firstError = status;
+			++failures;
+		}
+	}
+	NSLog(@"Ath10kConnectivity: [connection] keychain-delete failures=%u", failures);
+	return failures ? firstError : errSecSuccess;
 }
 - (NSArray<NSDictionary*>*)savedProfiles {
 	NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
@@ -894,8 +1007,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_copyNetworkDetails.enabled = YES;
 	const uint8_t* b = (const uint8_t*)data.bytes;
 	NSData* ssid = [self ssidForRow:b];
-	NSString* saved = b[1] && ssid ? [self savedPasswordForSSID:ssid] : nil;
-	_password.stringValue = saved ?: @"";
+	[self resetPasswordControlsForRow:data];
 	[self refreshStationDFS];
 	if (!AthApp::channelSupported(b[40], _stationDFS)) {
 		_statusHeading.stringValue = L(@"Channel not supported");
@@ -909,7 +1021,12 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		return;
 	}
 	_statusHeading.stringValue = L(@"Network selected");
-	_status.stringValue = b[1] ? [NSString stringWithFormat:L(@"Selected %@. Enter its WPA2 password if it is not saved in Keychain."), SSIDDisplay(ssid) ?: L(@"network")] : [NSString stringWithFormat:L(@"Selected %@, an open network."), SSIDDisplay(ssid) ?: L(@"network")];
+	if (!b[1])
+		_status.stringValue = [NSString stringWithFormat:L(@"Selected %@, an open network."), SSIDDisplay(ssid) ?: L(@"network")];
+	else if (!_useSavedPassword.hidden)
+		_status.stringValue = [NSString stringWithFormat:L(@"Selected %@. Enter a new password, or check “Use saved password from Keychain”."), SSIDDisplay(ssid) ?: L(@"network")];
+	else
+		_status.stringValue = [NSString stringWithFormat:L(@"Selected %@. Enter its WPA2 password."), SSIDDisplay(ssid) ?: L(@"network")];
 }
 - (BOOL)readWiFiEnabledFromRegistry:(BOOL*)enabled {
 	if (!_trafficServiceID)
@@ -1131,7 +1248,8 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_failed = NO;
 		_pendingLength = 0;
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
+		[self clearPendingConnectPassword];
 		_supplicant.reset();
 		AthSecurity::wipe(_pending, sizeof(_pending));
 		[self clearRekeyState];
@@ -1230,7 +1348,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			return;
 		}
 		if (!_wakeScanIssued && _wakeDisconnectAttempts < 3 && (status.flags & 4u) && _session && !_manualDisconnect && _remember.state == NSControlStateValueOn && _connectedSSID.length &&
-			AthApp::matchesSavedSecurity([self savedSecurity:_connectedSSID], _connectedSecurity) && (!_secure || [self savedPasswordForSSID:_connectedSSID].length)) {
+			AthApp::matchesSavedSecurity([self savedSecurity:_connectedSSID], _connectedSecurity) && (!_secure || [self hasSavedPasswordForSSID:_connectedSSID])) {
 			// Only tear down an owned link if credentials are available for a fresh
 			// association. The driver's normal Disconnect path owns key/peer cleanup.
 			if (!_wakeDisconnectIssued) {
@@ -1262,9 +1380,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 				_authorized = NO;
 				_pendingLength = 0;
 				_pendingSSID = nil;
-				_passwordForSave = nil;
+				[self clearPasswordForSave];
 				_pendingSwitchSSID = nil;
-				_pendingSwitchPassword = nil;
+				[self clearPendingSwitchPassword];
+				[self clearPendingConnectPassword];
 				_pendingSwitchRow = nil;
 				_supplicant.reset();
 				AthSecurity::wipe(_pending, sizeof(_pending));
@@ -1324,7 +1443,6 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 				return;
 			}
 			AthControl::Request scan{};
-			[self fillScanCountry:scan];
 			++_wakeScanAttempts;
 			kern_return_t scanned = [self call:AthControl::Scan request:&scan response:nullptr];
 			NSLog(@"Ath10kConnectivity: [connection] wake-scan-attempt=%lu result=0x%x", (unsigned long)_wakeScanAttempts, scanned);
@@ -1823,16 +1941,16 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (![self selectNetworkForSSID:ssid security:security])
 		return;
 	const uint8_t* b = static_cast<const uint8_t*>(_rows[(NSUInteger)index].bytes);
+	[self resetPasswordControlsForRow:_networks.selectedItem.representedObject];
 	if (b[1]) {
-		NSString* password = [self savedPasswordForSSID:ssid];
-		_password.stringValue = password ?: @"";
-		if (!password.length) {
+		if (![self hasSavedPasswordForSSID:ssid]) {
 			[self showWindow:nil];
 			[_window makeFirstResponder:_password];
 			_statusHeading.stringValue = L(@"Password needed");
 			_status.stringValue = L(@"Enter the password for this saved WPA2 network, then connect.");
 			return;
 		}
+		_connectWithSavedPassword = YES;
 	}
 	[self connect:nil];
 }
@@ -1903,12 +2021,11 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (_networks.selectedItem.representedObject != data)
 		return;
 	const uint8_t* b = (const uint8_t*)data.bytes;
+	[self resetPasswordControlsForRow:data];
 	if (b[1]) {
 		NSData* ssid = [self ssidForRow:b];
-		NSString* saved = ssid ? [self savedPasswordForSSID:ssid] : nil;
-		_password.stringValue = saved ?: @"";
-		if (saved.length) {
-			_password.stringValue = saved;
+		if (ssid && [self hasSavedPasswordForSSID:ssid]) {
+			_connectWithSavedPassword = YES;
 			[self connect:nil];
 		} else {
 			[self showWindow:nil];
@@ -1965,6 +2082,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		  return [self deleteSavedPasswordForSSID:ssid];
 		});
 		[self storeSavedNetworks:retained];
+		[self resetPasswordControlsForRow:_networks.selectedItem.representedObject];
 		_statusHeading.stringValue = L(@"Automatic reconnect off");
 		_status.stringValue = retained.count ? L(@"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again.") : L(@"Saved networks and their Keychain passwords were removed.");
 	} else {
@@ -1981,7 +2099,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (_remember.state != NSControlStateValueOn || !_pendingSSID.length) {
 		_statusHeading.stringValue = L(@"Connected");
 		_status.stringValue = L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_pendingSSID = nil;
 		[self updateMenuProgress:_status.stringValue];
 		return;
@@ -1989,7 +2107,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (_secure && !_passwordForSave.length) {
 		_statusHeading.stringValue = L(@"Connected");
 		_status.stringValue = L(@"Connected, but automatic reconnect could not save a password. You can enter it next time.");
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_pendingSSID = nil;
 		[self updateMenuProgress:_status.stringValue];
 		return;
@@ -1997,7 +2115,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (_secure && ![self savePassword:_passwordForSave forSSID:_pendingSSID]) {
 		_statusHeading.stringValue = L(@"Connected");
 		_status.stringValue = L(@"Connected, but Keychain could not save the password. You can enter it next time.");
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_pendingSSID = nil;
 		[self updateMenuProgress:_status.stringValue];
 		return;
@@ -2005,8 +2123,9 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[self prioritizeSSID:_pendingSSID security:_connectedSecurity];
 	_statusHeading.stringValue = L(@"Connected");
 	_status.stringValue = L(@"The link is up. macOS is requesting network settings; keep this app open while you use the connection.");
+	[self resetPasswordControlsForRow:_networks.selectedItem.representedObject];
 	[self rebuildStatusMenu];
-	_passwordForSave = nil;
+	[self clearPasswordForSave];
 	_pendingSSID = nil;
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
@@ -2021,8 +2140,8 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	NSFont* footFont = [NSFont systemFontOfSize:kTextFontSize];
 	NSString* titleText = L(@"Connect to a network");
 	NSString* subtitleText = L(@"Experimental support for open networks and WPA2-Personal with AES pairwise; TKIP group keys are supported.");
-	NSString* footText = L(@"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, and enterprise networks are not supported.");
-	const CGFloat networkHeight = 210.0;
+	NSString* footText = L(@"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, enterprise, and hidden-SSID networks are not supported.");
+	const CGFloat networkHeight = 230.0;
 	const CGFloat statusHeight = 100.0;
 	const CGFloat launchHeight = 22.0;
 	const CGFloat trafficHeight = 22.0;
@@ -2086,9 +2205,9 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	NSTextField* networkHeading = [NSTextField labelWithString:L(@"Network")];
 	networkHeading.font = [NSFont boldSystemFontOfSize:14];
 	[networkHeading sizeToFit];
-	networkHeading.frame = NSMakeRect(innerX, networkY + 176, networkHeading.frame.size.width, 20);
+	networkHeading.frame = NSMakeRect(innerX, networkY + 196, networkHeading.frame.size.width, 20);
 	[v addSubview:networkHeading];
-	_networkScanSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(innerX + innerWidth - 14, networkY + 178, 14, 14)];
+	_networkScanSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(innerX + innerWidth - 14, networkY + 198, 14, 14)];
 	_networkScanSpinner.style = NSProgressIndicatorStyleSpinning;
 	_networkScanSpinner.controlSize = NSControlSizeSmall;
 	_networkScanSpinner.usesThreadedAnimation = YES;
@@ -2101,9 +2220,9 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	networkHint.textColor = NSColor.secondaryLabelColor;
 	networkHint.lineBreakMode = NSLineBreakByTruncatingTail;
 	networkHint.maximumNumberOfLines = 1;
-	networkHint.frame = NSMakeRect(innerX, networkY + 156, innerWidth, 14);
+	networkHint.frame = NSMakeRect(innerX, networkY + 165, innerWidth, 14);
 	[v addSubview:networkHint];
-	_networks = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(innerX, networkY + 120, fieldWidth, 30) pullsDown:NO];
+	_networks = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(innerX, networkY + 129, fieldWidth, 30) pullsDown:NO];
 	[_networks addItemWithTitle:L(@"Choose a network…")];
 	_networks.menu.minimumWidth = _networks.frame.size.width;
 	((NSPopUpButtonCell*)_networks.cell).altersStateOfSelectedItem = NO;
@@ -2111,13 +2230,13 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_networks.action = @selector(networkSelectionChanged:);
 	[v addSubview:_networks];
 	_refresh = [NSButton buttonWithTitle:L(@"Scan") target:self action:@selector(refresh:)];
-	_refresh.frame = NSMakeRect(actionX, networkY + 120, actionWidth, 30);
+	_refresh.frame = NSMakeRect(actionX, networkY + 129, actionWidth, 30);
 	[v addSubview:_refresh];
 	NSTextField* passwordLabel = [NSTextField labelWithString:L(@"Password")];
 	passwordLabel.font = [NSFont systemFontOfSize:10];
-	passwordLabel.frame = NSMakeRect(innerX, networkY + 92, innerWidth, 14);
+	passwordLabel.frame = NSMakeRect(innerX, networkY + 99, innerWidth, 14);
 	[v addSubview:passwordLabel];
-	_password = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(innerX, networkY + 60, fieldWidth, 24)];
+	_password = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(innerX, networkY + 69, fieldWidth, 24)];
 	_password.bezeled = YES;
 	_password.bezelStyle = NSTextFieldRoundedBezel;
 	_password.drawsBackground = YES;
@@ -2131,11 +2250,18 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_password.delegate = self;
 	[v addSubview:_password];
 	_connect = [NSButton buttonWithTitle:L(@"Connect") target:self action:@selector(connect:)];
-	_connect.frame = NSMakeRect(actionX, networkY + 57, actionWidth, 30);
+	_connect.frame = NSMakeRect(actionX, networkY + 66, actionWidth, 30);
 	[v addSubview:_connect];
+	_useSavedPassword = [NSButton checkboxWithTitle:L(@"Use saved password from Keychain") target:self action:@selector(savedPasswordChoiceChanged:)];
+	_useSavedPassword.font = [NSFont systemFontOfSize:10];
+	_useSavedPassword.frame = NSMakeRect(innerX, networkY + 43, innerWidth, 18);
+	_useSavedPassword.cell.lineBreakMode = NSLineBreakByTruncatingTail;
+	_useSavedPassword.hidden = YES;
+	_useSavedPassword.enabled = NO;
+	[v addSubview:_useSavedPassword];
 	_remember = [NSButton checkboxWithTitle:L(@"Remember password in Keychain and reconnect automatically") target:self action:@selector(rememberChanged:)];
 	_remember.font = [NSFont systemFontOfSize:10];
-	_remember.frame = NSMakeRect(innerX, networkY + 20, innerWidth, 30);
+	_remember.frame = NSMakeRect(innerX, networkY + 18, innerWidth, 22);
 	_remember.cell.lineBreakMode = NSLineBreakByTruncatingTail;
 	_remember.state = [NSUserDefaults.standardUserDefaults boolForKey:@"Ath10kRememberAndReconnect"] ? NSControlStateValueOn : NSControlStateValueOff;
 	[v addSubview:_remember];
@@ -2299,7 +2425,6 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		return;
 	}
 	AthControl::Request scan{};
-	[self fillScanCountry:scan];
 	// Firmware scans hop back to the home channel between dwell periods, so a
 	// live link stays associated. Keep connected scans on the fast plan
 	// (non-DFS channels, short dwell) so the AP never sees a long absence.
@@ -2336,7 +2461,6 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if ([self call:AthControl::Status request:nullptr response:&status] || !(status.flags & 2) || !(status.flags & 1024u))
 		return;
 	AthControl::Request scan{};
-	[self fillScanCountry:scan];
 	scan.index = (_session && _menuShowsConnected && !_disconnecting) ? 2 : 0;
 	kern_return_t result = [self call:AthControl::Scan request:&scan response:nullptr];
 	if (result == kIOReturnBusy && _panelScanRetries < 5) {
@@ -2363,18 +2487,6 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[self updateScanSpinner];
 	[self updateStatusIcon];
 	[self rebuildStatusMenu];
-}
-- (void)fillScanCountry:(AthControl::Request&)request {
-	NSString* country = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];
-	if (country.length != 2)
-		country = @"00";
-	country = [country uppercaseString];
-	unichar c0 = [country characterAtIndex:0], c1 = [country characterAtIndex:1];
-	if (c0 > 127 || c1 > 127)
-		country = @"00";
-	request.length = 2;
-	request.data[0] = static_cast<uint8_t>([country characterAtIndex:0]);
-	request.data[1] = static_cast<uint8_t>([country characterAtIndex:1]);
 }
 - (NSAttributedString*)networkTitleForSSID:(NSString*)ssid needsPassword:(BOOL)needsPassword width:(CGFloat)width {
 	NSFont* font = [NSFont menuFontOfSize:0];
@@ -2533,7 +2645,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (_pendingSwitchSSID.length && !_disconnecting && (st.flags & 1024u)) {
 		NSData* target = _pendingSwitchSSID;
 		const auto targetSecurity = _pendingSwitchSecurity;
-		NSString* targetPassword = _pendingSwitchPassword;
+		NSMutableData* targetPassword = _pendingSwitchPassword;
 		NSData* fallbackRow = _pendingSwitchRow;
 		_pendingSwitchSSID = nil;
 		_pendingSwitchPassword = nil;
@@ -2547,7 +2659,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		if (selected || fallbackRow) {
 			_autoConnectAttempted = YES;
 			_connectFromRecovery = NO;
-			_password.stringValue = targetPassword ?: @"";
+			[self clearPendingConnectPassword];
+			_pendingConnectPassword = targetPassword;
+			targetPassword = nil;
+			[self clearPasswordField];
 			_switchPreferredSSID = target;
 			_switchPreferredUntil = [NSDate dateWithTimeIntervalSinceNow:120.0];
 			_statusHeading.stringValue = L(@"Connecting");
@@ -2557,6 +2672,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			[self connect:nil];
 			return;
 		}
+		AthAppPasswordWipeData(targetPassword);
 	}
 	if (!_manualDisconnect && !_autoConnectAttempted && (st.flags & 1024u) && _remember.state == NSControlStateValueOn)
 		[self connectBestSavedNetwork:YES];
@@ -2604,7 +2720,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		const uint8_t* b = static_cast<const uint8_t*>(row.bytes);
 		if (!AthApp::channelSupported(b[40], _stationDFS) || (b[1] && !b[41]))
 			continue;
-		if (b[1] && ![self savedPasswordForSSID:preferredSSID].length)
+		if (b[1] && ![self hasSavedPasswordForSSID:preferredSSID])
 			continue;
 		AthApp::BSSView view;
 		const uint32_t snr = view.parse((const uint8_t*)row.bytes, row.length) ? view.snr : 0;
@@ -2618,10 +2734,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	}
 	if (bestRow) {
 		const uint8_t* b = static_cast<const uint8_t*>(bestRow.bytes);
-		if (b[1])
-			_password.stringValue = [self savedPasswordForSSID:bestSSID];
 		if (![self selectNetworkForSSID:bestSSID security:bestSecurity])
 			return NO;
+		[self resetPasswordControlsForRow:_networks.selectedItem.representedObject];
+		_connectWithSavedPassword = b[1] ? YES : NO;
 		const BOOL switchPreferred = bestSSID && [bestSSID isEqualToData:preferred] ? 1 : 0;
 		NSLog(@"Ath10kConnectivity: [connection] auto-reconnect-start snr=%u switch=%d", bestSnr == UINT32_MAX ? 0 : bestSnr, switchPreferred);
 		_autoConnectAttempted = YES;
@@ -2654,52 +2770,76 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	return NO;
 }
 - (void)connect:(id)sender {
-	(void)sender;
 	// A user-acted entry (menu button click) supersedes any stale recovery
 	// attribution; automatic callers pass nil and set the flag themselves.
 	if (sender)
 		_connectFromRecovery = NO;
-	if (_wakeRecoveryPending)
+	if (_wakeRecoveryPending) {
+		[self discardConnectSecrets];
 		return;
+	}
+	BOOL useSavedPassword = _connectWithSavedPassword;
+	_connectWithSavedPassword = NO;
+	if (sender)
+		useSavedPassword = _useSavedPassword.state == NSControlStateValueOn;
 	NSData* selectedData = _pendingSwitchRow;
 	_pendingSwitchRow = nil;
 	if (!selectedData) {
 		selectedData = _networks.selectedItem.representedObject;
-		if (![selectedData isKindOfClass:NSData.class] || [_rows indexOfObjectIdenticalTo:selectedData] == NSNotFound)
+		if (![selectedData isKindOfClass:NSData.class] || [_rows indexOfObjectIdenticalTo:selectedData] == NSNotFound) {
+			[self discardConnectSecrets];
 			return;
+		}
 	}
 	const uint8_t* b = (const uint8_t*)selectedData.bytes;
 	AthApp::BSSView view;
-	if (!view.parse(b, selectedData.length) || !b[0] || (view.flags & 2u))
+	if (!view.parse(b, selectedData.length) || !b[0] || (view.flags & 2u)) {
+		[self discardConnectSecrets];
 		return;
+	}
 	[self refreshStationDFS];
 	uint8_t channel = b[40];
 	if (!AthApp::channelSupported(channel, _stationDFS)) {
+		[self discardConnectSecrets];
 		_statusHeading.stringValue = L(@"Channel not supported");
 		_status.stringValue = L(@"The driver has not enabled DFS association. Choose a non-DFS channel.");
 		return;
 	}
 	const auto selectedSecurity = AthApp::networkSecurity(b, selectedData.length);
 	if (!AthApp::usableSecurity(selectedSecurity)) {
+		[self discardConnectSecrets];
 		_statusHeading.stringValue = L(@"Security not supported");
 		_status.stringValue = L(@"This driver needs WPA2-Personal with AES/CCMP pairwise. TKIP is supported only for the group key; WPA3, "
 								@"required PMF, TKIP-only pairwise, and enterprise networks are unsupported.");
 		return;
 	}
-	if (b[1]) {
-		NSData* password = [_password.stringValue dataUsingEncoding:NSUTF8StringEncoding];
-		if (password.length < 8 || password.length > 63) {
-			_status.stringValue = L(@"WPA2 passwords must be 8 to 63 bytes long.");
+	NSData* selectedSSID = [self ssidForRow:b];
+	if (_session || _disconnecting) {
+		if (!selectedSSID.length) {
+			[self discardConnectSecrets];
 			return;
 		}
-	}
-	if (_session || _disconnecting) {
-		NSData* ssid = [self ssidForRow:b];
-		if (!ssid.length)
-			return;
-		_pendingSwitchSSID = [ssid copy];
+		NSMutableData* password = nil;
+		if (b[1]) {
+			password = _pendingConnectPassword;
+			_pendingConnectPassword = nil;
+			if (!password && useSavedPassword)
+				password = [self copySavedPasswordForSSID:selectedSSID];
+			if (!password)
+				password = [self takeEnteredPassword];
+			if (!AthAppPasswordLengthValid(password)) {
+				AthAppPasswordWipeData(password);
+				password = nil;
+				_status.stringValue = useSavedPassword ? L(@"The saved password is unavailable. Enter a new password, then click Connect.") : L(@"WPA2 passwords must be 8 to 63 bytes long.");
+				[self discardConnectSecrets];
+				return;
+			}
+		} else
+			[self discardConnectSecrets];
+		_pendingSwitchSSID = [selectedSSID copy];
 		_pendingSwitchSecurity = selectedSecurity;
-		_pendingSwitchPassword = [_password.stringValue copy];
+		[self clearPendingSwitchPassword];
+		_pendingSwitchPassword = password;
 		// Keep the BSS row captured before the disconnect: the teardown cancels
 		// the in-flight scan, so reconnecting from this cached row avoids a full
 		// 10+ second scan before the switch can even start.
@@ -2708,66 +2848,83 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			[self disconnect:nil];
 			if (!_disconnecting) {
 				_pendingSwitchSSID = nil;
-				_pendingSwitchPassword = nil;
+				[self clearPendingSwitchPassword];
+				_pendingSwitchRow = nil;
 				return;
 			}
 			_statusHeading.stringValue = L(@"Disconnecting…");
-			_status.stringValue = [NSString stringWithFormat:L(@"Disconnecting from %@ before connecting to %@…"), SSIDDisplay(_connectedSSID) ?: L(@"the current network"), SSIDDisplay(ssid)];
+			_status.stringValue = [NSString stringWithFormat:L(@"Disconnecting from %@ before connecting to %@…"), SSIDDisplay(_connectedSSID) ?: L(@"the current network"), SSIDDisplay(selectedSSID)];
 			[self updateMenuProgress:_status.stringValue];
 			[self rebuildStatusMenu];
 		} else {
 			_statusHeading.stringValue = L(@"Disconnecting…");
-			_status.stringValue = [NSString stringWithFormat:L(@"Connecting to %@"), SSIDDisplay(ssid)];
+			_status.stringValue = [NSString stringWithFormat:L(@"Connecting to %@"), SSIDDisplay(selectedSSID)];
 			[self updateMenuProgress:_status.stringValue];
 		}
 		return;
 	}
 	AthControl::Response status{};
-	if ([self call:AthControl::Status request:nullptr response:&status])
+	if ([self call:AthControl::Status request:nullptr response:&status]) {
+		[self discardConnectSecrets];
 		return;
+	}
 	if (!(status.flags & 1)) {
+		[self discardConnectSecrets];
 		NSString* reason = ErrorText(status.error);
 		[self fail:[NSString stringWithFormat:L(@"The driver stopped: %@. Reload it or restart before connecting."), reason.length ? reason : L(@"Unknown error")]];
 		return;
 	}
 	if (!(status.flags & 1024u)) {
+		[self discardConnectSecrets];
 		_statusHeading.stringValue = L(@"Wi-Fi unavailable");
 		_status.stringValue = L(@"Enable Wi-Fi and the network interface before scanning or connecting.");
 		[self updateMenuProgress:_status.stringValue];
 		return;
 	}
 	if (!(status.flags & 2)) {
+		[self discardConnectSecrets];
 		NSLog(@"Ath10kConnectivity: [connection] connect-stalled scan-not-complete flags=0x%x", (unsigned)status.flags);
 		_statusHeading.stringValue = L(@"Still preparing");
 		_status.stringValue = L(@"The initial scan is not complete yet. Wait, then scan again.");
 		return;
 	}
 	_secure = b[1];
-	_pendingSSID = [self ssidForRow:b];
-	_passwordForSave = nil;
+	_pendingSSID = selectedSSID;
+	[self clearPasswordForSave];
 	_didSaveCredentials = NO;
 	if (_secure) {
-		NSData* password = [_password.stringValue dataUsingEncoding:NSUTF8StringEncoding];
-		if (password.length < 8 || password.length > 63) {
-			_status.stringValue = L(@"WPA2 passwords must be 8 to 63 bytes long.");
+		NSMutableData* password = _pendingConnectPassword;
+		_pendingConnectPassword = nil;
+		if (!password && useSavedPassword)
+			password = [self copySavedPasswordForSSID:selectedSSID];
+		if (!password)
+			password = [self takeEnteredPassword];
+		if (!AthAppPasswordLengthValid(password)) {
+			AthAppPasswordWipeData(password);
+			password = nil;
+			_status.stringValue = useSavedPassword ? L(@"The saved password is unavailable. Enter a new password, then click Connect.") : L(@"WPA2 passwords must be 8 to 63 bytes long.");
+			[self discardConnectSecrets];
 			return;
 		}
 		if (_remember.state == NSControlStateValueOn)
-			_passwordForSave = [_password.stringValue copy];
+			_passwordForSave = AthAppPasswordCopyData(password);
 		uint8_t pmk[32]{}, nonce[32]{};
-		bool ok = CCKeyDerivationPBKDF(kCCPBKDF2, (const char*)password.bytes, password.length, b + 8, b[0], kCCPRFHmacAlgSHA1, 4096, pmk, 32) == kCCSuccess;
+		bool ok = CCKeyDerivationPBKDF(kCCPBKDF2, static_cast<const char*>(password.bytes), password.length, b + 8, b[0], kCCPRFHmacAlgSHA1, 4096, pmk, 32) == kCCSuccess;
 		ok = ok && SecRandomCopyBytes(kSecRandomDefault, 32, nonce) == errSecSuccess;
 		ok = ok && _supplicant.begin(pmk, nonce, status.local, b + 2, b + 44, view.rsnLength);
 		AthSecurity::wipe(pmk, 32);
 		AthSecurity::wipe(nonce, 32);
-		_password.stringValue = @"";
+		AthAppPasswordWipeData(password);
+		password = nil;
+		[self clearPasswordField];
 		if (!ok) {
 			_status.stringValue = L(@"Could not start WPA2 negotiation.");
 			_pendingSSID = nil;
-			_passwordForSave = nil;
+			[self clearPasswordForSave];
 			return;
 		}
-	}
+	} else
+		[self discardConnectSecrets];
 	AthControl::Request q{};
 	q.length = 8 + b[0];
 	memcpy(q.data, b, q.length);
@@ -2808,7 +2965,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		else
 			_status.stringValue = [NSString stringWithFormat:L(@"Could not start (0x%x). See the test-runtime.sh diagnostics."), r];
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		return;
 	}
 	_failed = NO;
@@ -2840,7 +2997,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_connectRetryActive = NO;
 		_supplicant.reset();
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		return;
 	}
 	AthControl::Response st{};
@@ -2853,7 +3010,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			_connectRetryActive = NO;
 			_supplicant.reset();
 			_pendingSSID = nil;
-			_passwordForSave = nil;
+			[self clearPasswordForSave];
 			_statusHeading.stringValue = L(@"Could not connect yet");
 			_status.stringValue = L(@"The previous disconnect did not finish in time. Try connecting again.");
 			[self updateMenuProgress:_status.stringValue];
@@ -2867,14 +3024,14 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (!(st.flags & 1u)) {
 		_supplicant.reset();
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		[self fail:L(@"The driver stopped before the disconnect finished. Reload it or restart before connecting.")];
 		return;
 	}
 	if (!(st.flags & 1024u)) {
 		_supplicant.reset();
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_statusHeading.stringValue = L(@"Wi-Fi unavailable");
 		_status.stringValue = L(@"Enable Wi-Fi and the network interface before scanning or connecting.");
 		[self updateMenuProgress:_status.stringValue];
@@ -2887,7 +3044,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	if (r) {
 		_supplicant.reset();
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_status.stringValue = [NSString stringWithFormat:L(@"Could not start (0x%x). Try connecting again."), r];
 		[self updateMenuProgress:_status.stringValue];
 		[self rebuildStatusMenu];
@@ -2928,7 +3085,9 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	AthSecurity::wipe(_pending, sizeof(_pending));
 	[self clearRekeyState];
 	_pendingLength = 0;
-	_password.stringValue = @"";
+	[self clearPasswordField];
+	[self clearPasswordForSave];
+	[self clearPendingConnectPassword];
 	_statusHeading.stringValue = L(@"Disconnecting");
 	_status.stringValue = L(@"Waiting for the device to confirm disconnection…");
 	[self updateMenuProgress:_status.stringValue];
@@ -3043,9 +3202,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_authorized = NO;
 		_pendingLength = 0;
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_pendingSwitchSSID = nil;
-		_pendingSwitchPassword = nil;
+		[self clearPendingSwitchPassword];
+		[self clearPendingConnectPassword];
 		_pendingSwitchRow = nil;
 		_supplicant.reset();
 		AthSecurity::wipe(_pending, sizeof(_pending));
@@ -3137,7 +3297,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		NSLog(@"Ath10kConnectivity: [connection] disconnect-complete");
 		NSData* switchSSID = _pendingSwitchSSID;
 		const auto switchSecurity = _pendingSwitchSecurity;
-		NSString* switchPassword = _pendingSwitchPassword;
+		NSMutableData* switchPassword = _pendingSwitchPassword;
 		NSData* switchRow = _pendingSwitchRow;
 		_pendingSwitchSSID = nil;
 		_pendingSwitchPassword = nil;
@@ -3154,7 +3314,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_remember.enabled = YES;
 		_refresh.enabled = YES;
 		_pendingSSID = nil;
-		_passwordForSave = nil;
+		[self clearPasswordForSave];
 		_connectedSSID = nil;
 		_menuShowsConnected = NO;
 		_statusHeading.stringValue = L(@"Disconnected");
@@ -3173,7 +3333,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			}
 			if (selected) {
 				NSLog(@"Ath10kConnectivity: [connection] switch-connect scan-ready=%d row-cached=%d", scanReady ? 1 : 0, (switchRow && !scanReady) ? 1 : 0);
-				_password.stringValue = switchPassword ?: @"";
+				[self clearPendingConnectPassword];
+				_pendingConnectPassword = switchPassword;
+				switchPassword = nil;
+				[self clearPasswordField];
 				_switchPreferredSSID = switchSSID;
 				_switchPreferredUntil = [NSDate dateWithTimeIntervalSinceNow:120.0];
 				_statusHeading.stringValue = L(@"Connecting");
@@ -3196,6 +3359,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			[self refresh:nil];
 			return;
 		}
+		AthAppPasswordWipeData(switchPassword);
 		[self rebuildStatusMenu];
 		return;
 	}
@@ -3376,6 +3540,18 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	}
 	[self updateMenuProgress:_status.stringValue];
 }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+	(void)sender;
+	if (!_session)
+		return NSTerminateNow;
+	NSAlert* alert = [NSAlert new];
+	alert.alertStyle = NSAlertStyleWarning;
+	alert.messageText = L(@"Disconnect Wi-Fi and quit?");
+	alert.informativeText = L(@"Ath10k Connectivity manages the active Wi-Fi connection. Quitting disconnects it until the app is opened again.");
+	[alert addButtonWithTitle:L(@"Quit and Disconnect")];
+	[alert addButtonWithTitle:L(@"Cancel")];
+	return [alert runModal] == NSAlertFirstButtonReturn ? NSTerminateNow : NSTerminateCancel;
+}
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
 	(void)sender;
 	return NO;
@@ -3387,6 +3563,11 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	_supplicant.reset();
 	AthSecurity::wipe(_pending, sizeof(_pending));
 	[self clearRekeyState];
+	[self clearPasswordField];
+	[self clearPasswordForSave];
+	[self clearPendingSwitchPassword];
+	[self clearPendingConnectPassword];
+	_connectWithSavedPassword = NO;
 	if (_driver)
 		IOServiceClose(_driver);
 	if (_statusItem)

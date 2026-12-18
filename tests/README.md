@@ -26,12 +26,12 @@ tests/
 - **连接/TX**：connection（16/32/64 槽位三档）、tx_watchdog、channel_switch、station_maintenance、ap_maintenance
 - **监管/硬件能力**：regulatory、dma_radio、dma_policy、capability_limits（宽度/NSS/HT-VHT 矩阵）、pll、pll_memory、irq_fallback、target_init_irq、runtime_irq、firmware_memory、firmware_stats、linux_parity
 - **诊断与审查**：debug_log（开关×级别矩阵）、review_regressions（R01–R07 审查回归）、kernel_stack（栈深预算）
-- **App 侧**：app_wire（控制通道协议）、traffic_rate（速率采样）、app_ssid.mm（Foundation/Keychain 模拟）
+- **App 侧**：app_wire（控制通道协议）、traffic_rate（速率采样）、app_ssid.mm（Foundation/Keychain 新旧服务迁移模拟与 `Ath10kPassword.h` 口令缓冲区清零）
 
-### Python 测试（16 个模块，`run-tests.sh` 经 `unittest discover` 全量执行）
+### Python 测试（19 个模块，`run-tests.sh` 经 `unittest discover` 全量执行）
 
 - **App 契约**：app_contract（去空格锚点断言 Main.mm 结构）、app_localization（双语 `.strings` 占位符一致性）、app_launcher_permissions（启动器可执行位）
-- **构建/工具契约**：version_sync（kext 与 app 版本一致）、makefile_dependencies、logging_contract（日志不含 SSID/BSSID/MAC/IP/密钥）、scan_coverage_contract（扫描信道覆盖）、kext_symbols（符号检查器逻辑）
+- **构建/工具契约**：version_sync（kext/app 版本与 fork bundle identifier 一致）、makefile_dependencies、logging_contract（日志不含 SSID/BSSID/MAC/IP/密钥）、scan_coverage_contract（扫描信道覆盖与驱动监管配置来源）、kext_symbols（符号检查器逻辑）、local_config_overlay（本地配置覆盖层）、release_packaging（发布校验与 Action SHA 固定）、regulatory_data_sync（监管生成头一致）
 - **驱动源码顺序**：boot_sequence（延迟探测/PM 注册时序 + 版本号识别）、pm_diagnostics（PM 观察者无硬件迁移）、wake_recovery（唤醒后新扫描优先）
 - **固件/监管/连接**：payload（固件枚举生成器）、regulatory_config、connection_config（开放网络配置）
 - **解码器**：pm_trace_decoder（`scripts/pm-trace.py` 逻辑）
@@ -64,8 +64,8 @@ Unit tests and their dedicated assets. **Entry points live in `scripts/`**: `scr
 
 ### C++ tests (61, compiled and run on the host under ASan/UBSan)
 
-Many tests `#include "test_xxx.cpp"` to reuse production snippets (e.g. `test_wmi_bss.cpp` includes `test_wmi_scan.cpp`); the include-chain roots are what the entry scripts compile. Domains: boot/lifecycle (board_flow, boot_flow, otp_flow, firmware_flow, qca9377_flow, bmi_*, htc_*, wmi_bootstrap/init/runtime, wake, power, pm_registration, runtime_power, recovery, control), WMI protocol (echo/vdev/channels/scan/bss/radio/channel_info/notifications/reg_caps), RX/security (rx_setup/refill/pipeline, network_rx, rx_security_diagnostics, rx_reserve, rx_rate, security, security_disconnect), connection/TX (connection 16/32/64, tx_watchdog, channel_switch, station/ap_maintenance), regulatory/hardware (regulatory, dma_*, capability_limits, pll*, irq_fallback, target_init_irq, runtime_irq, firmware_memory, firmware_stats, linux_parity), diagnostics (debug_log, review_regressions, kernel_stack), and app-side (app_wire, traffic_rate, app_ssid.mm).
+Many tests `#include "test_xxx.cpp"` to reuse production snippets (e.g. `test_wmi_bss.cpp` includes `test_wmi_scan.cpp`); the include-chain roots are what the entry scripts compile. Domains: boot/lifecycle (board_flow, boot_flow, otp_flow, firmware_flow, qca9377_flow, bmi_*, htc_*, wmi_bootstrap/init/runtime, wake, power, pm_registration, runtime_power, recovery, control), WMI protocol (echo/vdev/channels/scan/bss/radio/channel_info/notifications/reg_caps), RX/security (rx_setup/refill/pipeline, network_rx, rx_security_diagnostics, rx_reserve, rx_rate, security, security_disconnect), connection/TX (connection 16/32/64, tx_watchdog, channel_switch, station/ap_maintenance), regulatory/hardware (regulatory, dma_*, capability_limits, pll*, irq_fallback, target_init_irq, runtime_irq, firmware_memory, firmware_stats, linux_parity), diagnostics (debug_log, review_regressions, kernel_stack), and app-side (app_wire, traffic_rate, app_ssid.mm including Keychain identity migration and `Ath10kPassword.h` wiping).
 
-### Python tests (16 modules, discovered by `run-tests.sh`)
+### Python tests (19 modules, discovered by `run-tests.sh`)
 
-App contracts (app_contract, app_localization, app_launcher_permissions), build/tool contracts (version_sync, makefile_dependencies, logging_contract, scan_coverage_contract, kext_symbols), driver source-order checks (boot_sequence, pm_diagnostics, wake_recovery), firmware/regulatory/connection config (payload, regulatory_config, connection_config), and the pm-trace decoder.
+App contracts (app_contract, app_localization, app_launcher_permissions), build/tool contracts (version_sync including fork bundle identifiers, makefile_dependencies, logging_contract, scan_coverage_contract, kext_symbols, local_config_overlay, release_packaging including pinned Action SHAs, regulatory_data_sync), driver source-order checks (boot_sequence, pm_diagnostics, wake_recovery), firmware/regulatory/connection config (payload, regulatory_config, connection_config), and the pm-trace decoder.

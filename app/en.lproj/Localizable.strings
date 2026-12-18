@@ -133,7 +133,7 @@
 "Looking for the Ath10kMac driver…" = "Looking for the Ath10kMac driver…";
 "Copy network details" = "Copy network details";
 "Copy the selected access point's advertised RSN information. This does not include its password." = "Copy the selected access point's advertised RSN information. This does not include its password.";
-"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, and enterprise networks are not supported." = "Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, and enterprise networks are not supported.";
+"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, enterprise, and hidden-SSID networks are not supported." = "Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, enterprise, and hidden-SSID networks are not supported.";
 "Starting…" = "Starting…";
 "Driver not found" = "Driver not found";
 "Ath10kMac was not found. Check that the driver is loaded, then reopen this app." = "Ath10kMac was not found. Check that the driver is loaded, then reopen this app.";
@@ -272,3 +272,11 @@
 
 "Password may have changed" = "Password may have changed";
 "Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "Could not connect to %@ with the saved password. Enter the new password, then click Connect.";
+"Use saved password from Keychain" = "Use saved password from Keychain";
+"Using saved password from Keychain" = "Using saved password from Keychain";
+"Selected %@. Enter a new password, or check “Use saved password from Keychain”." = "Selected %@. Enter a new password, or check “Use saved password from Keychain”.";
+"Selected %@. Enter its WPA2 password." = "Selected %@. Enter its WPA2 password.";
+"The saved password is unavailable. Enter a new password, then click Connect." = "The saved password is unavailable. Enter a new password, then click Connect.";
+"Disconnect Wi-Fi and quit?" = "Disconnect Wi-Fi and quit?";
+"Ath10k Connectivity manages the active Wi-Fi connection. Quitting disconnects it until the app is opened again." = "Ath10k Connectivity manages the active Wi-Fi connection. Quitting disconnects it until the app is opened again.";
+"Quit and Disconnect" = "Quit and Disconnect";

@@ -28,26 +28,50 @@ static inline NSString* SSIDDisplay(NSData* ssid) {
 	NSString* decoded = SSIDLegacyString(ssid);
 	return decoded.length ? decoded : [NSString stringWithFormat:@"SSID 0x%@", SSIDHex(ssid)];
 }
+static NSString* const SSIDKeychainService = @"io.github.zjrfork.ath10kconnectivity";
+static NSString* const SSIDKeychainBinaryService = @"io.github.zjrfork.ath10kconnectivity.BinarySSID";
+// R43: keep reading the upstream/fork-shared entries so changing the bundle ID
+// does not erase saved networks. Writes always target the new service.
+static NSString* const SSIDLegacyKeychainService = @"br.com.jonasw8.Ath10kConnectivity";
+static NSString* const SSIDLegacyKeychainBinaryService = @"br.com.jonasw8.Ath10kConnectivity.BinarySSID";
 // 数据保护钥匙串（kSecUseDataProtectionKeychain）的条目不绑定到 ad-hoc 签名
 // 的 cdhash，重建 App 后不会反复弹授权；文件型（legacy）钥匙串则相反。
-// 读取顺序是"先 data protection，再 legacy"，读到 legacy 条目后会在下次保存
-// 时迁移过去。若本机环境不支持 data protection（ad-hoc 签名可能返回
-// errSecMissingEntitlement），读取会自动回退到 legacy，行为与改动前一致。
-static inline NSDictionary* SSIDKeychainBaseQuery(NSData* ssid, BOOL dataProtection) {
+// 读取顺序优先当前服务的 data protection，再兼容旧服务与文件型条目；下次成功
+// 保存时迁移到当前服务。ad-hoc 环境若返回 errSecMissingEntitlement，则写回当前
+// 服务的文件型钥匙串，仍不与上游服务混用。
+static inline NSDictionary* SSIDKeychainBaseQueryForServices(NSData* ssid, NSString* service, NSString* binaryService, BOOL dataProtection) {
 	NSString* decoded = SSIDLegacyString(ssid);
 	// Preserve existing UTF-8 accounts; binary accounts use a separate service
 	// so a literal textual SSID cannot collide with a hex-encoded binary SSID.
 	NSMutableDictionary* query = [@{(__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-					(__bridge id)kSecAttrService : decoded ? @"br.com.jonasw8.Ath10kConnectivity" : @"br.com.jonasw8.Ath10kConnectivity.BinarySSID",
+					(__bridge id)kSecAttrService : decoded ? service : binaryService,
 					(__bridge id)kSecAttrAccount : decoded ?: SSIDHex(ssid)} mutableCopy];
 	if (dataProtection)
 		query[(__bridge id)kSecUseDataProtectionKeychain] = @YES;
 	return query;
 }
+static inline NSDictionary* SSIDKeychainBaseQuery(NSData* ssid, BOOL dataProtection) {
+	return SSIDKeychainBaseQueryForServices(ssid, SSIDKeychainService, SSIDKeychainBinaryService, dataProtection);
+}
 // 新写入（以及删除、更新）目标：数据保护钥匙串。
 static inline NSDictionary* SSIDKeychainQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, YES); }
-// 旧的文件型钥匙串查询，只用于读取迁移前的条目与清理。
-static inline NSDictionary* SSIDLegacyKeychainQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, NO); }
+// 当前服务在 ad-hoc/无 entitlement 环境下的文件型回退。
+static inline NSDictionary* SSIDKeychainFallbackQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, NO); }
+// 上一版 App 写入的旧服务 data-protection 条目。
+static inline NSDictionary* SSIDPreviousKeychainQuery(NSData* ssid) {
+	return SSIDKeychainBaseQueryForServices(ssid, SSIDLegacyKeychainService, SSIDLegacyKeychainBinaryService, YES);
+}
+// 旧服务的文件型钥匙串查询，只用于读取迁移前的条目与清理。
+static inline NSDictionary* SSIDLegacyKeychainQuery(NSData* ssid) {
+	return SSIDKeychainBaseQueryForServices(ssid, SSIDLegacyKeychainService, SSIDLegacyKeychainBinaryService, NO);
+}
+static inline NSArray<NSDictionary*>* SSIDKeychainReadQueries(NSData* ssid) {
+	return @[ SSIDKeychainQuery(ssid), SSIDPreviousKeychainQuery(ssid), SSIDKeychainFallbackQuery(ssid), SSIDLegacyKeychainQuery(ssid) ];
+}
+// 当前服务写入成功后删除的旧命名空间/回退条目。
+static inline NSArray<NSDictionary*>* SSIDKeychainMigrationQueries(NSData* ssid) {
+	return @[ SSIDPreviousKeychainQuery(ssid), SSIDKeychainFallbackQuery(ssid), SSIDLegacyKeychainQuery(ssid) ];
+}
 static inline BOOL SSIDDeletionSucceeded(OSStatus status) { return status == errSecSuccess || status == errSecItemNotFound; }
 
 // Read both old string profiles and byte profiles without changing priority.

@@ -253,7 +253,7 @@ int main()
     good.fillControlInfo(response);
     assert(response.length == 112 && response.data[32] == 3 && !memcmp(response.data + 33, "abc", 3));
     assert(Ath10k::wmiReadLE32(response.data + 4) == 10 && int32_t(Ath10k::wmiReadLE32(response.data + 12)) == -50);
-    assert(!strcmp(reinterpret_cast<char *>(response.data + 68), "1.0.9"));
+    assert(!strcmp(reinterpret_cast<char *>(response.data + 68), "1.0.10"));
     assert(Ath10k::wmiReadLE32(response.data) & 512);
     good._wmiScan.completed = true;
     good._wmiScan.failed = true;

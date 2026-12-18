@@ -48,6 +48,22 @@ class VersionSyncTests(unittest.TestCase):
         self.assertIn("<key>CFBundleVersion</key><string>${app_version}</string>", script)
         self.assertNotRegex(script, r"CFBundle(?:ShortVersionString|Version)</key><string>\d+\.\d+\.\d+")
 
+    def test_fork_bundle_identifiers_are_distinct_and_consistent(self):
+        kext_id = "io.github.zjrfork.driver.ath10kmac"
+        app_id = "io.github.zjrfork.ath10kconnectivity"
+        self.assertEqual(self.info["CFBundleIdentifier"], kext_id)
+        for personality in self.info["IOKitPersonalities"].values():
+            self.assertEqual(personality["CFBundleIdentifier"], kext_id)
+        self.assertIn(f"KMOD_EXPLICIT_DECL({kext_id},", KMOD.read_text(encoding="utf-8"))
+        self.assertIn(f"<key>CFBundleIdentifier</key><string>{app_id}</string>", APP_BUILD.read_text(encoding="utf-8"))
+        for script in (ROOT / "scripts/configure-open-network.py", ROOT / "scripts/configure-regulatory.py"):
+            text = script.read_text(encoding="utf-8")
+            self.assertIn('template["CFBundleIdentifier"]', text)
+            self.assertIn('obj[key] = template[key]', text)
+        self.assertNotIn("br.com.jonasw8", INFO.read_text(encoding="utf-8"))
+        self.assertNotIn("br.com.jonasw8", KMOD.read_text(encoding="utf-8"))
+        self.assertNotIn("br.com.jonasw8", APP_BUILD.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

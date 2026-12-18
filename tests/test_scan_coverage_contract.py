@@ -10,6 +10,16 @@ BSS = (ROOT / "src/kext/Ath10kBSS.hpp").read_text(encoding="utf-8")
 
 
 class ScanCoverageContractTests(unittest.TestCase):
+    def test_app_scan_uses_driver_regulatory_configuration_not_locale(self):
+        app = (ROOT / "app/Main.mm").read_text(encoding="utf-8")
+        self.assertNotIn("NSLocale", app)
+        self.assertNotIn("NSLocaleCountryCode", app)
+        self.assertNotIn("fillScanCountry", app)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("configure-regulatory.py", readme)
+        self.assertIn("Ath10kCountryCode", readme)
+        self.assertNotIn("read from the current macOS region", readme)
+
     def test_plan_mask_uses_same_regulatory_mode_and_band_filter(self):
         self.assertIn("regulatoryScanMaskForModeBand", PLAN)
         self.assertIn("regulatoryScanChannelForModeBand(p, kWMIScanPlan[i].channel, fast, band, active)", PLAN)

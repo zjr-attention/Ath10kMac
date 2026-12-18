@@ -27,7 +27,7 @@ cat >"$app_dir/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>br.com.jonasw8.Ath10kConnectivity</string>
+<key>CFBundleIdentifier</key><string>io.github.zjrfork.ath10kconnectivity</string>
 <key>CFBundleName</key><string>Ath10k Connectivity</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleExecutable</key><string>Ath10kConnectivity</string>

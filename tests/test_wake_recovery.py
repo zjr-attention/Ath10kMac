@@ -16,7 +16,7 @@ class WakeRecoveryTests(unittest.TestCase):
         self.assertIn("_wakeScanAttempts>=3", wake)
         self.assertIn("if(!(status.flags&2u))", wake)
         self.assertIn("AthControl::Disconnect", wake)
-        self.assertIn("[selfsavedPasswordForSSID:_connectedSSID].length", wake)
+        self.assertIn("[selfhasSavedPasswordForSSID:_connectedSSID]", wake)
         self.assertIn("_manualDisconnect||(status.flags&4u)", wake)
 
     def test_manual_disconnect_and_rematch(self):

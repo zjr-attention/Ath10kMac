@@ -152,7 +152,7 @@ class AppContract(unittest.TestCase):
         self.assertNotIn("[_rowsremoveAllObjects]", refresh)
         self.assertNotIn("[_networksremoveAllItems]", refresh)
         self.assertNotIn('_password.stringValue=@""', refresh)
-        auto = APP.split("-(void)autoScanForPanel{", 1)[1].split("-(void)fillScanCountry:", 1)[0]
+        auto = APP.split("-(void)autoScanForPanel{", 1)[1].split("-(NSAttributedString*)networkTitleForSSID:", 1)[0]
         self.assertIn("_lastScanResultCount=status.count", auto)
         load = APP.split("-(void)loadNetworks{", 1)[1].split("-(void)connect:", 1)[0]
         self.assertIn("-(void)loadNetworksProgressive:(BOOL)progressive{", load)
@@ -201,7 +201,7 @@ class AppContract(unittest.TestCase):
         self.assertLess(reconnect.index(skip), reconnect.index("nearby=YES"))
         self.assertIn("_connectFromRecovery=YES;", reconnect)
         # The switch hook is user intent: password failures must reach the panel.
-        hook = APP.split("if(selected||fallbackRow){", 1)[1].split("-(void)fillScanCountry:", 1)[0]
+        hook = APP.split("if(selected||fallbackRow){", 1)[1].split("-(NSAttributedString*)networkTitleForSSID:", 1)[0]
         self.assertIn("_connectFromRecovery=NO;", hook)
         self.assertIn("_connectFromRecovery=YES;", APP)
         self.assertIn("if(sender)\n\t\t_connectFromRecovery=NO;", APP)
@@ -348,10 +348,11 @@ class AppContract(unittest.TestCase):
         body = APP.split("-(void)failConnection:(NSString*)message", 1)[1].split("-(NSData*)ssidForRow:", 1)[0]
         self.assertIn("[selffail:message];", body)
         # Only saved networks with a selectable row get the re-entry prompt.
-        prompt = body.split("savedPasswordForSSID:ssid].length", 1)[1]
+        prompt = body.split("hasSavedPasswordForSSID:ssid]", 1)[1]
         self.assertIn("selectNetworkForSSID:ssidsecurity:security", prompt)
         self.assertLess(
-            prompt.index("selectNetworkForSSID:ssidsecurity:security"), prompt.index('_password.stringValue=@"";')
+            prompt.index("selectNetworkForSSID:ssidsecurity:security"),
+            prompt.index("[selfresetPasswordControlsForRow:_networks.selectedItem.representedObject];"),
         )
         self.assertIn("[_windowmakeFirstResponder:_password];", prompt)
         self.assertIn('L(@"Passwordmayhavechanged")', prompt)
@@ -396,7 +397,7 @@ class AppContract(unittest.TestCase):
         # failConnection and closes itself once the new password authorizes —
         # without closing panels the user opened manually.
         failConn = APP.split("-(void)failConnection:(NSString*)message", 1)[1].split("-(NSData*)ssidForRow:", 1)[0]
-        prompt = failConn.split("savedPasswordForSSID:ssid].length", 1)[1]
+        prompt = failConn.split("hasSavedPasswordForSSID:ssid]", 1)[1]
         self.assertIn("[selfshowWindow:nil];\n\t_promptPanelOpen=YES;", prompt)
         # A user-acted open (status button) clears the attribution so
         # user-opened panels are never closed by the connect flow.
@@ -602,6 +603,104 @@ class AppContract(unittest.TestCase):
         self.assertIn("[selfupdateStatusIcon];", progress)
         self.assertNotIn("_menuHeading", APP)
         self.assertNotIn("Connectedto%@", progress)
+
+    def test_saved_password_requires_explicit_choice_and_is_not_prefilled(self):
+        selection = APP.split("-(void)networkSelectionChanged:", 1)[1].split("-(BOOL)readWiFiEnabledFromRegistry:", 1)[0]
+        self.assertNotIn("copySavedPasswordForSSID", selection)
+        self.assertNotIn("kSecReturnData", selection)
+        self.assertIn("[selfresetPasswordControlsForRow:data];", selection)
+        reset = APP.split("-(void)resetPasswordControlsForRow:(NSData*)data{", 1)[1].split("-(void)savedPasswordChoiceChanged:", 1)[0]
+        self.assertIn("[selfclearPasswordField];", reset)
+        self.assertIn("_useSavedPassword.hidden=!available;", reset)
+        self.assertIn("_useSavedPassword.state=NSControlStateValueOff;", reset)
+        presence = APP.split("-(BOOL)hasSavedPasswordForSSID:(NSData*)ssid{", 1)[1].split("-(NSMutableData*)copySavedPasswordForSSID:", 1)[0]
+        self.assertNotIn("kSecReturnData]=", presence)
+        self.assertIn("SecItemCopyMatching((__bridgeCFDictionaryRef)query,nullptr)", presence)
+        connect = APP.split("-(void)connect:(id)sender{", 1)[1].split("-(void)scheduleConnectRetry{", 1)[0]
+        self.assertIn("useSavedPassword=_useSavedPassword.state==NSControlStateValueOn;", connect)
+        self.assertEqual(connect.count("copySavedPasswordForSSID:selectedSSID"), 2)
+        self.assertIn('"Use saved password from Keychain"', APP_RAW)
+        self.assertIn('"Using saved password from Keychain"', APP_RAW)
+        saved_menu = APP.split("-(void)connectSavedNetwork:", 1)[1].split("-(void)makePreferredNetwork:", 1)[0]
+        nearby_menu = APP.split("-(void)selectNetworkFromMenu:", 1)[1].split("-(void)showWindow:", 1)[0]
+        auto = APP.split("-(BOOL)connectBestSavedNetwork:", 1)[1].split("-(void)connect:", 1)[0]
+        for body in (saved_menu, nearby_menu, auto):
+            self.assertNotIn("_password.stringValue=", body)
+
+    def test_password_storage_is_wiped_between_secret_boundaries(self):
+        self.assertIn("NSMutableData*_passwordForSave,*_pendingSwitchPassword,*_pendingConnectPassword;", APP)
+        self.assertNotIn("NSString*_passwordForSave", APP)
+        take = APP.split("-(NSMutableData*)takeEnteredPassword{", 1)[1].split("-(BOOL)hasSavedPasswordForSSID:", 1)[0]
+        self.assertIn("AthAppPasswordDataFromString(_password.stringValue)", take)
+        self.assertIn('_password.stringValue=@"";', take)
+        fail = APP.split("-(void)fail:(NSString*)message{", 1)[1].split("-(void)failConnection:", 1)[0]
+        for anchor in (
+            "[selfclearPasswordField];",
+            "[selfclearPasswordForSave];",
+            "[selfclearPendingSwitchPassword];",
+            "[selfclearPendingConnectPassword];",
+        ):
+            self.assertIn(anchor, fail)
+        self.assertGreaterEqual(APP.count("[selfclearPasswordForSave];"), 8)
+        terminate = APP.split("-(void)applicationWillTerminate:", 1)[1].split("-(void)dealloc", 1)[0]
+        self.assertIn("[selfclearPasswordForSave];", terminate)
+        self.assertIn("[selfclearPendingConnectPassword];", terminate)
+        source = (ROOT / "app/Ath10kPassword.h").read_text()
+        self.assertIn("AthSecurity::wipe", source)
+        self.assertIn("[NSMutableData dataWithLength:capacity]", source)
+        self.assertNotIn("dataUsingEncoding", source)
+
+    def test_quit_confirmation_protects_active_session(self):
+        terminate = APP.split("-(NSApplicationTerminateReply)applicationShouldTerminate:", 1)[1].split(
+            "-(BOOL)applicationShouldTerminateAfterLastWindowClosed:", 1
+        )[0]
+        self.assertIn("if(!_session)\n\t\treturnNSTerminateNow;", terminate)
+        self.assertIn("NSAlert*alert=[NSAlertnew];", terminate)
+        self.assertIn("return[alertrunModal]==NSAlertFirstButtonReturn?NSTerminateNow:NSTerminateCancel;", terminate)
+        self.assertIn('"Disconnect Wi-Fi and quit?"', APP_RAW)
+        self.assertIn('"Quit and Disconnect"', APP_RAW)
+        for table in ("en.lproj", "zh-Hans.lproj"):
+            strings = (ROOT / f"app/{table}/Localizable.strings").read_text()
+            self.assertIn('"Disconnect Wi-Fi and quit?"', strings)
+            self.assertIn('"Quit and Disconnect"', strings)
+            self.assertIn('"Use saved password from Keychain"', strings)
+
+    def test_hidden_ssid_is_explicitly_unsupported(self):
+        control = (ROOT / "src/shared/Ath10kControl.hpp").read_text()
+        self.assertIn("Hidden\n// networks are not exposed by the current BSS cache/UI", control)
+        self.assertIn("not advertised as usable", control)
+        self.assertNotIn("Info bit 128 advertises it", control)
+        self.assertIn("hidden-SSID networks are not supported", APP_RAW)
+        for table in ("en.lproj", "zh-Hans.lproj"):
+            strings = (ROOT / f"app/{table}/Localizable.strings").read_text()
+            self.assertIn("hidden-SSID networks are not supported", strings)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("隐藏 SSID（不广播网络名） | 不支持", readme)
+        self.assertIn("Hidden SSID (non-broadcast network name) | Not supported", readme)
+
+    def test_keychain_namespace_migration_keeps_old_entries_readable(self):
+        ssid_header = (ROOT / "app/Ath10kSSID.h").read_text()
+        self.assertIn('@"io.github.zjrfork.ath10kconnectivity"', ssid_header)
+        self.assertIn('@"br.com.jonasw8.Ath10kConnectivity"', ssid_header)
+        for helper in ("SSIDKeychainReadQueries", "SSIDKeychainMigrationQueries"):
+            self.assertIn(f"static inline NSArray<NSDictionary*>* {helper}(NSData* ssid)", ssid_header)
+        presence = APP.split("-(BOOL)hasSavedPasswordForSSID:(NSData*)ssid{", 1)[1].split(
+            "-(NSMutableData*)copySavedPasswordForSSID:", 1
+        )[0]
+        copy = APP.split("-(NSMutableData*)copySavedPasswordForSSID:(NSData*)ssid{", 1)[1].split(
+            "-(void)resetPasswordControlsForRow:", 1
+        )[0]
+        save = APP.split("-(BOOL)savePassword:", 1)[1].split(
+            "-(OSStatus)deleteSavedPasswordForSSID:", 1
+        )[0]
+        delete = APP.split("-(OSStatus)deleteSavedPasswordForSSID:(NSData*)ssid{", 1)[1].split(
+            "-(NSArray<NSDictionary*>*)savedProfiles{", 1
+        )[0]
+        self.assertIn("SSIDKeychainReadQueries(ssid)", presence)
+        self.assertIn("SSIDKeychainReadQueries(ssid)", copy)
+        self.assertIn("SSIDKeychainMigrationQueries(ssid)", save)
+        self.assertIn("SSIDKeychainFallbackQuery(ssid)", save)
+        self.assertIn("SSIDKeychainReadQueries(ssid)", delete)
 
     def test_new_logs_have_no_credentials_or_ssid(self):
         for event in (

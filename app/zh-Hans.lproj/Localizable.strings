@@ -133,7 +133,7 @@
 "Looking for the Ath10kMac driver…" = "正在查找 Ath10kMac 驱动…";
 "Copy network details" = "复制网络详情";
 "Copy the selected access point's advertised RSN information. This does not include its password." = "复制所选接入点通告的 RSN 信息。此内容不包含密码。";
-"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, and enterprise networks are not supported." = "连接期间请保持此应用打开。支持 WPA2-PSK、AES/CCMP pairwise 以及 AES 或 TKIP 组密钥，包括组密钥和 pairwise 密钥更新。不支持 WPA3、强制 PMF、TKIP pairwise 和企业网络。";
+"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, enterprise, and hidden-SSID networks are not supported." = "连接期间请保持此应用打开。支持 WPA2-PSK、AES/CCMP pairwise 以及 AES 或 TKIP 组密钥，包括组密钥和 pairwise 密钥更新。不支持 WPA3、强制 PMF、TKIP pairwise、企业网络和隐藏 SSID 网络。";
 "Starting…" = "正在启动…";
 "Driver not found" = "未找到驱动";
 "Ath10kMac was not found. Check that the driver is loaded, then reopen this app." = "未找到 Ath10kMac。请检查驱动是否已加载，然后重新打开此应用。";
@@ -272,3 +272,11 @@
 
 "Password may have changed" = "密码可能已更改";
 "Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "无法使用保存的密码连接 %@。请输入新密码，然后点击连接。";
+"Use saved password from Keychain" = "使用 Keychain 中保存的密码";
+"Using saved password from Keychain" = "正在使用 Keychain 中保存的密码";
+"Selected %@. Enter a new password, or check “Use saved password from Keychain”." = "已选择 %@。请输入新密码，或勾选“使用 Keychain 中保存的密码”。";
+"Selected %@. Enter its WPA2 password." = "已选择 %@。请输入其 WPA2 密码。";
+"The saved password is unavailable. Enter a new password, then click Connect." = "已保存的密码不可用，请输入新密码后再点击“连接”。";
+"Disconnect Wi-Fi and quit?" = "断开 Wi-Fi 并退出？";
+"Ath10k Connectivity manages the active Wi-Fi connection. Quitting disconnects it until the app is opened again." = "Ath10k Connectivity 正在管理当前 Wi-Fi 连接。退出会断开连接，直到再次打开应用。";
+"Quit and Disconnect" = "退出并断开";
