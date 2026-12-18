@@ -32,13 +32,19 @@ class MakefileDependencyTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^make_space := \$\(subst ,, \)$")
 
     def test_generated_payload_header_is_an_explicit_prerequisite(self):
-        # R37: make -j 下对象不能早于 payload 头生成步骤开始编译。
+        # R37/R46: make -j 下对象不能早于 build/ 中的 payload 头生成步骤开始编译。
         text = MAKEFILE.read_text(encoding="utf-8")
-        self.assertIn("$(OBJS): src/kext/Ath10kPayload.hpp", text)
+        self.assertIn("PAYLOAD_HEADER := $(BUILD_DIR)/Ath10kPayload.hpp", text)
+        self.assertIn("$(OBJS): $(PAYLOAD_HEADER)", text)
+        self.assertNotIn("$(OBJS): src/kext/Ath10kPayload.hpp", text)
+        self.assertIn('-I"$(BUILD_DIR)"', text)
+        self.assertIn('-I"$(PROJ_ROOT)/src/kext"', text)
 
     def test_firmware_generator_writes_atomically(self):
         # R37: 固定 .tmp 名在并发/中断下会留下半写文件；必须用唯一临时文件。
         text = (ROOT / "scripts/prepare-firmware.py").read_text(encoding="utf-8")
+        self.assertIn('path = root / "build/Ath10kPayload.hpp"', text)
+        self.assertNotIn('path = root / "src/kext/Ath10kPayload.hpp"', text)
         self.assertIn("tempfile.mkstemp", text)
         self.assertIn("os.replace(temporary, path)", text)
         self.assertNotIn('path.with_name(path.name + ".tmp")', text)

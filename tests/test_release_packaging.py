@@ -34,6 +34,19 @@ class ReleasePackagingTests(unittest.TestCase):
     def test_transport_checksum_is_still_verified(self):
         self.assertIn("sha256sum --check --strict ./*.sha256", WORKFLOW)
 
+    def test_mackernelsdk_is_vendored_without_gitmodules(self):
+        self.assertFalse((ROOT / ".gitmodules").exists())
+        self.assertNotIn("submodules: recursive", WORKFLOW)
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertNotIn("git submodule update", makefile)
+        self.assertIn("vendored MacKernelSDK directory", makefile)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("git clone --recurse-submodules", readme)
+        self.assertNotIn("MacKernelSDK 子模块", readme)
+        self.assertNotIn("MacKernelSDK submodule", readme)
+        self.assertIn("vendored", readme.lower())
+        self.assertTrue((ROOT / "MacKernelSDK/Library/x86_64/libkmod.a").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,9 @@
 # Ath10kMac 代码审查报告
 
 - 审查日期：2026-12-15
-- 最近更新：2026-12-18（最新 App 交互、排版与测速审查见文末）
+- 最近更新：2026-12-19（完成 R34、确认接受 R01 残留风险与真机检查）
 - 审查范围：`src/`、`app/`、`scripts/`、`Makefile`、`templates/`、`.github/`、`.gitmodules`
-- 未审查（按要求跳过）：`firmware/`、`build/`；`src/kext/Ath10kPayload.hpp` 为 10.9 MB 生成数据，只审查其访问接口
+- 未审查（按要求跳过）：`firmware/`、`build/`；固件数据头 `Ath10kPayload.hpp` 为约 10.9 MB 生成数据，只审查其访问接口
 - 状态：已包含 2026-12-17 至 2026-12-18 的修复记录；文末为最新 App 交互、排版与网络测速审查结论
 
 严重度定义：严重＝可被远程/低权限利用并造成内核或凭据失守；高＝明确的权限或供应链缺口；中＝可利用或明显降低可靠性、需要修复；低＝健壮性/可维护性/合规隐患。
@@ -307,10 +307,11 @@ tmp = path.with_name(path.name + ".tmp"); tmp.write_text(text); tmp.replace(path
 - 影响：上下文约束只能靠注释维持（如 R07/R08 的阻塞问题正是这类约束被打破的产物），改动耦合度高。
 - 建议：按 DMA/传输/连接/电源拆出协作类，至少把 UserClient 控制路径独立成 `Ath10kControlChannel`。
 
-### R46 低｜`Ath10kPayload.hpp` 生成数据入库
-- 位置：`src/kext/Ath10kPayload.hpp`（108779 行）
-- 影响：diff 噪声巨大、评审不可行、合并冲突高发；其接口已带 `static_assert` 与范围校验，安全风险可控，但工程负担明显。
-- 建议：改为构建期生成 + 缓存（`PAYLOAD_CACHE=1` 已支持），不入库。
+### R46 低｜`Ath10kPayload.hpp` 生成数据入库（2026-12-19 已修复）
+- 原位置：`src/kext/Ath10kPayload.hpp`（108779 行），diff 噪声巨大、评审不可行、合并冲突高发。
+- 修复：`scripts/prepare-firmware.py` 改为写入 `build/Ath10kPayload.hpp`（仍使用唯一临时文件 + `fsync` + `os.replace`），源码树文件已删除并加入 `.gitignore`。
+- Makefile 新增 `PAYLOAD_HEADER := $(BUILD_DIR)/Ath10kPayload.hpp`，所有目标文件显式依赖该构建期头，并为 kext 编译加入 `-I"$(BUILD_DIR)"` 与 `-I"$(PROJ_ROOT)/src/kext"`；`scripts/run-tests.sh` 在 `test_board_flow` 前生成头并加入 `-I"$PWD/build"`。
+- README、scripts/README 与测试契约已同步；`test_payload.py` 在临时根目录验证只写 `build/Ath10kPayload.hpp`、不写源码树。
 
 ---
 
@@ -349,7 +350,7 @@ tmp = path.with_name(path.name + ".tmp"); tmp.write_text(text); tmp.replace(path
 - `Ath10kPCIDevice` 新增 `_controlPortLock`（`IOSimpleLock`，`start()` 分配、`free()` 释放）与 `_controlPortOwner`；`newUserClient` 在创建客户端前 `claimControlPort(client)`，第二个并发客户端返回 `kIOReturnExclusiveAccess`；`closeControl` 按客户端身份释放（幂等，不会误清别人的占用）。
 - 新增 Info.plist 开关 `Ath10kControlAdminOnly`（两个 personality 均默认 `false`）。置 `true` 时 `newUserClient` 只接受管理员。
 - 实现位置：[Ath10kUserClient.cpp](src/kext/Ath10kUserClient.cpp)、[Ath10kPCIDevice.hpp](src/kext/Ath10kPCIDevice.hpp)。
-- **残留风险（需产品决策）**：默认策略仍是"本地会话用户"，因此**第一个**打开端口的进程依然被信任；真正的收敛需要在 kext 内校验客户端代码签名/entitlement，而这与当前 ad-hoc 签名的配套 App 冲突。若你的使用场景允许，建议把 `Ath10kControlAdminOnly` 设为 `true` 并由管理员启动 App。
+- **残留风险（2026-12-19 已接受）**：默认策略仍是"本地会话用户"，因此**第一个**打开端口的进程依然被信任；真正的收敛需要在 kext 内校验客户端代码签名/entitlement，而这与当前 ad-hoc 签名的配套 App 冲突。产品决定接受该风险，保持默认策略，不启用 `Ath10kControlAdminOnly`，也不在本轮引入代码签名/entitlement 校验。
 
 ### R05 → 内核侧 EAPOL-Key 类型与重放约束
 - 新增 `Ath10k::eapolKeyHeader()`（[Ath10kConnection.hpp](src/kext/Ath10kConnection.hpp)）：校验以太类型、EAPOL 版本/类型、RSN 描述符版本 2、802.1X 长度上界，并解析 Key Information（大端）与重放计数（大端）。
@@ -367,9 +368,9 @@ tmp = path.with_name(path.name + ".tmp"); tmp.write_text(text); tmp.replace(path
 ### R16 → 密钥命令缓冲全出口清零
 - 新增 `Ath10kPCIDevice::wipeSecurityCommand()`（[Ath10kPCIDevice.cpp](src/kext/Ath10kPCIDevice.cpp)），在 `stop()`、`free()`、`endWMIRuntime()` 三处清理路径调用；此前只有"命令正常完成"分支清零。
 
-### R34 → 移除 CI 中未固定版本的 MacKernelSDK 回退
+### R34 → 移除 CI 中未固定版本的 MacKernelSDK 回退并统一 vendored 形态
 - [ath10kmac-release.yml](.github/workflows/ath10kmac-release.yml) 不再 `git clone` 上游默认分支；目录缺失直接失败并提示检出完整。
-- **遗留**：`.gitmodules` 仍声明 MacKernelSDK 为 submodule，而目录实际是 vendored 文件（无 gitlink）。删除该条目属于删文件操作，需要你确认后再做。
+- **已完成（2026-12-19）**：删除已无对应 gitlink 的 `.gitmodules`；发布工作流移除 `submodules: recursive` 并改名为普通源码检出；Makefile 错误提示改为恢复仓库内 vendored 目录；README 中英构建说明与许可证说明同步为直接内置 MacKernelSDK。`test_release_packaging.py` 新增契约固定该形态。
 
 ### 同步更新的测试
 - [test_control.cpp](tests/test_control.cpp)：新增 GTK 索引 0 拒绝、Authorize 的 M3/M4 绑定（含反例）、合法 EAPOL-Key 帧构造。
@@ -474,7 +475,7 @@ make kext                                                     # 自动用上覆�
 
 已完成：
 
-- **R37 生成头与固件准备**：`prepare-firmware.py` 改为 `tempfile.mkstemp` + `fsync` + `os.replace`（唯一临时文件，无固定 `.tmp` 竞争）；Makefile 增加 `$(OBJS): src/kext/Ath10kPayload.hpp`，使 `make -j` 不会早于生成步骤开始编译。
+- **R37 生成头与固件准备**：`prepare-firmware.py` 改为 `tempfile.mkstemp` + `fsync` + `os.replace`（唯一临时文件，无固定 `.tmp` 竞争）；Makefile 增加生成头依赖，使 `make -j` 不会早于生成步骤开始编译（R46 后路径改为 `build/Ath10kPayload.hpp`）。
 - **R38 监管数据钉死**：`generate-regulatory.py` 新增 `PINNED_SHA256`（`db.txt` / `regd.h` / `regd_common.h`），输入被改动直接报错；新增 `--check` 模式比对提交的 `Ath10kRegulatoryData.hpp` 是否逐字节一致；`make kext` 依赖新的 `check-regulatory` 目标，CI 与本地同时生效。
 - **R36 发布件签名透明化**：CI 不再依赖对 ad-hoc 签名恒通过的 `codesign --verify` 作为来源证明，改为在 `BUILD-INFO.txt` 里显式记录 `Kext signing` / `App signing` / `Notarized: no` 与两个二进制的 SHA-256，并在步骤摘要里声明"未做 Developer ID 签名与公证，--verify 只证明 bundle 完整性"。
 - 新增契约测试：`test_release_packaging.py`（3 条）、`test_regulatory_data_sync.py`（2 条）、`test_makefile_dependencies` 增加 payload 依赖与原子写断言。
@@ -530,7 +531,7 @@ make kext                                                     # 自动用上覆�
 
 # 剩余任务总表（2026-12-18 状态）
 
-46 条中已有 **41 项关闭或处理**（含 R08 接受风险关闭）；R02 残留为部分收敛，仅 R25、R44、R45、R46 待办。版本 1.0.1→1.0.10 的批次见下文。
+原 46 条中除下列 4 项外均已关闭或处理；R08 与 R01 残留风险已接受，R34 遗留已清理，R46 已改为构建期生成。版本 1.0.1→1.0.10 的批次见下文。
 
 | ID | 级别 | 问题 | 阻塞/依赖 | 建议批次 |
 | --- | --- | --- | --- | --- |
@@ -538,13 +539,12 @@ make kext                                                     # 自动用上覆�
 | R25 | 中 | 无 PMF，明文 deauth/CSA 仅按 MAC 过滤 | 能力级改动 | C（独立周期） |
 | R44 | 中 | 连接状态机无显式转移表 | 3000 行重构 | D（最后） |
 | R45 | 低 | `Ath10kPCIDevice` 职责过重（只 8318 行） | 大重构 | D |
-| R46 | 低 | 108779 行生成头入库 | 工程决策 | D |
 
 批次建议：
 
 - **真机验证**：在 QCA9377 机器上走一遍“选择网络→输入密码→连接成功自动保存→点击已保存网络直连→初始化后自动连接首选网络→AP 踢线后自动切换最强其他已保存网络→失败重试→直接退出”，并确认 Keychain 迁移日志。
 - **C（协议能力）**：R25 PMF，单独测试周期。
-- **D（工程化）**：R44/R45/R46，建议与功能开发分开排期。
+- **D（工程化）**：R44/R45，建议与功能开发分开排期。
 
 ## 批次 A：内核低危小修（2026-12-17，版本 1.0.9）
 
@@ -630,7 +630,7 @@ make kext                                                     # 自动用上覆�
 - App 标识变化会让 macOS 把 Launch at Login 当作新登录项；README 明确升级后重新勾选一次。Window/菜单栏身份和 Keychain 服务名独立于上游，避免同机覆盖。
 - 测试：`test_app_ssid.mm` 校验新旧服务、二进制 SSID 服务、读取/迁移查询列表；`test_app_contract.py` 校验读取、保存清理、删除都使用统一查询集合；`test_version_sync.py` 校验 kext/App/脚本标识一致且构建产物不残留旧标识；`test_connection_config.py` / `test_regulatory_config.py` 校验旧本地覆盖层会迁移到新标识与当前版本。
 
-未完成项：新 bundle identifier 的 Keychain 迁移、data-protection 权限行为与 Launch at Login 重新注册仍需在真机上确认；旧服务只读迁移逻辑不能通过单元测试模拟真实 Keychain entitlement。
+真机确认（2026-12-19）：新 bundle identifier 的可选检查（旧标识升级后重新输入密码、ad-hoc Keychain 回退日志与 `Launch at Login` 重新注册）已由用户部署验证正常。
 
 ---
 
@@ -700,7 +700,7 @@ make kext                                                     # 自动用上覆�
 - 退出行为：按最新产品要求删除 `applicationShouldTerminate:` 确认框及“Disconnect Wi-Fi and quit?” / “Quit and Disconnect”等中英文文案；退出时不再弹确认框，由 `applicationWillTerminate:` 直接清理口令、计时器和驱动连接。`test_quit_is_immediate_without_confirmation` 固定该行为。
 - `tests/test_app_wire.cpp` 覆盖 Info[112..119] 实时 RX 计数器的长度、版本与高低 32 位解析；`tests/test_recovery.cpp` 覆盖驱动输出长度 120 与 64 位累计字节编码。
 - 最近一次本地验证：`python3 -m unittest discover -s tests -p 'test_*.py' -q` 共 123 项通过；`make kext` 构建及符号检查通过；`scripts/build-connectivity.sh` 构建成功。
-- 尚未在真实 QCA9377 网卡上完成新版 UI 的最终目视点验和真实 Wi-Fi 首选自动连接验证。
+- 2026-12-19 用户已部署并确认真机检查正常：新版 UI、首选自动重连、AP 踢线备选、密码失败回填、实时测速与直接退出均无问题。
 
 ### 网络测速精度修复
 
@@ -708,4 +708,4 @@ make kext                                                     # 自动用上覆�
 - 修复：`AthControl::Info` 扩展 `data[112..119]`，由 `fillControlInfo()` 输出 `_connection.rxBytes` 的实时 64 位小端累计值，并将 Info 有效长度从 112 增至 120；`AthApp::deliveredRxBytes()` 负责严格边界/版本解析，`sampleTrafficRateForStatus:` 优先使用 Info 实时值，注销表属性仅在旧 kext 不支持扩展时作为兼容回退。
 - 采样时间改为读取完成后获取，`TrafficRate::sample()` 用实际间隔计算，沿用计数器回退/驱动代次/链路断开/超过 5 秒间隔保护；算法见 `app/Ath10kTrafficRate.hpp:13`，采样见 `app/Main.mm:1657`。
 - 计数口径仍是成功交给网络接口的以太网帧字节数（含 14 字节以太网头，不含 Wi-Fi 帧头/PHY/FCS/重传/管理帧），属于下载 goodput 而非空口协商速率；界面使用十进制字节/秒（K/s=1000 B/s，M/s=1000000 B/s），与 Mbps 比较需除以 8。
-- 本轮按产品要求不处理签名/公证/Keychain entitlement 权限问题；仍待真机确认最新版 App 与 kext 的联调。
+- 本轮按产品要求不处理签名/公证/Keychain entitlement 权限问题；最新版 App 与 kext 真机联调已由用户确认正常。

@@ -10,7 +10,7 @@
 
 | 脚本 | 作用 | 调用方 |
 | --- | --- | --- |
-| `prepare-firmware.py` | 构建期枚举 `board-2.bin` 的精确 API2 条目，生成 `src/kext/Ath10kPayload.hpp` | `make kext`（prepare-firmware 目标） |
+| `prepare-firmware.py` | 构建期枚举 `board-2.bin` 的精确 API2 条目，生成 `build/Ath10kPayload.hpp` | `make kext`（prepare-firmware 目标） |
 | `check-kext-symbols.py` | 检查 kext 二进制符号，未通过则构建失败 | `make kext` |
 | `build-connectivity.sh` | 构建 Ath10k Connectivity.app：版本号与 kext `Info.plist` 同步、写入 fork 独立 bundle identifier 与 app `Info.plist`、生成图标 | `make app` |
 | `generate-app-icon.swift` | 生成 app 图标 iconset，交由 `iconutil` 合成 `.icns` | `build-connectivity.sh` |
@@ -53,7 +53,7 @@ All entry points and tool scripts live here; unit tests and fixtures stay in `te
 
 ### Build chain (Makefile-driven; normally not invoked directly)
 
-- `prepare-firmware.py` — enumerates exact API2 board entries from `board-2.bin` at build time and generates `src/kext/Ath10kPayload.hpp` (`make kext`).
+- `prepare-firmware.py` — enumerates exact API2 board entries from `board-2.bin` at build time and generates `build/Ath10kPayload.hpp` (`make kext`).
 - `check-kext-symbols.py` — kext symbol checks; the build fails when they do not pass (`make kext`).
 - `build-connectivity.sh` — builds Ath10k Connectivity.app with the version synced from the kext `Info.plist`, the fork's independent bundle identifier and a generated icon (`make app`).
 - `generate-app-icon.swift` — produces the app iconset consumed by `iconutil` (called by `build-connectivity.sh`).

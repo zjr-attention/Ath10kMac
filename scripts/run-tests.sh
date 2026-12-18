@@ -133,8 +133,9 @@ if [ "${CONNECTION_ONLY:-0}" = 1 ]; then
     echo 'Open/WPA2 connection and disconnect tests passed (3 reconnect cycles, TX drain, key removal, peer unmap/delete, stopped/ECHO gates, missing acknowledgements, replay checks).'
     exit 0
 fi
+python3 scripts/prepare-firmware.py
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
-    -I"$test_tmp_dir" -Isrc/kext tests/test_board_flow.cpp -o "$test_tmp_dir/flow"
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_board_flow.cpp -o "$test_tmp_dir/flow"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/flow"
 echo 'Board flow tests passed (actual method bodies, simulated CE0/ROM, ASan/UBSan).'
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \

@@ -4,7 +4,7 @@
 Formats: Linux v6.12 ath10k/hw.h and core.c. No network or device access.
 Every exact API2 board entry for the supported chips is enumerated, identical
 board payloads are stored once, and firmware/OTP data is shared per chip.
-Only src/kext/Ath10kPayload.hpp is written; no prepared/ directory is needed.
+Only build/Ath10kPayload.hpp is written; no prepared/ directory is needed.
 """
 import argparse
 import hashlib
@@ -398,7 +398,7 @@ def build_outputs(root):
 
 def prepare(root):
     text, report = build_outputs(root)
-    path = root / "src/kext/Ath10kPayload.hpp"
+    path = root / "build/Ath10kPayload.hpp"
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.read_text(encoding="utf-8") != text:
         # 唯一临时文件 + os.replace：并发或中断的生成不会互相覆盖，也不会

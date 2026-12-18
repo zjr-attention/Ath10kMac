@@ -3,6 +3,7 @@ BUILD_DIR := $(PROJ_ROOT)/build
 OUT_DIR   := $(BUILD_DIR)/out
 OUT_KEXT  := $(OUT_DIR)/Ath10kMac.kext
 OUT_BIN   := $(OUT_KEXT)/Contents/MacOS/Ath10kMac
+PAYLOAD_HEADER := $(BUILD_DIR)/Ath10kPayload.hpp
 KEXT_TEMPLATE := $(PROJ_ROOT)/templates/Ath10kMac.kext
 # configure-open-network.py / configure-regulatory.py 把改动写到本地覆盖层，
 # 而不是受版本控制的模板：避免把测试 AP 的 SSID/BSSID 提交进仓库。
@@ -45,7 +46,8 @@ KFLAGS = -fstack-usage -Wframe-larger-than=4096 -Werror=frame-larger-than $(OPT)
           -I"$(SDK)/System/Library/Frameworks/Kernel.framework/Headers"
 
 CXXFLAGS = $(KFLAGS) -fapple-kext -fno-exceptions -fno-rtti -std=c++17 \
-            -DKERNEL -Wno-deprecated-declarations -Wno-nullability-completeness
+            -DKERNEL -Wno-deprecated-declarations -Wno-nullability-completeness \
+            -I"$(BUILD_DIR)" -I"$(PROJ_ROOT)/src/kext"
 
 LDFLAGS = $(ARCH) -static -nostdlib -Xlinker -kext \
            "$(MKSDK)/Library/x86_64/libkmod.a" \
@@ -72,17 +74,17 @@ prepare-firmware:
 check-regulatory:
 	@$(PYTHON) scripts/generate-regulatory.py --check
 
-src/kext/Ath10kPayload.hpp: prepare-firmware
+$(PAYLOAD_HEADER): prepare-firmware
 	@test -f "$@"
 
 check-sdk:
 	@test -f "$(MKSDK)/Library/x86_64/libkmod.a" || \
-	  (echo "ERROR: MacKernelSDK missing. Run: git submodule update --init --recursive"; exit 1)
+	  (echo "ERROR: MacKernelSDK missing. Restore the vendored MacKernelSDK directory."; exit 1)
 
 $(BUILD_DIR):
 	@mkdir -p "$@"
 
-$(BUILD_DIR)/Ath10kPCIDevice.o: src/kext/Ath10kPCIDevice.cpp src/kext/Ath10kPCIDevice.hpp src/kext/Ath10kHw.hpp src/kext/Ath10kRegisterIO.hpp src/kext/Ath10kTarget.hpp src/kext/Ath10kCE.hpp src/kext/Ath10kCERing.hpp src/kext/Ath10kDMA.hpp src/kext/Ath10kBMI.hpp src/kext/Ath10kPLL.hpp src/kext/Ath10kBoot.hpp src/kext/Ath10kHTC.hpp src/kext/Ath10kWMI.hpp src/kext/Ath10kRxSetup.hpp src/kext/Ath10kScanPlan.hpp src/kext/Ath10kRegulatory.hpp src/kext/Ath10kRegulatoryData.hpp src/kext/Ath10kBSS.hpp src/kext/Ath10kConnection.hpp src/kext/Ath10kRX.hpp src/kext/Ath10kPerformance.hpp src/kext/Ath10kRXRate.hpp src/kext/Ath10kPayload.hpp src/kext/Ath10kPayloadProfile.hpp src/kext/Ath10kInPlace.hpp src/kext/Ath10kPower.hpp src/kext/Ath10kPMTrace.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/Ath10kPCIDevice.o: src/kext/Ath10kPCIDevice.cpp src/kext/Ath10kPCIDevice.hpp src/kext/Ath10kHw.hpp src/kext/Ath10kRegisterIO.hpp src/kext/Ath10kTarget.hpp src/kext/Ath10kCE.hpp src/kext/Ath10kCERing.hpp src/kext/Ath10kDMA.hpp src/kext/Ath10kBMI.hpp src/kext/Ath10kPLL.hpp src/kext/Ath10kBoot.hpp src/kext/Ath10kHTC.hpp src/kext/Ath10kWMI.hpp src/kext/Ath10kRxSetup.hpp src/kext/Ath10kScanPlan.hpp src/kext/Ath10kRegulatory.hpp src/kext/Ath10kRegulatoryData.hpp src/kext/Ath10kBSS.hpp src/kext/Ath10kConnection.hpp src/kext/Ath10kRX.hpp src/kext/Ath10kPerformance.hpp src/kext/Ath10kRXRate.hpp src/kext/Ath10kPayloadProfile.hpp src/kext/Ath10kInPlace.hpp src/kext/Ath10kPower.hpp src/kext/Ath10kPMTrace.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/Ath10kNetwork.o: src/kext/Ath10kNetwork.cpp $(wildcard src/kext/*.hpp src/shared/*.hpp) | $(BUILD_DIR)
@@ -111,8 +113,8 @@ $(BUILD_DIR)/experiment-config: FORCE | $(BUILD_DIR)
 $(OBJS): Makefile $(BUILD_DIR)/experiment-config
 $(OBJS): src/kext/Ath10kMulticast.hpp src/kext/Ath10kConnection.hpp src/shared/Ath10kControl.hpp
 $(OBJS): src/kext/Ath10kRuntimePower.hpp src/kext/Ath10kFirmwareStats.hpp
-# R37: 生成的 payload 头必须先生成再编译，否则 make -j 可能读到旧/半写文件。
-$(OBJS): src/kext/Ath10kPayload.hpp
+# R37/R46: payload 头在 build/ 中构建期生成，必须先准备好再编译。
+$(OBJS): $(PAYLOAD_HEADER)
 
 # Compiler-generated transitive dependencies cover every included header, including
 # headers added later and the generated firmware payload header. -MP keeps a

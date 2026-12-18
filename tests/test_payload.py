@@ -1,6 +1,10 @@
+import contextlib
 import importlib.util
+import io
+import os
 from pathlib import Path
 import struct
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +82,6 @@ class PayloadTests(unittest.TestCase):
 
     def test_generated_profiles(self):
         text, report = p.build_outputs(ROOT)
-        self.assertEqual(text, (ROOT / "src/kext/Ath10kPayload.hpp").read_text(encoding="utf-8"))
         self.assertEqual(report["profiles"], 102)
         self.assertEqual(report["unique_boards"], 34)
         self.assertEqual(len(report["boards"]), 102)
@@ -104,6 +107,19 @@ class PayloadTests(unittest.TestCase):
             boards[("QCA6174/hw3.2", QCA6174_BOARD_KEY)]["sha256"],
             "7b01edabe0fc9071abe4d20c7f336fc5e4dc6e2ed4803df54487eef155b16862",
         )
+
+    def test_prepare_writes_build_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.symlink(ROOT / "firmware", root / "firmware", target_is_directory=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                p.prepare(root)
+            header = root / "build/Ath10kPayload.hpp"
+            self.assertTrue(header.is_file())
+            self.assertFalse((root / "src/kext/Ath10kPayload.hpp").exists())
+            self.assertTrue((root / "build/firmware-report.json").is_file())
+            expected, _ = p.build_outputs(ROOT)
+            self.assertEqual(header.read_text(encoding="utf-8"), expected)
 
     def test_board_enumeration_rejects_bad_containers(self):
         bad = [

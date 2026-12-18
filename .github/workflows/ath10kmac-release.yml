@@ -36,10 +36,9 @@ jobs:
     env:
       CXX: clang++
     steps:
-      - name: Check out source and submodules
+      - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          submodules: recursive
           persist-credentials: false
 
       - name: Verify toolchain
@@ -68,10 +67,9 @@ jobs:
       prerelease: ${{ steps.metadata.outputs.prerelease }}
       artifact_name: ${{ steps.metadata.outputs.artifact_name }}
     steps:
-      - name: Check out source and submodules
+      - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          submodules: recursive
           persist-credentials: false
 
       - name: Verify toolchain and MacKernelSDK
