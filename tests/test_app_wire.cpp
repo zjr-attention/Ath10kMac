@@ -107,6 +107,26 @@ int main()
     info.version = 2;
     assert(!AthApp::scanCancelled(info));
     info.version = AthControl::version;
+    // Live delivered RX counter extension at Info[112..119], little-endian u64.
+    uint64_t rx = 0;
+    info.length = 119;
+    assert(!AthApp::deliveredRxBytes(info, rx));
+    info.length = 120;
+    info.data[112] = 0xf0;
+    info.data[113] = 0xde;
+    info.data[114] = 0xbc;
+    info.data[115] = 0x9a;
+    info.data[116] = 0x78;
+    info.data[117] = 0x56;
+    info.data[118] = 0x34;
+    info.data[119] = 0x12;
+    assert(AthApp::deliveredRxBytes(info, rx) && rx == UINT64_C(0x123456789abcdef0));
+    info.version = 2;
+    assert(!AthApp::deliveredRxBytes(info, rx));
+    info.version = AthControl::version;
+    info.length = 513;
+    assert(!AthApp::deliveredRxBytes(info, rx));
+    info.length = 120;
 
     for (uint8_t c : { 1, 36, 149, 165 })
         assert(AthApp::channelSupported(c, false) && AthApp::channelSupported(c, true));

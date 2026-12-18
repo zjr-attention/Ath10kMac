@@ -181,8 +181,7 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o)
     Ath10k::htcWriteLE32(o.data + 28, (_systemSuspended ? 1u : 0u) | (_dmaQuarantine ? 2u : 0u) | (_power.needsRestart ? 4u : 0u));
     o.data[32] = _connection.ssidLength;
     bcopy(_connection.ssid, o.data + 33, _connection.ssidLength);
-    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.10", 16);
-    o.length = 112;
+    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.11", 16);
     const auto &r = _connection.radio;
     Ath10k::htcWriteLE32(o.data + 84, (r.requestedPS ? 1u : 0u) | (r.appliedPS ? 2u : 0u) | (r.step ? 4u : 0u));
     Ath10k::htcWriteLE32(o.data + 88, _connection.beaconMisses);
@@ -191,6 +190,10 @@ void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o)
     Ath10k::htcWriteLE32(o.data + 100, r.completed);
     Ath10k::htcWriteLE32(o.data + 104, _connection.beaconTimeoutMs);
     Ath10k::htcWriteLE32(o.data + 108, (_wmiScan.completed ? 1u : 0u) | (_wmiScan.failed ? 2u : 0u) | (_wmiScan.cancelRequested ? 4u : 0u) | (_wmiScan.started ? 8u : 0u));
+    const UInt64 deliveredRx = _connection.rxBytes;
+    Ath10k::htcWriteLE32(o.data + 112, static_cast<UInt32>(deliveredRx));
+    Ath10k::htcWriteLE32(o.data + 116, static_cast<UInt32>(deliveredRx >> 32));
+    o.length = 120;
 }
 IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client, const AthControl::Request *r, AthControl::Response *o)
 {

@@ -104,18 +104,15 @@
 "(none)" = "（无）";
 "Network details copied" = "网络详情已复制";
 "Paste the copied report here so I can identify which advertised security field is rejected. You may redact the BSSID." = "请将复制的报告粘贴到这里，以便识别哪个通告的安全字段被拒绝。你可以隐去 BSSID。";
-"Automatic reconnect off" = "自动重连已关闭";
-"Saved networks and their Keychain passwords were removed." = "已移除保存的网络及其 Keychain 密码。";
-"Ready to remember this network" = "可以记住此网络";
-"After a successful connection, its password will be saved in your macOS Keychain for automatic reconnect." = "成功连接后，其密码将保存到 macOS Keychain，以便自动重连。";
 "Connected" = "已连接";
 "The link is up. macOS is requesting network settings; keep this app open while you use the connection." = "链路已建立。macOS 正在请求网络设置；使用连接期间请保持此应用打开。";
-"Connected, but automatic reconnect could not save a password. You can enter it next time." = "已连接，但自动重连无法保存密码。下次可手动输入。";
+"Connected, but the password could not be saved. You can enter it next time." = "已连接，但密码未能保存。下次可手动输入。";
 "Connected, but Keychain could not save the password. You can enter it next time." = "已连接，但 Keychain 无法保存密码。下次可手动输入。";
 "Finishing the previous disconnect…" = "正在完成上一次断开…";
 "Will connect to %@ automatically when the disconnect completes." = "断开完成后将自动连接 %@。";
 "Could not connect yet" = "暂时无法连接";
 "The previous disconnect did not finish in time. Try connecting again." = "上一次断开未及时完成，请重试连接。";
+"The scan or previous disconnect did not finish in time. Try connecting again." = "扫描或上一次断开未在时限内完成，请重试连接。";
 "The driver stopped before the disconnect finished. Reload it or restart before connecting." = "断开完成前驱动已停止。请重新加载驱动或重启后再连接。";
 "Could not start (0x%x). Try connecting again." = "无法启动连接（0x%x）。请重试连接。";
 "Connect to a network" = "连接到网络";
@@ -128,7 +125,6 @@
 "Scan again for nearby networks." = "再次扫描附近网络。";
 "Password" = "密码";
 "WPA2 password (8–63 bytes)" = "WPA2 密码（8–63 字节）";
-"Remember password in Keychain and reconnect automatically" = "在 Keychain 中记住密码并自动重连";
 "Status" = "状态";
 "Looking for the Ath10kMac driver…" = "正在查找 Ath10kMac 驱动…";
 "Copy network details" = "复制网络详情";
@@ -153,7 +149,9 @@
 "No networks found" = "未找到网络";
 "The scan finished without finding networks. Try scanning again." = "扫描完成但未找到网络。请重试扫描。";
 "Reconnecting" = "正在重连";
-"Reconnecting to %@, the saved network with the best signal…" = "正在重新连接信号最好的已保存网络 %@…";
+"Reconnecting to %@, the preferred saved network…" = "正在重新连接首选的已保存网络 %@…";
+"Reconnecting to %@, the strongest available saved network…" = "正在重新连接信号最好的已保存网络 %@…";
+"Reconnecting to %@…" = "正在重新连接 %@…";
 "Saved network needs attention" = "已保存网络需要处理";
 "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password." = "附近有一个已保存网络，但其密码不可用，或信道/安全类型不受支持。请选择其他网络或输入密码。";
 "Waiting for saved network" = "等待已保存网络";
@@ -233,8 +231,6 @@
 "The driver has not enabled DFS association. Choose a non-DFS channel." = "驱动未启用 DFS 关联功能。请选择非 DFS 信道。";
 "Could not forget network" = "无法忘记网络";
 "Keychain could not delete the saved password (error %d). The saved network was retained. Please try again." = "钥匙串无法删除已保存的密码（错误 %d）。已保留该网络，请重试。";
-"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again." = "部分钥匙串密码无法删除，已保留对应网络。请逐个忘记网络，或重新开启并关闭自动重连后重试。";
-
 "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "请手动选择并连接以确认已保存网络的安全类型。自动重连要求安全类型一致且密码可用。";
 
 "Security confirmation needed" = "需要确认安全类型";
@@ -272,11 +268,5 @@
 
 "Password may have changed" = "密码可能已更改";
 "Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "无法使用保存的密码连接 %@。请输入新密码，然后点击连接。";
-"Use saved password from Keychain" = "使用 Keychain 中保存的密码";
-"Using saved password from Keychain" = "正在使用 Keychain 中保存的密码";
-"Selected %@. Enter a new password, or check “Use saved password from Keychain”." = "已选择 %@。请输入新密码，或勾选“使用 Keychain 中保存的密码”。";
 "Selected %@. Enter its WPA2 password." = "已选择 %@。请输入其 WPA2 密码。";
 "The saved password is unavailable. Enter a new password, then click Connect." = "已保存的密码不可用，请输入新密码后再点击“连接”。";
-"Disconnect Wi-Fi and quit?" = "断开 Wi-Fi 并退出？";
-"Ath10k Connectivity manages the active Wi-Fi connection. Quitting disconnects it until the app is opened again." = "Ath10k Connectivity 正在管理当前 Wi-Fi 连接。退出会断开连接，直到再次打开应用。";
-"Quit and Disconnect" = "退出并断开";

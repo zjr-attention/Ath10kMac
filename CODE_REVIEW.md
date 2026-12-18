@@ -1,9 +1,10 @@
 # Ath10kMac 代码审查报告
 
 - 审查日期：2026-12-15
+- 最近更新：2026-12-18（最新 App 交互、排版与测速审查见文末）
 - 审查范围：`src/`、`app/`、`scripts/`、`Makefile`、`templates/`、`.github/`、`.gitmodules`
 - 未审查（按要求跳过）：`firmware/`、`build/`；`src/kext/Ath10kPayload.hpp` 为 10.9 MB 生成数据，只审查其访问接口
-- 状态：**仅整理，未做任何修改**
+- 状态：已包含 2026-12-17 至 2026-12-18 的修复记录；文末为最新 App 交互、排版与网络测速审查结论
 
 严重度定义：严重＝可被远程/低权限利用并造成内核或凭据失守；高＝明确的权限或供应链缺口；中＝可利用或明显降低可靠性、需要修复；低＝健壮性/可维护性/合规隐患。
 
@@ -541,7 +542,7 @@ make kext                                                     # 自动用上覆�
 
 批次建议：
 
-- **真机验证**：在 QCA9377 机器上走一遍新 App 的“选择网络→勾选已保存密码→连接/切换→失败重试→退出确认”，并确认 Keychain 迁移日志。
+- **真机验证**：在 QCA9377 机器上走一遍“选择网络→输入密码→连接成功自动保存→点击已保存网络直连→初始化后自动连接首选网络→AP 踢线后自动切换最强其他已保存网络→失败重试→直接退出”，并确认 Keychain 迁移日志。
 - **C（协议能力）**：R25 PMF，单独测试周期。
 - **D（工程化）**：R44/R45/R46，建议与功能开发分开排期。
 
@@ -570,7 +571,9 @@ make kext                                                     # 自动用上覆�
 - 从 Keychain 读取时直接把 `CFData` 复制进 `NSMutableData` 后立即 `CFRelease`；`savePassword:` 改为接收 `NSData`，不再构造或持有 `NSString`。菜单栏、自动重连和切换连接都不再把明文写入输入框。
 - 说明：`NSSecureTextField` 和 Security.framework 内部仍需暂存用户输入/返回的 `CFData`，公开 API 无法清零它们内部拥有的存储；本改动保证 App 自己的跨流程副本不再以不可擦除的 `NSString`/`NSData` 常驻。
 
-### R20 → 已保存密码改显式选择
+### R20 → 已保存密码曾改为显式选择（后续已被自动保存/直连方案取代）
+
+> 说明：以下复选框行为仅代表该批次的实现；最终产品行为已由文末“Keychain 自动保存与已保存网络直连”批次取消。
 
 - 网络选择只调用 `hasSavedPasswordForSSID:`，查询带 `kSecMatchLimitOne` 但不请求 `kSecReturnData`，不会读出秘密。
 - 有保存密码时显示“Use saved password from Keychain / 使用 Keychain 中保存的密码”复选框，默认不勾选；输入框始终不预填。勾选后点击 Connect 才在内部取用，用户开始输入时自动取消勾选。
@@ -582,7 +585,9 @@ make kext                                                     # 自动用上覆�
 - 监管策略仍由驱动的 `Ath10kCountryCode` 决定，可通过 `scripts/configure-regulatory.py --country XX` 写入 `build/local/Info.plist`；默认 `00` 不启用特定国家规则。`Ath10kControl.hpp` 保留显式调用者传入 `data[0..1]` 的可选 ABI，但配套 App 不使用。
 - README 与 `Ath10kControl.hpp` / `Ath10kUserClient.cpp` 注释已同步。
 
-### R33 → 退出前确认
+### R33 → 退出前确认（后续已按产品要求移除）
+
+> 说明：以下确认框与该批次的退出文案后来被产品要求取消；最终行为为直接退出，见文末“App 交互、排版与测速审查收尾”。
 
 - 新增 `applicationShouldTerminate:`：没有活动会话时直接退出；`_session` 为真时弹出警告，默认按钮为“Quit and Disconnect / 退出并断开”，取消则返回 `NSTerminateCancel` 并保持连接。中英文文案已补齐。
 
@@ -592,7 +597,7 @@ make kext                                                     # 自动用上覆�
 - `tests/test_app_contract.py`：选择不读取/不回填秘密、显式复选框、连接时才取用、三类自动连接不走输入框、口令缓冲清理路径、退出确认及双语文案。
 - `tests/test_scan_coverage_contract.py`：App 不含 `NSLocale`/`fillScanCountry`，README 指向驱动监管配置。
 
-未完成项：尚未在真机 UI 上点验新复选框、连接中退出确认和 Keychain 迁移；这些步骤已列入真机验证清单。R19 的 data-protection Keychain 在 ad-hoc 签名下仍可能回退旧钥匙串，需以真机日志为准。
+未完成项（历史）：该批次当时尚未在真机 UI 上点验新复选框、连接中退出确认和 Keychain 迁移；其中密码复选框方案随后已由自动保存/直连批次取代，最新验证范围见文末。R19 的 data-protection Keychain 在 ad-hoc 签名下仍可能回退旧钥匙串，需以真机日志为准。
 
 ## 边界收敛批次（2026-12-18，版本 1.0.10）
 
@@ -626,3 +631,81 @@ make kext                                                     # 自动用上覆�
 - 测试：`test_app_ssid.mm` 校验新旧服务、二进制 SSID 服务、读取/迁移查询列表；`test_app_contract.py` 校验读取、保存清理、删除都使用统一查询集合；`test_version_sync.py` 校验 kext/App/脚本标识一致且构建产物不残留旧标识；`test_connection_config.py` / `test_regulatory_config.py` 校验旧本地覆盖层会迁移到新标识与当前版本。
 
 未完成项：新 bundle identifier 的 Keychain 迁移、data-protection 权限行为与 Launch at Login 重新注册仍需在真机上确认；旧服务只读迁移逻辑不能通过单元测试模拟真实 Keychain entitlement。
+
+---
+
+## Keychain 命名空间收紧与系统授权框修复（2026-12-18，仅 App，版本仍 1.0.10）
+
+### 命名空间
+- 删除 App 对上游 `br.com.jonasw8.Ath10kConnectivity` 的读取/迁移逻辑；`SSIDKeychainReadQueries` 只保留本仓库服务 `io.github.zjrfork.ath10kconnectivity` 的 data-protection 与文件型回退，`SSIDKeychainMigrationQueries` 只清理当前服务的文件型重复条目。
+- 旧的 3 条上游钥匙串条目仍在用户 Keychain 中，但 App 不再读写；升级后需要为每个已保存网络重新输入一次密码，之后保存时写入本仓库命名空间。
+
+### 授权框无法输入的原因
+真机日志（21:27:33）显示：
+- `securityd` 因 file-based 钥匙串条目 ACL 不匹配（ACL 内只有历史 ad-hoc 构建的 cdhash，不包含当前 App 签名）触发 `confirm-access-password`，由 `SecurityAgent` 弹出登录钥匙串密码确认框；
+- 读取发生在状态菜单项 action 内（菜单仍在 tracking），`SFAuthenticationWindow` 从非活动 App 置前，键盘焦点留在菜单/App；提示框显示约 24 秒后菜单关闭，随后 `keychain-read status=-128`（`CSSMERR_CSP_USER_CANCELED`），对应“弹框但无法键入”。
+
+### 修复
+- 状态菜单触发且可能访问钥匙串的动作（`selectNetworkFromMenu:`、`connectSavedNetwork:`、`forgetNetworkFromMenu:`）改为 `dispatch_async` 到主队列，等菜单关闭后再执行；`runAfterMenuTracking:` 先 `[NSApp activateIgnoringOtherApps:YES]`。
+- `connect:` 在读取已保存密码前也先激活 App。
+- 数据保护钥匙串在 ad-hoc 签名下写入仍会返回 `errSecMissingEntitlement`（-34018），因此继续保留当前服务文件型回退；每次重建 App 导致 cdhash 变化后，读取已有 file-based 条目仍可能要求一次登录钥匙串授权，但此时对话框应可获得键盘焦点。
+
+---
+
+## Bundle identifier 调整（2026-12-18，版本 1.0.11）
+
+- kext bundle id：`com.github.zjr-attention.Ath10kMac`（Info.plist 三处、`kmod_info.c`）。
+- App bundle id：`com.github.zjr-attention.Ath10kMacApp`（`scripts/build-connectivity.sh`）。
+- App Keychain 服务同步为新 App id：`com.github.zjr-attention.Ath10kMacApp` / `.BinarySSID`；不再读取 `br.com.jonasw8` 或上一版 `io.github.zjrfork` 的条目，升级后需重新输入一次密码。
+- `configure-open-network.py` / `configure-regulatory.py` 仍接受 `br.com.jonasw8.driver.ath10kmac` 与 `io.github.zjrfork.driver.ath10kmac` 作为旧本地覆盖层的迁移来源，并同步到当前模板标识与版本。
+- 版本推进到 1.0.11（模板 / `kmod_info.c` / UserClient / PCIDevice / 恢复测试同步）。
+- 测试：`test_version_sync` 校验新标识且产品文件中无上一版 fork 标识；`test_app_ssid` / `test_app_contract` 校验新 Keychain 服务；`test_connection_config` / `test_regulatory_config` 覆盖上一版 fork 标识的本地覆盖层迁移。
+
+---
+
+## Keychain 自动保存与已保存网络直连（2026-12-18，仅 App，版本仍 1.0.11）
+
+- 删除“Use saved password from Keychain / 使用 Keychain 中保存的密码”复选框，以及对应的内部选择状态；R20 的显式勾选 UI 由本节产品决定取代。
+- 每次 WPA2 连接前按“输入框中的新密码 → 待处理连接密码 → Keychain 已保存密码”的顺序取口令。用户输入始终优先，连接成功后写回并清理待处理缓冲区；没有输入时自动读取 Keychain，因此点击已保存网络即可直接连接。
+- `saveSuccessfulConnection` 不再依赖自动重连开关：链路成功后自动保存密码并更新已保存网络优先级。Keychain 保存失败时仍显示错误，不把未保存口令的网络加入快速连接列表。
+- 自动重连曾短暂改为独立的复选框；该复选框随后在下一节移除。密码自动保存、成功连接后更新 Keychain 以及已保存网络直连均不依赖该开关。
+- 自动读取的口令只在内部可擦除缓冲区中使用，不回填 `NSSecureTextField`；等待系统钥匙串授权前仍先激活 App，状态菜单触发的动作仍在菜单关闭后执行。
+- 测试：`test_app_contract.py` 覆盖旧复选框移除、输入优先、成功后自动保存已保存网络直连及双语文案；自动重连开关随后也在下一节移除，并由对应契约确认无残留；`app_localization` 校验新增/删除后的中英文键一致。
+
+---
+
+## App 交互、排版与测速审查收尾（2026-12-18，仅 App，版本仍 1.0.11）
+
+### 自动重连与首选网络
+
+- 删除“Reconnect automatically to saved networks / 自动重连已保存的网络”复选框、`rememberChanged:` 回调、`_remember` 状态及 `Ath10kRememberAndReconnect` 偏好；中英文对应旧文案同步删除。
+- 应用启动且驱动初始化完成后，首次扫描结果会触发 `connectPreferredSavedNetwork:`：按 `savedProfiles` 顺序选择首个当前可连接的已保存网络，因此“Make Preferred”置顶的首选网络优先；首选不在范围内、已被排除或不可用时继续尝试下一个可用网络。
+- 普通启动/重连路径仍使用 `connectPreferredSavedNetwork:` 的优先级选择，SNR 只写入 `auto-reconnect-start` 日志。AP 主动踢线（`wasAuthorized || apKick`）改走 `connectKickRecoveryNetwork:`：记录被踢 SSID 后调用 `connectSavedNetworkPreferringBestSignal:YES excludingSSID:...`，在其余可连接的已保存网络中选 SNR 最高者；若没有其他可用已保存网络，才回退重试被踢网络。缓存行优先，无候选时再等待新扫描结果复用同一策略。
+- 自动重连仅在 `_manualDisconnect == NO`、`_autoConnectAttempted == NO`、`!session` 且 `!disconnecting` 时触发，避免用户手动断线或已连接状态下的扫描把连接切走。
+- 手动切换后的 120 秒 `_switchPreferredSSID` 临时优先仍保留，但 `makePreferredNetwork:` 会同时清空它，确保用户新设置的首选立即生效。
+- 已保存网络在授权前因密码问题连接失败时，`failConnection:` 现在优先于自动重连回退处理：按失败 SSID/security 调用 `selectNetworkForSSID:` 选中对应条目，清空密码框，打开 Wi-Fi 设置窗口并聚焦密码输入；只有非提示类自动恢复失败才继续排除目标并尝试其余已保存网络。AP kick 或已授权后的断链仍走自动重连。
+- 状态文案区分“首选的已保存网络”“信号最好的已保存网络”或中性的“正在重新连接 %@…”；README 已同步说明初始化首选与 AP 踢线后的最强备选规则。
+
+### 窗口排版与文字样式
+
+- 删除“使用 Keychain 中保存的密码”复选框后，网络卡片从 201 pt 收缩；随后网络提示和“密码”标签由 10 pt 提高到正文 12 pt，并重新压缩卡片内的层级间距：标题到提示、下拉框到密码标签的空白明显收紧，提示→下拉框与密码标签→输入框的视觉间距统一，卡片最终高度为 158 pt，上下保留 14 pt 内边距，见 `app/Main.mm:2177`。
+- 卡片标题统一为 14 pt 加粗、20 pt 行高、顶部 14 pt 内边距；状态卡片高度由 100 pt 调整为 116 pt，状态说明保持双行空间。
+- 新增 `LineHeightTextField` 与 `kTextLineHeightScale = 1.4`，以 `ceil(font.pointSize × 1.4)` 统一行高，并在 `stringValue`/`attributedStringValue` 更新后重新应用段落样式。标题 22 pt → 31 pt，副标题/状态说明/页脚 12 pt → 17 pt，网络提示/密码标签 12 pt → 17 pt，卡片标题 14 pt → 20 pt。
+- `TextHeight` 使用相同归一化行高测量多行标题、副标题与页脚，布局高度与实际渲染一致；`LineHeightTextField` 同时覆盖动态更新的状态文本。
+- 窗口顶部内容留白由 14 pt 收紧至 8 pt（`kWindowTopInset`）。网络提示、“密码”标签和状态说明统一使用 `NSColor.secondaryLabelColor`，修复此前“密码”标签使用默认前景色造成的颜色不一致。
+
+### 回归验证
+
+- `tests/test_app_contract.py` 新增/更新：初始化自动连接首选网络、AP 踢线排除原网络并选择最强其他已保存网络、无其他候选时回退原网络、无 `_remember` 状态、按优先级选择及回退、Make Preferred 清除临时切换优先、已保存网络密码失败优先弹窗并选中对应条目、卡片高度与控件坐标、标题统一、行高归一化、次要文字颜色、顶部留白、双语文案及旧文案删除。
+- 退出行为：按最新产品要求删除 `applicationShouldTerminate:` 确认框及“Disconnect Wi-Fi and quit?” / “Quit and Disconnect”等中英文文案；退出时不再弹确认框，由 `applicationWillTerminate:` 直接清理口令、计时器和驱动连接。`test_quit_is_immediate_without_confirmation` 固定该行为。
+- `tests/test_app_wire.cpp` 覆盖 Info[112..119] 实时 RX 计数器的长度、版本与高低 32 位解析；`tests/test_recovery.cpp` 覆盖驱动输出长度 120 与 64 位累计字节编码。
+- 最近一次本地验证：`python3 -m unittest discover -s tests -p 'test_*.py' -q` 共 123 项通过；`make kext` 构建及符号检查通过；`scripts/build-connectivity.sh` 构建成功。
+- 尚未在真实 QCA9377 网卡上完成新版 UI 的最终目视点验和真实 Wi-Fi 首选自动连接验证。
+
+### 网络测速精度修复
+
+- 根因：此前 App 通过注册表属性 `Ath10kDataRxBytes` 测速，而该属性只在 `publishConnection()` 维护周期发布，通常约 1 秒一次；App 又约每 1 秒独立采样，二者相位不一致时会读到未更新或跨两次更新的快照，造成瞬时偏低/归零或约翻倍的假波动。
+- 修复：`AthControl::Info` 扩展 `data[112..119]`，由 `fillControlInfo()` 输出 `_connection.rxBytes` 的实时 64 位小端累计值，并将 Info 有效长度从 112 增至 120；`AthApp::deliveredRxBytes()` 负责严格边界/版本解析，`sampleTrafficRateForStatus:` 优先使用 Info 实时值，注销表属性仅在旧 kext 不支持扩展时作为兼容回退。
+- 采样时间改为读取完成后获取，`TrafficRate::sample()` 用实际间隔计算，沿用计数器回退/驱动代次/链路断开/超过 5 秒间隔保护；算法见 `app/Ath10kTrafficRate.hpp:13`，采样见 `app/Main.mm:1657`。
+- 计数口径仍是成功交给网络接口的以太网帧字节数（含 14 字节以太网头，不含 Wi-Fi 帧头/PHY/FCS/重传/管理帧），属于下载 goodput 而非空口协商速率；界面使用十进制字节/秒（K/s=1000 B/s，M/s=1000000 B/s），与 Mbps 比较需除以 8。
+- 本轮按产品要求不处理签名/公证/Keychain entitlement 权限问题；仍待真机确认最新版 App 与 kext 的联调。

@@ -7,6 +7,7 @@
 // Never interpret the end of an RSN IE or SNR as BSS flags.
 namespace AthApp {
 inline uint32_t readLE32(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); }
+inline uint64_t readLE64(const uint8_t* p) { return uint64_t(readLE32(p)) | (uint64_t(readLE32(p + 4)) << 32); }
 struct BSSView {
     uint16_t rsnLength = 0;
     uint32_t snr = 0, flags = 0;
@@ -59,6 +60,12 @@ inline bool scanFailed(const AthControl::Response& info) {
 // A cancelled terminal scan may be transport-successful but has partial BSS data.
 inline bool scanCancelled(const AthControl::Response& info) {
     return info.version == AthControl::version && info.length >= 112 && info.length <= sizeof(info.data) && (readLE32(info.data + 108) & 5u) == 5u;
+}
+inline bool deliveredRxBytes(const AthControl::Response& info, uint64_t& bytes) {
+    if (info.version != AthControl::version || info.length < 120 || info.length > sizeof(info.data))
+	return false;
+    bytes = readLE64(info.data + 112);
+    return true;
 }
 inline bool channelSupported(uint8_t channel, bool dfs) { return dfs || !(channel >= 52 && channel <= 144); }
 } // namespace AthApp

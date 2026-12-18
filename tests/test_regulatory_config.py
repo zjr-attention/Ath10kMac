@@ -29,6 +29,23 @@ class RegulatoryConfigTests(unittest.TestCase):
                 self.assertEqual(personality["CFBundleIdentifier"], template["CFBundleIdentifier"])
                 self.assertEqual(personality["Ath10kCountryCode"], "BR")
 
+    def test_previous_fork_overlay_migrates_to_current_identity(self):
+        template = plistlib.loads((root / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "Info.plist"
+            old = plistlib.loads((root / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+            old["CFBundleIdentifier"] = "io.github.zjrfork.driver.ath10kmac"
+            old["CFBundleShortVersionString"] = old["CFBundleVersion"] = old["OSBundleCompatibleVersion"] = "1.0.10"
+            for personality in old["IOKitPersonalities"].values():
+                personality["CFBundleIdentifier"] = "io.github.zjrfork.driver.ath10kmac"
+            p.write_bytes(plistlib.dumps(old))
+            config.configure(p, "BR", True, 7)
+            migrated = plistlib.loads(p.read_bytes())
+            self.assertEqual(migrated["CFBundleIdentifier"], template["CFBundleIdentifier"])
+            self.assertEqual(migrated["CFBundleVersion"], template["CFBundleVersion"])
+            for personality in migrated["IOKitPersonalities"].values():
+                self.assertEqual(personality["CFBundleIdentifier"], template["CFBundleIdentifier"])
+
     def test_both_boards_and_atomic_invalid_input(self):
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp) / "Info.plist"

@@ -37,7 +37,7 @@ def configure(path, country="00", indoor=False, power=10, station_dfs=True, beac
     path = Path(path)
     obj = plistlib.loads(path.read_bytes())
     template = plistlib.loads((Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
-    if obj.get("CFBundleIdentifier") not in {template["CFBundleIdentifier"], "br.com.jonasw8.driver.ath10kmac"}:
+    if obj.get("CFBundleIdentifier") not in {template["CFBundleIdentifier"], "br.com.jonasw8.driver.ath10kmac", "io.github.zjrfork.driver.ath10kmac"}:
         raise ValueError("Info.plist não pertence ao Ath10kMac.")
     # R43: upgrade an existing build/local overlay instead of rejecting or
     # packaging the old upstream identifier/version.

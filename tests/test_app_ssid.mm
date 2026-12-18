@@ -43,27 +43,20 @@ int main() {
 						 nil, nil);
 	assert(SSIDProfileSecurity(invalid, normal) == 0 && SSIDProfileSecurity(invalid, binary) == 0);
 	NSDictionary *current = SSIDKeychainQuery(normal), *raw = SSIDKeychainQuery(binary), *text = SSIDKeychainQuery(SSIDFromProfile(@"ff0080"));
-	NSDictionary *legacyQuery = SSIDLegacyKeychainQuery(normal), *previous = SSIDPreviousKeychainQuery(normal);
-	assert([current[(__bridge id)kSecAttrService] isEqual:@"io.github.zjrfork.ath10kconnectivity"]);
+	assert([current[(__bridge id)kSecAttrService] isEqual:@"com.github.zjr-attention.Ath10kMacApp"]);
 	assert([current[(__bridge id)kSecAttrAccount] isEqual:@"Test network"]);
 	assert([raw[(__bridge id)kSecAttrAccount] isEqual:@"ff0080"]);
-	assert([raw[(__bridge id)kSecAttrService] isEqual:@"io.github.zjrfork.ath10kconnectivity.BinarySSID"]);
+	assert([raw[(__bridge id)kSecAttrService] isEqual:@"com.github.zjr-attention.Ath10kMacApp.BinarySSID"]);
 	assert(![raw isEqualToDictionary:text]);
-	// R43: 新写入目标是新服务的数据保护钥匙串；上一版 data-protection 与旧文件型
-	// 条目都继续可读，并在下一次成功保存后迁移清理。
+	// 只使用本仓库的服务名：不再读取上游 br.com.jonasw8.* 条目。
 	assert([current[(__bridge id)kSecUseDataProtectionKeychain] isEqual:@YES]);
-	assert([previous[(__bridge id)kSecUseDataProtectionKeychain] isEqual:@YES]);
-	assert([previous[(__bridge id)kSecAttrService] isEqual:@"br.com.jonasw8.Ath10kConnectivity"]);
-	assert(legacyQuery[(__bridge id)kSecUseDataProtectionKeychain] == nil);
-	assert([legacyQuery[(__bridge id)kSecAttrService] isEqual:@"br.com.jonasw8.Ath10kConnectivity"]);
-	assert([current[(__bridge id)kSecAttrAccount] isEqual:legacyQuery[(__bridge id)kSecAttrAccount]]);
 	NSDictionary* fallback = SSIDKeychainFallbackQuery(normal);
 	assert(fallback[(__bridge id)kSecUseDataProtectionKeychain] == nil);
-	assert([fallback[(__bridge id)kSecAttrService] isEqual:@"io.github.zjrfork.ath10kconnectivity"]);
+	assert([fallback[(__bridge id)kSecAttrService] isEqual:@"com.github.zjr-attention.Ath10kMacApp"]);
 	NSArray* reads = SSIDKeychainReadQueries(normal);
-	assert(reads.count == 4 && [reads[0] isEqualToDictionary:current] && [reads[1] isEqualToDictionary:previous] && [reads[2] isEqualToDictionary:fallback] && [reads[3] isEqualToDictionary:legacyQuery]);
+	assert(reads.count == 2 && [reads[0] isEqualToDictionary:current] && [reads[1] isEqualToDictionary:fallback]);
 	NSArray* migrations = SSIDKeychainMigrationQueries(normal);
-	assert(migrations.count == 3 && [migrations[0] isEqualToDictionary:previous] && [migrations[1] isEqualToDictionary:fallback] && [migrations[2] isEqualToDictionary:legacyQuery]);
+	assert(migrations.count == 1 && [migrations[0] isEqualToDictionary:fallback]);
 	assert(SSIDDeletionSucceeded(errSecSuccess) && SSIDDeletionSucceeded(errSecItemNotFound));
 	assert(!SSIDDeletionSucceeded(errSecAuthFailed) && !SSIDDeletionSucceeded(errSecInteractionNotAllowed));
 	NSMutableData* password = AthAppPasswordDataFromString(@"päss1234");

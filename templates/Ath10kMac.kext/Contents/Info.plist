@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Ath10kMac</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.zjrfork.driver.ath10kmac</string>
+	<string>com.github.zjr-attention.Ath10kMac</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -15,11 +15,11 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.10</string>
+	<string>1.0.11</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.10</string>
+	<string>1.0.11</string>
 	<key>OSBundleCompatibleVersion</key>
-	<string>1.0.10</string>
+	<string>1.0.11</string>
 	<key>OSBundleRequired</key>
 	<string>Network-Root</string>
 	<key>OSBundleLibraries</key>
@@ -42,7 +42,7 @@
 		<key>QCA6174</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
-			<string>io.github.zjrfork.driver.ath10kmac</string>
+			<string>com.github.zjr-attention.Ath10kMac</string>
 			<key>IOClass</key>
 			<string>Ath10kPCIDevice</string>
 			<key>IOPCIMatch</key>
@@ -67,7 +67,7 @@
 		<key>QCA9377</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
-			<string>io.github.zjrfork.driver.ath10kmac</string>
+			<string>com.github.zjr-attention.Ath10kMac</string>
 			<key>IOClass</key>
 			<string>Ath10kPCIDevice</string>
 			<key>IOPCIMatch</key>

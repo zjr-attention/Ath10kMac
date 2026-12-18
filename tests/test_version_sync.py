@@ -49,8 +49,8 @@ class VersionSyncTests(unittest.TestCase):
         self.assertNotRegex(script, r"CFBundle(?:ShortVersionString|Version)</key><string>\d+\.\d+\.\d+")
 
     def test_fork_bundle_identifiers_are_distinct_and_consistent(self):
-        kext_id = "io.github.zjrfork.driver.ath10kmac"
-        app_id = "io.github.zjrfork.ath10kconnectivity"
+        kext_id = "com.github.zjr-attention.Ath10kMac"
+        app_id = "com.github.zjr-attention.Ath10kMacApp"
         self.assertEqual(self.info["CFBundleIdentifier"], kext_id)
         for personality in self.info["IOKitPersonalities"].values():
             self.assertEqual(personality["CFBundleIdentifier"], kext_id)
@@ -63,6 +63,11 @@ class VersionSyncTests(unittest.TestCase):
         self.assertNotIn("br.com.jonasw8", INFO.read_text(encoding="utf-8"))
         self.assertNotIn("br.com.jonasw8", KMOD.read_text(encoding="utf-8"))
         self.assertNotIn("br.com.jonasw8", APP_BUILD.read_text(encoding="utf-8"))
+        # App 只使用本仓库的 Keychain 命名空间。
+        self.assertNotIn("br.com.jonasw8", (ROOT / "app/Ath10kSSID.h").read_text(encoding="utf-8"))
+        # 上一版 fork 的标识不应再出现在产品身份与 Keychain 命名空间中。
+        for path in (INFO, KMOD, APP_BUILD, ROOT / "app/Ath10kSSID.h"):
+            self.assertNotIn("io.github.zjrfork", path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
