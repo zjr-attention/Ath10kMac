@@ -221,6 +221,7 @@
 "invalid-bssid" = "Invalid BSSID.";
 "management-tx-failed" = "Management frame transmission failed.";
 "ap-probe-timeout" = "Access point probe timed out.";
+"handshake-rejected" = "The access point rejected the WPA2 four-way handshake; check the saved password.";
 "wpa2-handshake-timeout" = "WPA2 handshake timed out.";
 "management-response-timeout" = "Management frame response timed out.";
 "ap-power-constraint-forbids-tx" = "Access point power constraint forbids transmission.";

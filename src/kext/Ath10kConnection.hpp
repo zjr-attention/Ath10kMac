@@ -305,12 +305,13 @@ struct ConnectionState {
     UInt8 eapolFrames[4][512] {};
     UInt32 eapolRead = 0, eapolWrite = 0, eapolCount = 0;
     bool lastTxEAPOL = false, eapolTxFailed = false;
-    // EAPOL-Key 重放与类型跟踪（只有协议元数据，不含密钥材料）。内核侧用它
-    // 丢弃回退的旧握手、拒绝非 RSN 描述符，并把 Authorize 绑定到刚发出的 M4。
-    UInt64 eapolRxReplay = 0, eapolM3Replay = 0, eapolTxReplay = 0;
+    // EAPOL-Key 元数据。RX 侧只记录最近交付给受信任 Supplicant 的 M3 候选；
+    // 只有 InstallKeys/RekeyPair（即 Supplicant 完成 MIC 验证后）才能提交为可信 M3。
+    // 未认证帧绝不能推进可信 Replay Counter 或参与端口授权。
+    UInt64 eapolDeliveredM3Replay = 0, eapolM3Replay = 0, eapolTxReplay = 0;
     UInt16 eapolTxKeyInfo = 0;
-    bool eapolM3Accepted = false;
-    UInt32 eapolReplayDrops = 0, eapolTypeDrops = 0;
+    bool eapolDeliveredM3 = false, eapolM3Verified = false;
+    UInt32 eapolTypeDrops = 0;
     RegulatoryPolicy regulatory {};
     WMIBSS ap {};
     UInt8 local[6] {}, ssid[32] {}, bssid[6] {}, ssidLength = 0;
@@ -409,9 +410,9 @@ inline void wipeConnectionSecrets(ConnectionState &s)
         installed = false;
     s.eapolRead = s.eapolWrite = s.eapolCount = 0;
     // 下一次关联必须重新建立 EAPOL-Key 重放基准，不能沿用上一条链路的计数。
-    s.eapolRxReplay = s.eapolM3Replay = s.eapolTxReplay = 0;
+    s.eapolDeliveredM3Replay = s.eapolM3Replay = s.eapolTxReplay = 0;
     s.eapolTxKeyInfo = 0;
-    s.eapolM3Accepted = false;
+    s.eapolDeliveredM3 = s.eapolM3Verified = false;
     s.txTransientRetries = 0;
     s.rekeyKind = 0;
     s.securityPhase = 0;

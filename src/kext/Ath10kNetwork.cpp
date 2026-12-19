@@ -711,9 +711,9 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                 continue;
             }
-            // 内核侧只校验 EAPOL-Key 的形状与重放单调性（不含密钥材料）：
-            // 非 RSN 描述符或重放计数回退的握手帧一律不进队列，避免旧的
-            // 未认证 M1/M3 反复驱动用户态进入候选重密钥状态。
+            // 内核只检查 EAPOL-Key 的结构和 RSN 描述符。Replay Counter、M3
+            // 和 MIC 的可信性由 Supplicant 判定；在 MIC 验证前，绝不推进任何
+            // 可信重放状态，也不设置可用于 Authorize 的 M3 标记。
             UInt16 keyInfo = 0;
             UInt64 replay = 0;
             if (!Ath10k::eapolKeyHeader(frame, length, keyInfo, replay)) {
@@ -722,20 +722,6 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                                        length, keyInfo, s.eapolTypeDrops);
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                 continue;
-            }
-            if (replay < s.eapolRxReplay) {
-                if (++s.eapolReplayDrops == 1)
-                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-replay-drop replay=%llu accepted=%llu dropped=%u",
-                                       static_cast<unsigned long long>(replay),
-                                       static_cast<unsigned long long>(s.eapolRxReplay), s.eapolReplayDrops);
-                Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
-                continue;
-            }
-            s.eapolRxReplay = replay;
-            if (keyInfo == 0x13ca) {
-                // Message 3：记录重放计数，Authorize 必须与这轮 M4 对应。
-                s.eapolM3Replay = replay;
-                s.eapolM3Accepted = true;
             }
             bcopy(frame, s.eapolFrames[s.eapolWrite], length);
             s.eapolLength[s.eapolWrite] = static_cast<UInt16>(length);

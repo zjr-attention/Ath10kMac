@@ -458,10 +458,10 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         // A new association starts a new EAPOL-Key sequence: reset the replay
         // baseline and the M3/M4 binding so an earlier handshake can never
         // authorize this one.
-        s.eapolRxReplay = s.eapolM3Replay = s.eapolTxReplay = 0;
+        s.eapolDeliveredM3Replay = s.eapolM3Replay = s.eapolTxReplay = 0;
         s.eapolTxKeyInfo = 0;
-        s.eapolM3Accepted = false;
-        s.eapolReplayDrops = s.eapolTypeDrops = 0;
+        s.eapolDeliveredM3 = s.eapolM3Verified = false;
+        s.eapolTypeDrops = 0;
         bcopy(self->_wmiInit.mac, s.local, 6);
         self->_controlOwner = static_cast<IOUserClient *>(who);
         s.error = "none";
@@ -512,10 +512,24 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
     if (!s.secure || s.stage != Ath10k::LinkStage::Connected)
         return reject(kIOReturnNotReady, "secure-link-required");
     if (r.operation == ReceiveEAPOL) {
+        // A delivery token is valid only until the next receive poll or its
+        // immediate key-commit operation. An empty poll also expires it, so an
+        // ignored/bad-MIC M3 cannot remain eligible for a later InstallKeys.
+        s.eapolDeliveredM3 = false;
+        s.eapolDeliveredM3Replay = 0;
         if (!s.eapolCount)
             return kIOReturnNotReady;
         o.length = s.eapolLength[s.eapolRead];
         bcopy(s.eapolFrames[s.eapolRead], o.data, o.length);
+        // This is only a delivery token, not an authentication decision. It is
+        // consumed by InstallKeys/RekeyPair after the trusted Supplicant has
+        // successfully verified the MIC for this exact delivered M3.
+        UInt16 keyInfo = 0;
+        UInt64 replay = 0;
+        if (Ath10k::eapolKeyHeader(o.data, o.length, keyInfo, replay) && keyInfo == 0x13ca) {
+            s.eapolDeliveredM3 = true;
+            s.eapolDeliveredM3Replay = replay;
+        }
         AthSecurity::wipe(s.eapolFrames[s.eapolRead], 512);
         s.eapolRead = (s.eapolRead + 1) % 4;
         --s.eapolCount;
@@ -566,6 +580,8 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
                 return kIOReturnBadArgument;
         if (sameGroup && (!pair || r.data[49] != s.groupIndex))
             return kIOReturnBadArgument;
+        if (pair && (!s.eapolDeliveredM3 || s.eapolDeliveredM3Replay <= s.eapolM3Replay))
+            return reject(kIOReturnNotReady, "pair-rekey-m3-unverified");
         // 只有 RekeyPair 携带新的成对密钥；组重密钥不重装成对密钥，载荷里的
         // TK 字段（ABI 上保留）不得写进 s.temporalKey，否则一旦阶段机调整就会
         // 把全 0 的单播密钥装进固件。
@@ -584,6 +600,13 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         s.submitted = false;
         s.authorizeRequested = false;
         s.securityAck = false;
+        if (pair) {
+            // RekeyPair is issued only after Supplicant MIC-verifies this M3.
+            s.eapolM3Replay = s.eapolDeliveredM3Replay;
+            s.eapolM3Verified = true;
+            s.eapolDeliveredM3 = false;
+            s.eapolDeliveredM3Replay = 0;
+        }
         uint64_t t = 0, n = 0;
         clock_get_uptime(&t);
         absolutetime_to_nanoseconds(t, &n);
@@ -593,6 +616,8 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
     if (r.operation == InstallKeys) {
         if (r.length != 56 || r.data[48] != s.groupCipher || r.data[49] < 1 || r.data[49] > 3 || s.securityPhase || s.portAuthorized)
             return reject(kIOReturnBadArgument, "install-argument");
+        if (!s.eapolDeliveredM3)
+            return reject(kIOReturnNotReady, "install-m3-unverified");
         if (s.groupCipher == AthSecurity::cipherCCMP)
             for (unsigned i = 16; i < 32; ++i)
                 if (r.data[16 + i])
@@ -608,15 +633,21 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             v = pn;
         s.securityPhase = 1;
         s.submitted = false;
+        // InstallKeys is the trusted Supplicant's post-MIC-verification commit.
+        // Only now may this M3 replay value be used for the M4 authorization check.
+        s.eapolM3Replay = s.eapolDeliveredM3Replay;
+        s.eapolM3Verified = true;
+        s.eapolDeliveredM3 = false;
+        s.eapolDeliveredM3Replay = 0;
         return kIOReturnSuccess;
     }
     if (r.operation == Authorize) {
         if (s.securityPhase != 3 || !s.lastTxEAPOL || s.txOwned || !s.txComplete || s.txStatus || s.eapolTxFailed)
             return reject(kIOReturnNotReady, "authorize-precondition");
-        // 把端口授权绑定到这一轮握手：必须先在内核侧收到 M3，且刚刚发出的
-        // 必须是同一重放计数、带 MIC 的 EAPOL-Key（M4）。虽然 MIC 本身只在
-        // 用户态可验证，这仍能拒绝跳过握手、乱序或复用旧报文才授权的情形。
-        if (!s.eapolM3Accepted || !(s.eapolTxKeyInfo & 0x0100) || s.eapolTxReplay != s.eapolM3Replay)
+        // Authorize requires an M3 that the trusted Supplicant has MIC-verified
+        // and committed through InstallKeys, followed by an actual M4 (not M2 or
+        // a group-key ACK) carrying the exact same replay counter.
+        if (!s.eapolM3Verified || s.eapolTxKeyInfo != 0x030a || s.eapolTxReplay != s.eapolM3Replay)
             return reject(kIOReturnNotReady, "authorize-handshake-binding");
         s.authorizeRequested = true;
         return kIOReturnSuccess;

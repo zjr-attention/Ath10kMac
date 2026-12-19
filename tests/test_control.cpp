@@ -210,7 +210,13 @@ static void extensionTests()
     s.groupIndex = 1;
     assert(call(RekeyGroup) == kIOReturnBadArgument);
     memset(r.data, 0x26, 16);
+    assert(call(RekeyPair) == kIOReturnNotReady); // PairKeys without delivered M3 is rejected.
+    s.eapolDeliveredM3 = true;
+    s.eapolDeliveredM3Replay = s.eapolM3Replay; // authenticated replay must strictly advance
+    assert(call(RekeyPair) == kIOReturnNotReady);
+    s.eapolDeliveredM3Replay = 19;
     assert(call(RekeyPair) == 0 && s.rekeyKind == 2 && s.rekeySkipGroup && s.securityPhase == 1);
+    assert(s.eapolM3Verified && s.eapolM3Replay == 19 && !s.eapolDeliveredM3);
     r.length = 0;
     assert(call(Cancel) == 0 && s.cancelRequested && d._wmiLive.active);
 }
@@ -337,6 +343,7 @@ int main()
     s.eapolLength[0] = 20;
     s.eapolFrames[0][0] = 42;
     assert(call(ReceiveEAPOL) == 0 && o.length == 20 && o.data[0] == 42 && s.eapolFrames[0][0] == 0);
+    assert(!s.eapolDeliveredM3 && !s.eapolM3Verified);
     r.length = 55;
     assert(call(InstallKeys) == kIOReturnBadArgument);
     r.length = 56;
@@ -348,7 +355,33 @@ int main()
     assert(call(InstallKeys) == kIOReturnBadArgument);
     r.data[49] = 1;
     r.data[50] = 9;
+    assert(call(InstallKeys) == kIOReturnNotReady); // no MIC-verified M3 delivery
+
+    // A structurally valid M3 is only a delivery candidate, not trusted state.
+    auto queueKey = [&](UInt16 keyInfo, UInt64 replay) {
+        s.eapolWrite = s.eapolRead;
+        UInt8 *f = s.eapolFrames[s.eapolWrite];
+        memset(f, 0, 113);
+        memcpy(f, s.bssid, 6);
+        memcpy(f + 6, s.local, 6);
+        f[12] = 0x88; f[13] = 0x8e;
+        f[14] = 2; f[15] = 3; f[16] = 0; f[17] = 95; f[18] = 2;
+        f[19] = static_cast<UInt8>(keyInfo >> 8); f[20] = static_cast<UInt8>(keyInfo);
+        for (unsigned i = 0; i < 8; ++i) f[23 + i] = static_cast<UInt8>(replay >> (56 - i * 8));
+        s.eapolLength[s.eapolWrite] = 113;
+        s.eapolWrite = (s.eapolWrite + 1) % 4;
+        ++s.eapolCount;
+    };
+    queueKey(0x13ca, 6);
+    r.length = 0;
+    assert(call(ReceiveEAPOL) == 0 && s.eapolDeliveredM3 && s.eapolDeliveredM3Replay == 6);
+    assert(call(ReceiveEAPOL) == kIOReturnNotReady && !s.eapolDeliveredM3); // empty poll expires token
+    queueKey(0x13ca, 7);
+    assert(call(ReceiveEAPOL) == 0 && s.eapolDeliveredM3 && s.eapolDeliveredM3Replay == 7);
+    assert(!s.eapolM3Verified && s.eapolM3Replay == 0);
+    r.length = 56;
     assert(call(InstallKeys) == 0 && s.securityPhase == 1 && s.groupPN[0] == 9);
+    assert(s.eapolM3Verified && s.eapolM3Replay == 7 && !s.eapolDeliveredM3);
     assert(call(InstallKeys) == kIOReturnBadArgument);
     r.length = 0;
     assert(call(Authorize) == kIOReturnNotReady);
@@ -361,10 +394,9 @@ int main()
     s.txStatus = 1;
     assert(call(Authorize) == kIOReturnNotReady);
     s.txStatus = 0;
-    // 没有内核侧记录到的 M3 时不允许授权。
+    s.eapolTxKeyInfo = 0x010a; // M2 has MIC but is not M4.
+    s.eapolTxReplay = 7;
     assert(call(Authorize) == kIOReturnNotReady);
-    s.eapolM3Accepted = true;
-    s.eapolM3Replay = 7;
     s.eapolTxKeyInfo = 0x030a;
     s.eapolTxReplay = 6;
     assert(call(Authorize) == kIOReturnNotReady);

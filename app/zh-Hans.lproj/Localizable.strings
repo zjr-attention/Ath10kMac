@@ -221,6 +221,7 @@
 "invalid-bssid" = "BSSID 无效。";
 "management-tx-failed" = "管理帧发送失败。";
 "ap-probe-timeout" = "接入点探测超时。";
+"handshake-rejected" = "接入点拒绝了 WPA2 四次握手，请检查已保存的密码。";
 "wpa2-handshake-timeout" = "WPA2 握手超时。";
 "management-response-timeout" = "管理帧响应超时。";
 "ap-power-constraint-forbids-tx" = "接入点功率限制禁止发送。";

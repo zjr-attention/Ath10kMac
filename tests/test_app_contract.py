@@ -21,6 +21,18 @@ class AppContract(unittest.TestCase):
         self.assertIn("networkDisplayName:", menu)
         self.assertIn("networkDisplayName:", load)
 
+    def test_saved_password_prompt_requires_explicit_initial_mic_failure(self):
+        helper = APP.split("staticBOOLIsCredentialFailureMessage(NSString*message){", 1)[1].split(
+            "staticNSString*constkShowTrafficRate", 1
+        )[0]
+        self.assertIn('isEqualToString:L(@"handshake-rejected")', helper)
+        self.assertIn('isEqualToString:L(@"InvalidMIC:checkthenetworkpassword.")', helper)
+        failure = APP.split("-(void)failConnection:(NSString*)message", 1)[1].split(
+            "-(void)controlTextDidChange:", 1
+        )[0]
+        self.assertIn("IsCredentialFailureMessage(message)", failure)
+        self.assertNotIn("!wasAuthorized&&!apKick&&ssid.length", failure)
+
     def test_menu_row_click_survives_auto_scan_row_refresh(self):
         # Real-machine finding: the menu-open auto scan can finish while
         # the status menu is still tracked; loadNetworks replaces the row
@@ -232,7 +244,7 @@ class AppContract(unittest.TestCase):
         # silently falling through to another saved network.
         failConn = APP.split("-(void)failConnection:(NSString*)message", 1)[1].split("-(NSData*)ssidForRow:", 1)[0]
         self.assertIn(
-            "BOOLprompt=!wasAuthorized&&!apKick&&ssid.length&&[selfhasSavedPasswordForSSID:ssid]&&[selfselectNetworkForSSID:ssidsecurity:security];",
+            "BOOLprompt=!wasAuthorized&&!apKick&&IsCredentialFailureMessage(message)&&ssid.length&&[selfhasSavedPasswordForSSID:ssid]&&[selfselectNetworkForSSID:ssidsecurity:security];",
             failConn,
         )
         self.assertLess(failConn.index("if(prompt){"), failConn.index("if(fromRecovery&&ssid.length){"))
@@ -431,7 +443,7 @@ class AppContract(unittest.TestCase):
         # afterwards is the AP dropping the client, so no re-entry prompt.
         self.assertIn("BOOLwasAuthorized=_authorized;", body)
         self.assertLess(body.index("BOOLwasAuthorized=_authorized;"), body.index("[selffail:message];"))
-        self.assertIn("prompt=!wasAuthorized&&!apKick&&ssid.length&&", body)
+        self.assertIn("prompt=!wasAuthorized&&!apKick&&IsCredentialFailureMessage(message)&&ssid.length&&", body)
         # Connection-domain failures must not park the UI in the terminal failed
         # state (empty list, disabled switch) when the driver is healthy.
         self.assertIn("_failed=NO;", body)

@@ -40,6 +40,16 @@ class MakefileDependencyTests(unittest.TestCase):
         self.assertIn('-I"$(BUILD_DIR)"', text)
         self.assertIn('-I"$(PROJ_ROOT)/src/kext"', text)
 
+    def test_host_runner_generates_payload_before_all_dependent_compiles(self):
+        # The host suite includes test_board_flow.cpp through several WMI and
+        # regulatory translation units. The generated header must exist first,
+        # and every such compile must search build/ regardless of include path.
+        runner = (ROOT / "scripts/run-tests.sh").read_text(encoding="utf-8")
+        prepare = runner.index("python3 scripts/prepare-firmware.py")
+        dependent_loop = runner.index("for target in runtime_irq")
+        self.assertLess(prepare, dependent_loop)
+        self.assertIn('-I"$PWD/build" -Isrc/kext', runner)
+
     def test_firmware_generator_writes_atomically(self):
         # R37: 固定 .tmp 名在并发/中断下会留下半写文件；必须用唯一临时文件。
         text = (ROOT / "scripts/prepare-firmware.py").read_text(encoding="utf-8")

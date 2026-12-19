@@ -45,6 +45,19 @@ static BOOL IsAPKickError(const char* error) {
 			return YES;
 	return NO;
 }
+// Only an explicit supplicant diagnosis that the initial M2 MIC is invalid
+// is strong enough to ask the user to replace a saved credential. A timeout,
+// AP rejection, transport failure, or later MIC/rekey error is not proof that
+// the PSK is wrong and must not trigger a misleading password prompt.
+static BOOL IsCredentialFailureMessage(NSString* message) {
+	if (!message.length)
+		return NO;
+	// Reason 15 is the driver's explicit four-way-handshake rejection
+	// fingerprint. Other deauth reasons and generic handshake timeouts are
+	// deliberately not treated as evidence of a bad PSK.
+	return [message isEqualToString:L(@"handshake-rejected")] ||
+		[message isEqualToString:L(@"Invalid MIC: check the network password.")];
+}
 static NSString* const kShowTrafficRate = @"Ath10kShowTrafficRate";
 static BOOL ReadRegistryBoolean(io_service_t service, CFStringRef key, BOOL* value) {
 	CFTypeRef raw = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
@@ -807,7 +820,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	// resume reading a healthy Status immediately.
 	_failed = NO;
 	[self rebuildStatusMenu];
-	BOOL prompt = !wasAuthorized && !apKick && ssid.length && [self hasSavedPasswordForSSID:ssid] && [self selectNetworkForSSID:ssid security:security];
+	BOOL prompt = !wasAuthorized && !apKick && IsCredentialFailureMessage(message) && ssid.length && [self hasSavedPasswordForSSID:ssid] && [self selectNetworkForSSID:ssid security:security];
 	NSLog(@"Ath10kConnectivity: [connection] connect-failed prompt=%d authorized=%d ap-kick=%d", prompt ? 1 : 0, wasAuthorized ? 1 : 0, apKick ? 1 : 0);
 	// The AP dropped the session before or after authorization. Prefer the
 	// strongest other saved network and retry the kicked one only when no

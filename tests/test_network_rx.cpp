@@ -106,8 +106,8 @@ static void descriptor(UInt8 *d, const ConnectionState &s, UInt16 seq, UInt64 pn
     d[312] = 8;
     d[314] = 0x45;
 }
-// 构造形状合法的明文 EAPOL-Key（默认 M1）。内核侧现在会校验 RSN 描述符、
-// 大端 802.1X 长度与重放计数，测试不能只写 0x88/0x8e 两个字节。
+// 构造形状合法的明文 EAPOL-Key（默认 M1）。内核只校验 RSN 描述符和
+// 大端 802.1X 长度；Replay Counter 的可信性必须留给 MIC 验证后的 Supplicant。
 static void eapolDescriptor(UInt8 *d, const ConnectionState &s, UInt16 seq, UInt64 pn, UInt16 keyInfo = 0x008a, UInt64 replay = 1)
 {
     descriptor(d, s, seq, pn, false);
@@ -353,6 +353,15 @@ int main()
     eapolDescriptor(desc, s, 3, 7);
     feed();
     assert(s.eapolCount == 1 && d.interface.frames.size() == 6);
+    // An unauthenticated M3 (even with an arbitrarily high replay counter) must
+    // not advance trusted replay state or become authorization evidence.
+    s.eapolCount = 0;
+    s.eapolRead = s.eapolWrite = 0;
+    eapolDescriptor(desc, s, 4, 8, 0x13ca, 0xfffffffffffffff0ull);
+    feed();
+    eapolDescriptor(desc, s, 5, 9, 0x13ca, 1);
+    feed();
+    assert(s.eapolCount == 2 && !s.eapolM3Verified && s.eapolM3Replay == 0);
     // 队列满时只丢这一个 EAPOL 帧，不再整批丢弃——同批次的普通数据帧不应
     // 因为握手报文拥塞被牵连。
     s.eapolCount = 4;
