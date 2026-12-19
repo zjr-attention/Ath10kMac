@@ -62,8 +62,10 @@ private:
     // 避免第二个进程与持有者竞争连接状态、或窃取 EAPOL 帧。
     IOSimpleLock *_controlPortLock = nullptr;
     IOUserClient *_controlPortOwner = nullptr;
-    // Ath10kControlAdminOnly=true 时要求管理员；默认保持本地会话用户，
-    // 因为配套 App 以普通用户身份运行（菜单栏 App，无特权 helper）。
+    // AdminOnly=true requires an administrator. The companion menu-bar App
+    // runs unprivileged, so the shipped default is the opening local user;
+    // externalMethod additionally binds every call to that exact opening task.
+    // This is a same-user trust boundary, not an app-signature allowlist.
     bool _controlAdminOnly = false;
     // Ath10kPublishBSSDetails=true 时把邻近 AP 的 SSID/BSSID 写进 IORegistry
     // （现场调试用）。默认关闭：这些是隐私数据，而 IORegistry 对本地用户可读。

@@ -10,7 +10,8 @@ NAMES = (
     "RegisterResult InitialRequestResult RuntimeSample PolicyMakerEnter PolicyMakerReturn "
     "PriorityRoot GeneralRoot ProviderInterest ProviderWill ProviderDid SetStateEnter "
     "SetStateReturn Stop GeneralRegistration ProviderDeregister PriorityCapability "
-    "BeforeNetworkAttach AfterNetworkAttach AfterRegisterRequest AfterInitialRequest InitialOnSample"
+    "BeforeNetworkAttach AfterNetworkAttach AfterRegisterRequest AfterInitialRequest InitialOnSample "
+    "PowerDispatchEnter PowerDispatchReturn"
 ).split()
 SNAPSHOTS = {1, 2, 3, 4, 5, 8, 22, 23, 24, 25, 26}
 # Match only a standalone registry property, not nested class-count dictionaries.

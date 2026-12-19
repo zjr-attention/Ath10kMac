@@ -50,6 +50,15 @@ class MakefileDependencyTests(unittest.TestCase):
         self.assertLess(prepare, dependent_loop)
         self.assertIn('-I"$PWD/build" -Isrc/kext', runner)
 
+    def test_maintenance_runner_generates_and_includes_payload_header(self):
+        runner = (ROOT / "scripts/run-maintenance-tests.sh").read_text(encoding="utf-8")
+        prepare = runner.index("python3 scripts/prepare-firmware.py")
+        first_compile = runner.index('"tests/test_$test_case.cpp"')
+        connection_compile = runner.index("tests/test_connection.cpp")
+        self.assertLess(prepare, first_compile)
+        self.assertLess(prepare, connection_compile)
+        self.assertGreaterEqual(runner.count('-I"$PWD/build"'), 2)
+
     def test_firmware_generator_writes_atomically(self):
         # R37: 固定 .tmp 名在并发/中断下会留下半写文件；必须用唯一临时文件。
         text = (ROOT / "scripts/prepare-firmware.py").read_text(encoding="utf-8")

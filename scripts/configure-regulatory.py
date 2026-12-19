@@ -23,7 +23,7 @@ def ensure_local_copy(path):
     return path
 
 
-def configure(path, country="00", indoor=False, power=10, station_dfs=True, beacon_timeout=30000):
+def configure(path, country="00", indoor=False, power=10, station_dfs=False, beacon_timeout=30000):
     path = ensure_local_copy(path)
     data = (Path(__file__).resolve().parents[1] / "src/kext/Ath10kRegulatoryData.hpp").read_text()
     countries = data.split("kRegulatoryCountries[]={")[1].split("};")[0]
@@ -69,7 +69,12 @@ def main():
     parser.add_argument("--country", default="00")
     parser.add_argument("--indoor", action="store_true")
     parser.add_argument("--power-dbm", type=int, default=10)
-    parser.add_argument("--no-station-dfs", action="store_true")
+    dfs = parser.add_mutually_exclusive_group()
+    dfs.add_argument("--station-dfs", dest="station_dfs", action="store_true",
+                     help="opt in to station DFS channels (not hardware-validated in this branch)")
+    dfs.add_argument("--no-station-dfs", dest="station_dfs", action="store_false",
+                     help="disable station DFS channels (default)")
+    parser.set_defaults(station_dfs=False)
     parser.add_argument("--beacon-timeout-ms", type=int, default=30000)
     parser.add_argument(
         "--plist",
@@ -79,11 +84,11 @@ def main():
     args = parser.parse_args()
     try:
         configure(
-            args.plist, args.country, args.indoor, args.power_dbm, not args.no_station_dfs, args.beacon_timeout_ms
+            args.plist, args.country, args.indoor, args.power_dbm, args.station_dfs, args.beacon_timeout_ms
         )
     except (ValueError, KeyError, OSError, plistlib.InvalidFileException) as error:
         parser.error(str(error))
-    print(f"País {args.country}, indoor={args.indoor}, teto {args.power_dbm} dBm. Compile e reinstale para aplicar.")
+    print(f"País {args.country}, indoor={args.indoor}, teto {args.power_dbm} dBm, station DFS={args.station_dfs}. Compile e reinstale para aplicar.")
 
 
 if __name__ == "__main__":

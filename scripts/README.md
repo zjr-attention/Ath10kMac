@@ -37,7 +37,7 @@
 
 | 脚本 | 作用 |
 | --- | --- |
-| `configure-regulatory.py` | 配置国家码、安装环境与既有 10 dBm 功率上限；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_regulatory_config.py` 校验 |
+| `configure-regulatory.py` | 配置国家码、安装环境与既有 10 dBm 功率上限；DFS 默认关闭，可显式使用 `--station-dfs` 开启；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_regulatory_config.py` 校验 |
 | `configure-open-network.py` | 构建前显式配置开放网络测试 AP；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_connection_config.py` 校验 |
 
 ### 数据生成（手动触发，产物已提交）
@@ -72,7 +72,7 @@ All entry points and tool scripts live here; unit tests and fixtures stay in `te
 
 ### Pre-build configuration (edits sources/templates, never a loaded kext)
 
-- `configure-regulatory.py` — sets country code, installation environment and the existing 10 dBm ceiling; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_regulatory_config.py`.
+- `configure-regulatory.py` — sets country code, installation environment and the existing 10 dBm ceiling; station DFS is disabled by default and can be explicitly enabled with `--station-dfs`; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_regulatory_config.py`.
 - `configure-open-network.py` — configures an explicit OPEN test AP before building; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_connection_config.py`.
 
 ### Data generation (manual; outputs are committed)

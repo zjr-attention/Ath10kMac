@@ -7,6 +7,10 @@ root = Path(__file__).resolve().parents[1]
 s = (root / "src/kext/Ath10kUserClient.cpp").read_text()
 policy = s[s.index("static bool athControlAllowed") : s.index("bool Ath10kUserClient::start")]
 dispatch = s[s.index("IOReturn Ath10kUserClient::externalMethod") : s.index("IOReturn Ath10kPCIDevice::newUserClient")]
+new_client = s[s.index("IOReturn Ath10kPCIDevice::newUserClient") : s.index("bool Ath10kPCIDevice::claimControlPort")]
+assert "if (!athControlAllowed(task, _controlAdminOnly))" in new_client
+assert "client->setRequireAdministrator(_controlAdminOnly);" in new_client
+assert new_client.index("client->setRequireAdministrator(_controlAdminOnly);") < new_client.index("client->initWithTask(")
 stub = r"""
 #include <cassert>
 #include <cstdint>
@@ -29,7 +33,7 @@ struct IOUserClient{
 };
 struct Device{int calls=0;int controlRequest(void*,const AthControl::Request*,AthControl::Response*){calls++;return 0;}};
 struct Ath10kUserClient:IOUserClient{
- task_t openingTask=nullptr;Device *device=nullptr;bool inactive=false;
+ task_t openingTask=nullptr;Device *device=nullptr;bool inactive=false;bool requireAdministrator=false;
  bool isInactive(){return inactive;}
  bool initWithTask(task_t,void*,UInt32,OSDictionary*);void free();
  int externalMethod(uint32_t,IOExternalMethodArguments*,IOExternalMethodDispatch*,OSObject*,void*);
@@ -41,19 +45,29 @@ int main(){
  int a,b;caller=&a;Ath10kUserClient c;Device d;c.device=&d;
  assert(!c.initWithTask(caller,nullptr,0,nullptr));assert(refs==0);
  local=true;assert(c.initWithTask(caller,nullptr,0,nullptr));assert(refs==1);
+ // The default policy admits the logged-in user; admin-only mode must reject it.
+ assert(athControlAllowed(caller));assert(!athControlAllowed(caller,true));
+ admin=true;assert(athControlAllowed(caller,true));admin=false;
  AthControl::Request req{};AthControl::Response out{};
  IOExternalMethodArguments args{sizeof(req),sizeof(out),&req,&out};
  auto call=[&](){return c.externalMethod(0,&args,nullptr,nullptr,nullptr);};
  assert(call()==0 && d.calls==1);
  caller=&b;assert(call()==kIOReturnNotPrivileged && d.calls==1);
- caller=&a;local=false;assert(call()==kIOReturnNotPrivileged);
+ caller=&a;c.requireAdministrator=true;
+ assert(call()==kIOReturnNotPrivileged); // admin-only policy is rechecked on every call
+ local=false;assert(call()==kIOReturnNotPrivileged);
  admin=true;assert(call()==0 && d.calls==2);
+ c.requireAdministrator=false;admin=false;local=true;assert(call()==0 && d.calls==3);
  args.structureInputSize--;assert(call()==kIOReturnBadArgument);args.structureInputSize++;
  args.scalarInputCount=1;assert(call()==kIOReturnBadArgument);args.scalarInputCount=0;
  c.inactive=true;assert(call()==kIOReturnNotAttached);
  c.free();assert(refs==0 && freed==1);
  Ath10kUserClient failed;baseInit=false;assert(!failed.initWithTask(caller,nullptr,0,nullptr));
- failed.free();assert(refs==0);
+ failed.free();assert(refs==0);baseInit=true;
+ Ath10kUserClient adminClient;adminClient.requireAdministrator=true;
+ local=true;admin=false;assert(!adminClient.initWithTask(caller,nullptr,0,nullptr));assert(refs==0);
+ admin=true;assert(adminClient.initWithTask(caller,nullptr,0,nullptr));assert(refs==1);
+ adminClient.free();assert(refs==0);
  assert(!athControlAllowed(nullptr));
 }
 """

@@ -9,7 +9,7 @@
 using IOReturn = int;
 using vm_size_t = unsigned long;
 constexpr int kIOReturnBadArgument = 1, kIOReturnSuccess = 0, kIOReturnNotReady = 2, kIOReturnError = 3;
-constexpr unsigned kIOMessageSystemWillSleep = 1, kIOMessageSystemHasPoweredOn = 2, kIOMessageSystemWillNotSleep = 3, kIOMessageSystemCapabilityChange = 4;
+constexpr unsigned kIOMessageSystemWillSleep = 1, kIOMessageSystemHasPoweredOn = 2, kIOMessageSystemWillNotSleep = 3, kIOMessageSystemCapabilityChange = 4, kIOMessageSystemWillPowerOn = 5, kIOMessageCanSystemSleep = 6;
 constexpr unsigned kIOPMSystemCapabilityCPU = 1, kIOPMSystemCapabilityWillChange = 1, kIOPMSystemCapabilityDidChange = 2;
 struct IOPMSystemCapabilityChangeParameters {
     uint32_t notifyRef = 0, maxWaitForReply = 0, changeFlags = 0, reserved = 0, fromCapabilities = 0, toCapabilities = 0, reserved2[4] {};
@@ -120,6 +120,12 @@ int main()
     assert(observed.generalPowerObserver(&observed, nullptr, kIOMessageSystemWillSleep, nullptr, &observerNote, sizeof(observerNote)) == 0);
     assert(observed.generalPowerObserver(&observed, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0) == 0);
     assert(observed.trace.generalCalls == 2 && observed.trace.priorityCalls == 0 && observerNote.returnValue == 123);
+    observed.trace.add(0, Ath10k::PMTraceEvent::GeneralRoot, 0xe0000270u);
+    observed.trace.add(0, Ath10k::PMTraceEvent::GeneralRoot, 0xe0000280u);
+    observed.trace.add(0, Ath10k::PMTraceEvent::GeneralRoot, 0xe0000320u);
+    observed.trace.add(0, Ath10k::PMTraceEvent::GeneralRoot, 0xe0000300u);
+    assert(observed.trace.generalCanSleep == 1 && observed.trace.generalWillSleep == 1);
+    assert(observed.trace.generalWillPowerOn == 1 && observed.trace.generalPoweredOn == 1);
     assert(!observed.powerIOBlocked() && !observed.resets && !observed.isolations && !observed._power.sleeps);
     assert(observed.generalPowerObserver(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0) == kIOReturnBadArgument);
     Ath10kPCIDevice d;
@@ -130,6 +136,15 @@ int main()
     note.powerRef = &d;
     assert(d.powerNotification(&d, nullptr, kIOMessageSystemWillSleep, nullptr, &note, sizeof(note)) == 0);
     assert(note.returnValue == 0 && acked == &d && d.resets == 1 && d.powerIOBlocked());
+    d.trace.add(0, Ath10k::PMTraceEvent::PriorityRoot, 0xe0000270u);
+    d.trace.add(0, Ath10k::PMTraceEvent::PriorityRoot, 0xe0000280u);
+    d.trace.add(0, Ath10k::PMTraceEvent::PriorityRoot, 0xe0000320u);
+    assert(d.trace.priorityCanSleep == 1 && d.trace.priorityWillSleep == 1);
+    assert(d.trace.priorityWillPowerOn == 1 && d.trace.powerDispatchCalls == 1 && d.trace.powerDispatchSuccess == 1);
+    IOPowerStateChangeNotification shortNote;
+    shortNote.returnValue = 77;
+    assert(d.powerNotification(&d, nullptr, kIOMessageSystemWillSleep, nullptr, &shortNote, 1) == 0);
+    assert(shortNote.returnValue == 77); // undersized payload must not be written
     d.pciPowered = false;
     d.requestPowerEvent(PowerEvent::DeviceOff);
     d.requestPowerEvent(PowerEvent::DeviceOff);
@@ -140,6 +155,9 @@ int main()
     d.requestPowerEvent(PowerEvent::DeviceOn);
     assert(d._systemSuspended && d._power.needsRestart && d.powerIOBlocked() && !d.powerRestartAllowed());
     assert(d._power.deviceOnEvents == 1);
+    d.powerNotification(&d, nullptr, kIOMessageSystemWillPowerOn, nullptr, nullptr, 0);
+    assert(d._systemSuspended && d._power.wakes == 0 && d.powerIOBlocked());
+    assert(d.trace.priorityCalls == 6 && d.trace.priorityWillPowerOn == 1);
     d.powerNotification(&d, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
     assert(!d._systemSuspended && d._power.wakes == 1 && !d._wmiLive.active && d.powerIOBlocked() && d.powerRestartAllowed());
     assert(!strcmp(d._wmiLive.status, "wake-restart-required"));
@@ -203,6 +221,7 @@ int main()
     note.powerRef = &dispatch;
     assert(dispatch.powerNotification(&dispatch, nullptr, kIOMessageSystemWillSleep, nullptr, &note, sizeof(note)) == 0);
     assert(!acked && dispatch.powerIOBlocked() && !dispatch.resets && note.returnValue == Ath10k::kPowerFailureAckTimeoutUS);
+    assert(dispatch.trace.powerDispatchCalls == 1 && dispatch.trace.powerDispatchFailures == 1);
     dispatch.loop.fail = false;
     dispatch.requestPowerEvent(PowerEvent::SystemWake);
     assert(dispatch.powerIOBlocked() && !dispatch.powerRestartAllowed() && dispatch._dmaQuarantine);
@@ -224,7 +243,9 @@ int main()
     notify(1, 3, 1);
     notify(2, 3, 1);
     assert(cap._powerRawNotifications == 3 && !cap.resets && !cap.powerIOBlocked());
-    assert(cap.trace.priorityCalls == 3 && cap.trace.generalCalls == 0 && cap.trace.sequence == 6);
+    assert(cap.trace.priorityCalls == 3 && cap.trace.generalCalls == 0 && cap.trace.sequence == 8);
+    for (unsigned i = 0; i < 3; ++i) cap.trace.add(0, Ath10k::PMTraceEvent::PriorityRoot, 0xe0000340u);
+    assert(cap.trace.priorityCapability == 3 && cap.trace.priorityWillSleep == 0);
     assert(cap._power.deviceOnEvents == 0 && cap._power.deviceOffEvents == 0);
     assert(cap.powerNotification(&cap, nullptr, kIOMessageSystemCapabilityChange, nullptr, &change, 1) == 0);
     assert(!cap.resets);

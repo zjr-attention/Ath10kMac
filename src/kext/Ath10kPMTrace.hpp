@@ -30,7 +30,9 @@ enum class PMTraceEvent : uint32_t {
     AfterNetworkAttach,
     AfterRegisterRequest,
     AfterInitialRequest,
-    InitialOnSample
+    InitialOnSample,
+    PowerDispatchEnter,
+    PowerDispatchReturn
 };
 struct PMTraceRecord {
     uint64_t uptimeMs;
@@ -46,6 +48,11 @@ struct PMTrace {
     uint32_t startupCount = 0, startupMask = 0;
     uint32_t generalSuppressed = 0, clamshellCalls = 0, assertionCalls = 0;
     uint32_t policyCalls = 0, setStateCalls = 0, priorityCalls = 0, generalCalls = 0, providerWill = 0, providerDid = 0;
+    // Per-source root-domain message counters. Keep these independent of the
+    // bounded event ring so a burst cannot erase evidence of a transition.
+    uint32_t priorityWillSleep = 0, priorityWillPowerOn = 0, priorityPoweredOn = 0, priorityCanSleep = 0, priorityWillNotSleep = 0, priorityCapability = 0, priorityOther = 0;
+    uint32_t generalWillSleep = 0, generalWillPowerOn = 0, generalPoweredOn = 0, generalCanSleep = 0, generalWillNotSleep = 0, generalCapability = 0, generalOther = 0;
+    uint32_t powerDispatchCalls = 0, powerDispatchSuccess = 0, powerDispatchFailures = 0;
     bool add(uint64_t ms, PMTraceEvent event, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0)
     {
         const uint32_t id = static_cast<uint32_t>(event);
@@ -69,8 +76,33 @@ struct PMTrace {
         case PMTraceEvent::ProviderDid:
             ++providerDid;
             break;
+        case PMTraceEvent::PowerDispatchEnter:
+            ++powerDispatchCalls;
+            break;
+        case PMTraceEvent::PowerDispatchReturn:
+            if (a == 0) ++powerDispatchSuccess;
+            else ++powerDispatchFailures;
+            break;
         default:
             break;
+        }
+        if (event == PMTraceEvent::PriorityRoot || event == PMTraceEvent::GeneralRoot) {
+            uint32_t *willSleep = event == PMTraceEvent::PriorityRoot ? &priorityWillSleep : &generalWillSleep;
+            uint32_t *willPowerOn = event == PMTraceEvent::PriorityRoot ? &priorityWillPowerOn : &generalWillPowerOn;
+            uint32_t *poweredOn = event == PMTraceEvent::PriorityRoot ? &priorityPoweredOn : &generalPoweredOn;
+            uint32_t *canSleep = event == PMTraceEvent::PriorityRoot ? &priorityCanSleep : &generalCanSleep;
+            uint32_t *willNotSleep = event == PMTraceEvent::PriorityRoot ? &priorityWillNotSleep : &generalWillNotSleep;
+            uint32_t *capability = event == PMTraceEvent::PriorityRoot ? &priorityCapability : &generalCapability;
+            uint32_t *other = event == PMTraceEvent::PriorityRoot ? &priorityOther : &generalOther;
+            switch (a) {
+            case 0xe0000270u: ++*canSleep; break; // kIOMessageCanSystemSleep
+            case 0xe0000280u: ++*willSleep; break; // kIOMessageSystemWillSleep
+            case 0xe0000320u: ++*willPowerOn; break; // kIOMessageSystemWillPowerOn
+            case 0xe0000300u: ++*poweredOn; break; // kIOMessageSystemHasPoweredOn
+            case 0xe0000290u: ++*willNotSleep; break; // kIOMessageSystemWillNotSleep
+            case 0xe0000340u: ++*capability; break; // kIOMessageSystemCapabilityChange
+            default: ++*other; break;
+            }
         }
         // These are the two high-frequency general messages observed on 15.8.3.
         // Keep cumulative counts, but never evict transition history with them.

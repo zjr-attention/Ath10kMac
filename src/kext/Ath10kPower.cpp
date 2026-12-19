@@ -68,9 +68,11 @@ IOReturn Ath10kPCIDevice::requestPowerEvent(Ath10k::PowerEvent event)
     // Block new filter/timer/output work before waiting for the hardware gate.
     // The priority root notification does not return until existing work and
     // verified IRQ/reset quiescence finish, while PCI is still powered.
+    pmTraceEvent(Ath10k::PMTraceEvent::PowerDispatchEnter, static_cast<UInt32>(event));
     const IOReturn result = _wmiWorkLoop ? _wmiWorkLoop->runAction(controlPowerState, this,
                                                                    reinterpret_cast<void *>(static_cast<uintptr_t>(event)))
                                          : kIOReturnNotReady;
+    pmTraceEvent(Ath10k::PMTraceEvent::PowerDispatchReturn, static_cast<UInt32>(result));
     if (result != kIOReturnSuccess) {
         // Latch a failed transition. A later wake must not clear the block
         // and resume the old runtime. Do not touch MMIO outside the gate.
@@ -208,7 +210,11 @@ IOReturn Ath10kPCIDevice::powerNotification(void *target, void *, UInt32 message
     }
     if (message == kIOMessageSystemWillSleep) {
         const IOReturn result = self->requestPowerEvent(Ath10k::PowerEvent::SystemSleep);
-        auto *note = static_cast<IOPowerStateChangeNotification *>(argument);
+        // Never dereference an untrusted/truncated notification payload.
+        auto *note = (argument && argumentSize >= sizeof(IOPowerStateChangeNotification))
+                         ? static_cast<IOPowerStateChangeNotification *>(argument) : nullptr;
+        if (argument && !note)
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: POWER invalid sleep notification size=%lu\n", static_cast<unsigned long>(argumentSize));
         if (note) {
             if (result == kIOReturnSuccess) {
                 note->returnValue = 0;
@@ -219,6 +225,9 @@ IOReturn Ath10kPCIDevice::powerNotification(void *target, void *, UInt32 message
         // Returning an IOReturn error would be treated as no interested
         // client by the root domain. On failure request a bounded timeout,
         // with I/O latched off; this is not a veto of forced sleep.
+    } else if (message == kIOMessageSystemWillPowerOn) {
+        // Diagnostic-only phase: hardware recovery waits for HasPoweredOn and
+        // the device's own DeviceOn transition. Never resume DMA at this stage.
     } else if (message == kIOMessageSystemHasPoweredOn)
         self->requestPowerEvent(Ath10k::PowerEvent::SystemWake);
     else if (message == kIOMessageSystemWillNotSleep)
@@ -284,6 +293,25 @@ void Ath10kPCIDevice::pmTracePublish(IOService *destination, bool previous)
     destination->setProperty(previous ? "Ath10kPMPreviousStartupHistoryPublished" : "Ath10kPMStartupHistoryPublished", startupPublished);
     destination->setProperty(previous ? "Ath10kPMPreviousStartupCount" : "Ath10kPMStartupCount", startupCount, 32);
     destination->setProperty(previous ? "Ath10kPMPreviousGeneralSuppressed" : "Ath10kPMGeneralSuppressed", _pmTrace.generalSuppressed, 32);
+    if (!previous) {
+        destination->setProperty("Ath10kPMPriorityCanSleep", _pmTrace.priorityCanSleep, 32);
+        destination->setProperty("Ath10kPMPriorityWillSleep", _pmTrace.priorityWillSleep, 32);
+        destination->setProperty("Ath10kPMPriorityWillPowerOn", _pmTrace.priorityWillPowerOn, 32);
+        destination->setProperty("Ath10kPMPriorityPoweredOn", _pmTrace.priorityPoweredOn, 32);
+        destination->setProperty("Ath10kPMPriorityWillNotSleep", _pmTrace.priorityWillNotSleep, 32);
+        destination->setProperty("Ath10kPMPriorityCapabilityChange", _pmTrace.priorityCapability, 32);
+        destination->setProperty("Ath10kPMPriorityOtherMessages", _pmTrace.priorityOther, 32);
+        destination->setProperty("Ath10kPMGeneralCanSleep", _pmTrace.generalCanSleep, 32);
+        destination->setProperty("Ath10kPMGeneralWillSleep", _pmTrace.generalWillSleep, 32);
+        destination->setProperty("Ath10kPMGeneralWillPowerOn", _pmTrace.generalWillPowerOn, 32);
+        destination->setProperty("Ath10kPMGeneralPoweredOn", _pmTrace.generalPoweredOn, 32);
+        destination->setProperty("Ath10kPMGeneralWillNotSleep", _pmTrace.generalWillNotSleep, 32);
+        destination->setProperty("Ath10kPMGeneralCapabilityChange", _pmTrace.generalCapability, 32);
+        destination->setProperty("Ath10kPMGeneralOtherMessages", _pmTrace.generalOther, 32);
+        destination->setProperty("Ath10kPMPowerDispatchCalls", _pmTrace.powerDispatchCalls, 32);
+        destination->setProperty("Ath10kPMPowerDispatchSuccess", _pmTrace.powerDispatchSuccess, 32);
+        destination->setProperty("Ath10kPMPowerDispatchFailures", _pmTrace.powerDispatchFailures, 32);
+    }
     if (previous) {
         destination->setProperty("Ath10kPMPreviousDriverGeneration", getRegistryEntryID(), 64);
         destination->setProperty("Ath10kPMPreviousEventCount", _pmTrace.sequence, 32);
@@ -315,6 +343,11 @@ void Ath10kPCIDevice::pmTraceEvent(Ath10k::PMTraceEvent event, UInt32 a, UInt32 
         setProperty("Ath10kPMGeneralSuppressed", _pmTrace.generalSuppressed, 32);
         setProperty("Ath10kPMClamshellCalls", _pmTrace.clamshellCalls, 32);
         setProperty("Ath10kPMAssertionCalls", _pmTrace.assertionCalls, 32);
+        setProperty("Ath10kPMGeneralWillSleep", _pmTrace.generalWillSleep, 32);
+        setProperty("Ath10kPMGeneralPoweredOn", _pmTrace.generalPoweredOn, 32);
+        setProperty("Ath10kPMGeneralWillNotSleep", _pmTrace.generalWillNotSleep, 32);
+        setProperty("Ath10kPMGeneralCapabilityChange", _pmTrace.generalCapability, 32);
+        setProperty("Ath10kPMGeneralOtherMessages", _pmTrace.generalOther, 32);
     }
     IOLockUnlock(_pmTraceLock);
     if (!retained)

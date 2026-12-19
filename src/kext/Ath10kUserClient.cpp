@@ -5,13 +5,15 @@
 #include <kern/task.h>
 #define super IOUserClient
 OSDefineMetaClassAndStructors(Ath10kUserClient, IOUserClient)
-    // Local login sessions may control the adapter; root remains available for diagnostics.
+    // The menu-bar App runs as the logged-in user. This intentionally grants
+    // that user session access; it does not distinguish trusted and untrusted
+    // same-user executables. externalMethod separately pins calls to openingTask.
     static bool athControlAllowed(task_t task)
 {
     return task && (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess || IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
 }
-// 叠加可选的管理员策略（Info.plist 的 Ath10kControlAdminOnly）。默认保持
-// 本地会话用户，因为配套 App 以普通用户身份运行；开启后该端口只接受管理员。
+// Optional deployment hardening (Ath10kControlAdminOnly). Enabling it requires
+// the client to run with administrator privilege; the shipped GUI App does not.
 static bool athControlAllowed(task_t task, bool adminOnly)
 {
     if (adminOnly)
@@ -20,7 +22,7 @@ static bool athControlAllowed(task_t task, bool adminOnly)
 }
 bool Ath10kUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
 {
-    if (!athControlAllowed(task) || !super::initWithTask(task, security, type, properties))
+    if (!athControlAllowed(task, requireAdministrator) || !super::initWithTask(task, security, type, properties))
         return false;
     openingTask = task;
     task_reference(openingTask);
@@ -61,7 +63,7 @@ IOReturn Ath10kUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     if (selector || !a || a->structureInputSize != sizeof(AthControl::Request) || a->structureOutputSize != sizeof(AthControl::Response) || !a->structureInput || !a->structureOutput || a->scalarInputCount || a->scalarOutputCount || a->structureInputDescriptor || a->structureOutputDescriptor)
         return kIOReturnBadArgument;
     // Authentication at open is not enough for a port transferred to another process.
-    if (current_task() != openingTask || !athControlAllowed(openingTask))
+    if (current_task() != openingTask || !athControlAllowed(openingTask, requireAdministrator))
         return kIOReturnNotPrivileged;
     return device->controlRequest(this, static_cast<const AthControl::Request *>(a->structureInput), static_cast<AthControl::Response *>(a->structureOutput));
 }
@@ -80,6 +82,9 @@ IOReturn Ath10kPCIDevice::newUserClient(task_t task, void *security, UInt32 type
         client->release();
         return _controlPortLock ? kIOReturnExclusiveAccess : kIOReturnNotReady;
     }
+    // Bind the configured policy before initWithTask and retain it for every
+    // later externalMethod privilege re-check.
+    client->setRequireAdministrator(_controlAdminOnly);
     if (!client->initWithTask(task, security, type, properties)) {
         client->release();
         releaseControlPort(client);
@@ -228,10 +233,22 @@ IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client, const AthControl:
 }
 void Ath10kPCIDevice::closeControl(IOUserClient *client)
 {
-    // 端口占用必须在客户端关闭时释放，否则一次异常退出会永久挡住后续 App。
+    if (!client)
+        return;
+
+    // Keep the exclusive reservation until the WorkLoop has removed this
+    // client's connection ownership and scheduled disconnect. Releasing the
+    // port first lets a replacement client open in the gap and then collide
+    // with the stale _controlOwner in Connect/Scan/RadioOptions.
+    if (_wmiWorkLoop) {
+        const IOReturn result = _wmiWorkLoop->runAction(controlAction, this, client, nullptr, nullptr);
+        if (result != kIOReturnSuccess)
+            ATH10K_LOG_WARN("app", "control-close-cleanup-failed result=0x%x", static_cast<unsigned>(result));
+    }
+
+    // If the WorkLoop is already gone, the service is in teardown and cannot
+    // accept another client. Otherwise this is deliberately the final step.
     releaseControlPort(client);
-    if (_wmiWorkLoop)
-        _wmiWorkLoop->runAction(controlAction, this, client, nullptr, nullptr);
 }
 IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input, void *output, void *)
 {

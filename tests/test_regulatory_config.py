@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -45,6 +47,42 @@ class RegulatoryConfigTests(unittest.TestCase):
             self.assertEqual(migrated["CFBundleVersion"], template["CFBundleVersion"])
             for personality in migrated["IOKitPersonalities"].values():
                 self.assertEqual(personality["CFBundleIdentifier"], template["CFBundleIdentifier"])
+
+
+    def test_station_dfs_is_disabled_by_default_and_requires_explicit_opt_in(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "Info.plist"
+            p.write_bytes((root / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+
+            config.configure(p)
+            obj = plistlib.loads(p.read_bytes())
+            self.assertTrue(all(not board["Ath10kStationDFS"] for board in obj["IOKitPersonalities"].values()))
+
+            config.configure(p, station_dfs=True)
+            obj = plistlib.loads(p.read_bytes())
+            self.assertTrue(all(board["Ath10kStationDFS"] for board in obj["IOKitPersonalities"].values()))
+
+            config.configure(p, station_dfs=False)
+            obj = plistlib.loads(p.read_bytes())
+            self.assertTrue(all(not board["Ath10kStationDFS"] for board in obj["IOKitPersonalities"].values()))
+
+    def test_regulatory_cli_defaults_dfs_off_and_supports_explicit_opt_in(self):
+        script = root / "scripts/configure-regulatory.py"
+        template = root / "templates/Ath10kMac.kext/Contents/Info.plist"
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "Info.plist"
+            p.write_bytes(template.read_bytes())
+            subprocess.run([sys.executable, str(script), "--plist", str(p)], check=True, capture_output=True, text=True)
+            obj = plistlib.loads(p.read_bytes())
+            self.assertTrue(all(not board["Ath10kStationDFS"] for board in obj["IOKitPersonalities"].values()))
+
+            subprocess.run([sys.executable, str(script), "--plist", str(p), "--station-dfs"], check=True, capture_output=True, text=True)
+            obj = plistlib.loads(p.read_bytes())
+            self.assertTrue(all(board["Ath10kStationDFS"] for board in obj["IOKitPersonalities"].values()))
+
+            subprocess.run([sys.executable, str(script), "--plist", str(p), "--no-station-dfs"], check=True, capture_output=True, text=True)
+            obj = plistlib.loads(p.read_bytes())
+            self.assertTrue(all(not board["Ath10kStationDFS"] for board in obj["IOKitPersonalities"].values()))
 
     def test_both_boards_and_atomic_invalid_input(self):
         with tempfile.TemporaryDirectory() as temp:
