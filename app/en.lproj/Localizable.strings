@@ -104,18 +104,15 @@
 "(none)" = "(none)";
 "Network details copied" = "Network details copied";
 "Paste the copied report here so I can identify which advertised security field is rejected. You may redact the BSSID." = "Paste the copied report here so I can identify which advertised security field is rejected. You may redact the BSSID.";
-"Automatic reconnect off" = "Automatic reconnect off";
-"Saved networks and their Keychain passwords were removed." = "Saved networks and their Keychain passwords were removed.";
-"Ready to remember this network" = "Ready to remember this network";
-"After a successful connection, its password will be saved in your macOS Keychain for automatic reconnect." = "After a successful connection, its password will be saved in your macOS Keychain for automatic reconnect.";
 "Connected" = "Connected";
 "The link is up. macOS is requesting network settings; keep this app open while you use the connection." = "The link is up. macOS is requesting network settings; keep this app open while you use the connection.";
-"Connected, but automatic reconnect could not save a password. You can enter it next time." = "Connected, but automatic reconnect could not save a password. You can enter it next time.";
+"Connected, but the password could not be saved. You can enter it next time." = "Connected, but the password could not be saved. You can enter it next time.";
 "Connected, but Keychain could not save the password. You can enter it next time." = "Connected, but Keychain could not save the password. You can enter it next time.";
 "Finishing the previous disconnect…" = "Finishing the previous disconnect…";
 "Will connect to %@ automatically when the disconnect completes." = "Will connect to %@ automatically when the disconnect completes.";
 "Could not connect yet" = "Could not connect yet";
 "The previous disconnect did not finish in time. Try connecting again." = "The previous disconnect did not finish in time. Try connecting again.";
+"The scan or previous disconnect did not finish in time. Try connecting again." = "The scan or previous disconnect did not finish in time. Try connecting again.";
 "The driver stopped before the disconnect finished. Reload it or restart before connecting." = "The driver stopped before the disconnect finished. Reload it or restart before connecting.";
 "Could not start (0x%x). Try connecting again." = "Could not start (0x%x). Try connecting again.";
 "Connect to a network" = "Connect to a network";
@@ -128,12 +125,11 @@
 "Scan again for nearby networks." = "Scan again for nearby networks.";
 "Password" = "Password";
 "WPA2 password (8–63 bytes)" = "WPA2 password (8–63 bytes)";
-"Remember password in Keychain and reconnect automatically" = "Remember password in Keychain and reconnect automatically";
 "Status" = "Status";
 "Looking for the Ath10kMac driver…" = "Looking for the Ath10kMac driver…";
 "Copy network details" = "Copy network details";
 "Copy the selected access point's advertised RSN information. This does not include its password." = "Copy the selected access point's advertised RSN information. This does not include its password.";
-"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, and enterprise networks are not supported." = "Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, and enterprise networks are not supported.";
+"Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, enterprise, and hidden-SSID networks are not supported." = "Keep this app open while connected. Supports WPA2-PSK with AES/CCMP pairwise and AES or TKIP group keys, including group and pairwise key renewal. WPA3, required PMF, TKIP pairwise, enterprise, and hidden-SSID networks are not supported.";
 "Starting…" = "Starting…";
 "Driver not found" = "Driver not found";
 "Ath10kMac was not found. Check that the driver is loaded, then reopen this app." = "Ath10kMac was not found. Check that the driver is loaded, then reopen this app.";
@@ -153,7 +149,9 @@
 "No networks found" = "No networks found";
 "The scan finished without finding networks. Try scanning again." = "The scan finished without finding networks. Try scanning again.";
 "Reconnecting" = "Reconnecting";
-"Reconnecting to %@, the saved network with the best signal…" = "Reconnecting to %@, the saved network with the best signal…";
+"Reconnecting to %@, the preferred saved network…" = "Reconnecting to %@, the preferred saved network…";
+"Reconnecting to %@, the strongest available saved network…" = "Reconnecting to %@, the strongest available saved network…";
+"Reconnecting to %@…" = "Reconnecting to %@…";
 "Saved network needs attention" = "Saved network needs attention";
 "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password." = "A saved network is nearby, but its password is unavailable or its channel/security is unsupported. Choose another network or enter its password.";
 "Waiting for saved network" = "Waiting for saved network";
@@ -223,6 +221,7 @@
 "invalid-bssid" = "Invalid BSSID.";
 "management-tx-failed" = "Management frame transmission failed.";
 "ap-probe-timeout" = "Access point probe timed out.";
+"handshake-rejected" = "The access point rejected the WPA2 four-way handshake; check the saved password.";
 "wpa2-handshake-timeout" = "WPA2 handshake timed out.";
 "management-response-timeout" = "Management frame response timed out.";
 "ap-power-constraint-forbids-tx" = "Access point power constraint forbids transmission.";
@@ -233,8 +232,6 @@
 "The driver has not enabled DFS association. Choose a non-DFS channel." = "The driver has not enabled DFS association. Choose a non-DFS channel.";
 "Could not forget network" = "Could not forget network";
 "Keychain could not delete the saved password (error %d). The saved network was retained. Please try again." = "Keychain could not delete the saved password (error %d). The saved network was retained. Please try again.";
-"Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again." = "Some Keychain passwords could not be deleted. Their saved networks were retained. To retry, forget each network or turn automatic reconnect on and off again.";
-
 "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password." = "Confirm the saved network security by selecting and connecting manually. Automatic reconnect requires a matching security profile and available password.";
 
 "Security confirmation needed" = "Security confirmation needed";
@@ -272,3 +269,5 @@
 
 "Password may have changed" = "Password may have changed";
 "Could not connect to %@ with the saved password. Enter the new password, then click Connect." = "Could not connect to %@ with the saved password. Enter the new password, then click Connect.";
+"Selected %@. Enter its WPA2 password." = "Selected %@. Enter its WPA2 password.";
+"The saved password is unavailable. Enter a new password, then click Connect." = "The saved password is unavailable. Enter a new password, then click Connect.";

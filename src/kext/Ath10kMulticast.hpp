@@ -1,5 +1,6 @@
 #pragma once
 #include "Ath10kHTC.hpp"
+#include "../network/Ath10kAdapter.hpp"
 namespace Ath10k {
 // Firmware RX supplies multicast; enforce the Ethernet subscription at delivery.
 // Above the bounded table capacity, pass all multicast to the network stack.
@@ -9,6 +10,9 @@ struct MulticastFilter {
     UInt32 count = 0;
     bool enabled = true, all = true;
     UInt32 dropped = 0;
+    // 订阅数超过容量时只能全放行（否则会丢组播）；这条计数让降级可见，
+    // 而不是让上层以为过滤仍在生效。
+    UInt32 overflow = 0;
     bool configure(const UInt8 *list, UInt32 n)
     {
         if (n && !list)
@@ -17,6 +21,8 @@ struct MulticastFilter {
             if (!(list[6 * i] & 1))
                 return false;
         all = n > capacity;
+        if (all)
+            ++overflow;
         count = all ? 0 : n;
         for (UInt32 i = 0; i < count; ++i)
             for (UInt32 j = 0; j < 6; ++j)
@@ -25,27 +31,8 @@ struct MulticastFilter {
     }
     bool accepts(const UInt8 *address) const
     {
-        if (!(address[0] & 1))
-            return true;
-        bool broadcast = true;
-        for (UInt32 j = 0; j < 6; ++j)
-            if (address[j] != 255)
-                broadcast = false;
-        if (broadcast)
-            return true;
-        if (!enabled)
-            return false;
-        if (all)
-            return true;
-        for (UInt32 i = 0; i < count; ++i) {
-            bool equal = true;
-            for (UInt32 j = 0; j < 6; ++j)
-                if (address[j] != addresses[i][j])
-                    equal = false;
-            if (equal)
-                return true;
-        }
-        return false;
+        return Ath10kNetwork::EthernetRxFilterPolicy::accepts(
+            address, enabled, all, &addresses[0][0], count);
     }
 };
 } // namespace Ath10k

@@ -11,8 +11,10 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
+#include "../network/Ath10kAdapter.hpp"
 #include "Ath10kPerformance.hpp"
 #include "Ath10kPower.hpp"
+#include "../runtime/Ath10kRXReserveRuntime.hpp"
 #include "Ath10kPMTrace.hpp"
 #include <IOKit/IONotifier.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -34,7 +36,9 @@
 #include "../shared/Ath10kControl.hpp"
 
 class Ath10kPMProviderObserver;
-class Ath10kPCIDevice : public IOEthernetController {
+class Ath10kRXReserveTimerContext;
+class Ath10kPCIDevice : public IOEthernetController,
+                        public Ath10kRXReserveDelegate<mbuf_t> {
 OSDeclareDefaultStructors(Ath10kPCIDevice)
 
     public : IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
@@ -58,6 +62,20 @@ private:
         return payload().matchesTarget(_bmiTargetVersion, _bmiTargetType, _bmiTargetInfoLength);
     }
     IOUserClient *_controlOwner = nullptr;
+    // 控制端口是用户态唯一的特权入口。同一时刻只允许一个客户端持有它，
+    // 避免第二个进程与持有者竞争连接状态、或窃取 EAPOL 帧。
+    IOSimpleLock *_controlPortLock = nullptr;
+    IOUserClient *_controlPortOwner = nullptr;
+    // AdminOnly=true requires an administrator. The companion menu-bar App
+    // runs unprivileged, so the shipped default is the opening local user;
+    // externalMethod additionally binds every call to that exact opening task.
+    // This is a same-user trust boundary, not an app-signature allowlist.
+    bool _controlAdminOnly = false;
+    // Ath10kPublishBSSDetails=true 时把邻近 AP 的 SSID/BSSID 写进 IORegistry
+    // （现场调试用）。默认关闭：这些是隐私数据，而 IORegistry 对本地用户可读。
+    bool _publishBSSDetails = false;
+    bool claimControlPort(IOUserClient *);
+    void releaseControlPort(IOUserClient *);
     bool _reprobeRequested = false, _systemSuspended = false;
     // Restart attempt/failure bookkeeping is serialized by the hardware gate.
     UInt32 _restartTerminationFailures = 0;
@@ -121,27 +139,26 @@ private:
     UInt32 outputPacket(mbuf_t, void *) override;
     bool prepareNetwork();
     bool prepareRXReserve();
-    void pauseRXReserve();
+    bool pauseRXReserve();
     void releaseRXReserve();
     void refillRXReserve();
     mbuf_t takeRXPacket(UInt32);
+    mbuf_t allocateRXReservePacket(UInt32) override;
+    bool validateRXReservePacket(mbuf_t, UInt32) override;
+    void freeRXReservePacket(mbuf_t) override;
+    void finalizeRXReservePacket(mbuf_t, UInt32) override;
     static void rxReserveTimerFired(OSObject *, IOTimerEventSource *);
-    static IOReturn stopRXReserve(OSObject *, void *, void *, void *, void *);
     void flushNetworkRX();
-    bool _rxDeliveryBatch = false;
-    UInt32 _rxDeliveryQueued = 0;
-    IOWorkLoop *_rxReserveWorkLoop = nullptr;
-    IOTimerEventSource *_rxReserveTimer = nullptr;
-    IOSimpleLock *_rxReserveLock = nullptr;
-    bool _rxReserveAdded = false;
-    mbuf_t _rxReserve[Ath10k::kRXReserveCapacity] {};
-    UInt32 _rxReserveCount = 0;
+    Ath10kRXReserveRuntime<mbuf_t, Ath10k::kRXReserveCapacity> _rxReserveRuntime {};
+    Ath10kRXReserveTimerContext *_rxReserveTimerContext = nullptr;
     Ath10k::PerformanceState _perf {};
     bool _dataTXStalled = false;
     void networkLink(bool);
     void publishConnection();
     void deliverNetworkRX(const UInt8 *, UInt8, UInt16, UInt16 indicatedLength = 0, UInt32 availableBytes = 2048, bool discardFlagSource = false);
     const char *serviceConnection(UInt64);
+    // 清零密钥命令 DMA 缓冲：TK/GTK 只在该事务存活期间驻留。
+    void wipeSecurityCommand();
     const char *serviceDisconnect(UInt64);
     const char *serviceChannelSwitch(UInt64);
     const char *serviceRadioMaintenance(UInt64);
@@ -157,8 +174,12 @@ private:
     const char *submitNetworkPacket(const UInt8 *, UInt32, bool, UInt64);
     IOWorkLoop *_networkWorkLoop = nullptr;
     IONetworkInterface *_networkInterface = nullptr;
-    bool _networkEnabled = false, _wifiEnabled = true, _networkLinkUp = false;
-    bool networkEnabled() const { return _networkEnabled && _wifiEnabled; }
+    // The physical device owns the shared radio registry; each adapter only
+    // holds a lease against it so a future Airport adapter cannot dual-claim.
+    Ath10kNetwork::AdapterOwnership _adapterOwnership {};
+    Ath10kNetwork::EthernetAdapter<mbuf_t, Ath10k::kRXReserveCapacity> _ethernetAdapter {_adapterOwnership};
+    bool networkLinkUp() const { return _ethernetAdapter.linkUp(); }
+    bool networkEnabled() const { return _ethernetAdapter.networkEnabled(); }
     void setNetworkEnabled(bool enabled, bool userIntent);
     Ath10k::ConnectionState _connection {};
     Ath10k::WMIEchoState _connectionEcho {};
@@ -203,13 +224,14 @@ private:
     Ath10k::WMIScanChannelsState _wmiRadio[5] {};
     const char *serviceWMIRadio(UInt64 nowMs, UInt32 index);
     const char *serviceRxSetup(UInt64 nowMs);
+    bool allocateHTTRxPool();
     const char *sampleHTTRxPool();
     const char *serviceHTTRx();
-    const char *serviceHTTRxOne(bool &);
+    const char *serviceHTTRxOne(bool (&synced)[Ath10k::kHTTRxChunks]);
     Ath10k::RxSetupState _rxSetup {};
     Ath10k::WMIEchoState _filterEcho {};
     Ath10kDMABuffer _httRecycled[Ath10k::kHTTRxPosted] {};
-    Ath10kDMABuffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool {};
+    Ath10kDMABuffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool[Ath10k::kHTTRxChunks] {};
     const char *serviceWMIScan(UInt64 nowMs);
     Ath10k::WMIScanState _wmiScan {};
     // Live cache: keeps the previous scan's list during a sweep (entries merge
@@ -231,6 +253,7 @@ private:
     bool runtimeIRQMaskFailure();
     bool maskRuntimeWorkerIRQ();
     bool unmaskRuntimeWorkerIRQ();
+    Ath10kRegisterIO::AccessResult maskRuntimeWorkerIRQLockedResult();
     bool maskRuntimeWorkerIRQLocked();
     bool unmaskRuntimeWorkerIRQLocked();
     IOSimpleLock *_runtimeIRQLock = nullptr;
@@ -240,7 +263,7 @@ private:
     bool prepareRuntimePower();
     bool finishRuntimePower();
     const char *idleRuntimePower(bool pending, bool &asleep);
-    static bool runtimeMMIOBegin(void *, UInt32, UInt64 &);
+    static Ath10kRegisterIO::AccessResult runtimeMMIOBegin(void *, UInt32, UInt64 &);
     static void runtimeMMIOEnd(void *, UInt32, UInt64);
     bool runtimeASPM(bool enabled);
     void publishRuntimePower();
@@ -249,7 +272,7 @@ private:
     bool _runtimePowerCleanup = false, _runtimeASPM = false;
     IOFilterInterruptEventSource *_runtimeIRQ = nullptr;
     bool _runtimeIRQAdded = false;
-    volatile bool _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false;
+    volatile bool _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false, _runtimeIRQWakePending = false;
     bool _runtimeIRQDeferred = false;
     UInt64 _nextRxDoneRetryMs = 0;
     UInt32 _lastMaintenanceRxPackets = 0, _lastMaintenanceTxPackets = 0;
@@ -351,6 +374,27 @@ private:
     UInt8 _rxAssembly[Ath10k::kRXAssemblyBytes] {};
     UInt8 _rxNormalized[Ath10k::kRXAssemblyBytes] {};
     const UInt8 *_rxServiceData[256] {};
+    // RX 解码失败诊断的采样状态：属性发布被限流，失败总数继续累加。
+    struct {
+        UInt32 failures = 0;
+        bool valid = false;
+    } _rxDecodeSample;
+    // HTT RX 单次服务批次的归属暂存区。ring 有 1023 条描述符，但一次最多
+    // 处理 256 个 buffer，5 个数组合计约 2 KB；放在 IOService 上而不是内核栈。
+    struct RxServiceScratch {
+        UInt16 ids[256] {}, lengths[256] {}, peers[256] {};
+        UInt32 peerGenerations[256] {};
+        UInt8 statuses[256] {}, chainCounts[256] {};
+        UInt8 firstDescriptor[300] {};
+        UInt32 firstDescriptorBytes = 0;
+        bool firstDescriptorValid = false;
+        UInt32 rxDirect = 0, rxAssembly = 0, rxChainDrops = 0;
+        UInt32 decodeFailures = 0;
+        UInt32 lastAttention = 0, lastDecap = 0, lastDescriptorLength = 0;
+        UInt32 lastIndicatedLength = 0, lastPeer = 0, lastStatus = 0;
+        bool decodeFailureValid = false;
+    };
+    RxServiceScratch _rxServiceScratch {};
     const char *chipName() const;
 
     IOPCIDevice *_pci = nullptr;
@@ -381,10 +425,12 @@ private:
     bool _hasMSI = false;
     bool _hasMSIX = false;
     bool _hasPCIe = false;
-    UInt8 _pmCapOffset = 0;
-    UInt8 _msiCapOffset = 0;
-    UInt8 _msixCapOffset = 0;
-    UInt8 _pcieCapOffset = 0;
+    // 能力结构偏移用 UInt32：UInt8 在 offset+0x10 时会绕回配置空间低地址，
+    // 读写会落到 Vendor/Device ID 等无关寄存器上。使用点仍需窗口校验。
+    UInt32 _pmCapOffset = 0;
+    UInt32 _msiCapOffset = 0;
+    UInt32 _msixCapOffset = 0;
+    UInt32 _pcieCapOffset = 0;
 
     bool _pcieParityAttempted = false;
     bool _pcieParityPrepared = false;
@@ -406,6 +452,17 @@ private:
     SInt32 _irqIndex = -1;
     UInt32 _irqType = 0;
     volatile UInt32 _irqObservedCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseReadFailureCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseDeferredCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseDeniedCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseFaultCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseAllOnesCount = 0;
+    volatile UInt32 _runtimeIRQIntxNotOursCount = 0;
+    volatile UInt32 _runtimeIRQIntxOwnedCount = 0;
+    volatile UInt32 _runtimeIRQIntxMaskFailureCount = 0;
+    bool _runtimeIRQMetadataValid = false;
+    bool _runtimeIRQAutoDisable = false;
+    SInt32 _runtimeIRQProviderType = -1;
     UInt16 _msiControlBefore = 0xffffu;
     UInt16 _msiControlAfterRegister = 0xffffu;
     UInt16 _msiControlPostReset = 0xffffu;

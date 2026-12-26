@@ -28,13 +28,35 @@ static inline NSString* SSIDDisplay(NSData* ssid) {
 	NSString* decoded = SSIDLegacyString(ssid);
 	return decoded.length ? decoded : [NSString stringWithFormat:@"SSID 0x%@", SSIDHex(ssid)];
 }
-static inline NSDictionary* SSIDKeychainQuery(NSData* ssid) {
+static NSString* const SSIDKeychainService = @"com.github.zjr-attention.Ath10kMacApp";
+static NSString* const SSIDKeychainBinaryService = @"com.github.zjr-attention.Ath10kMacApp.BinarySSID";
+// 数据保护钥匙串（kSecUseDataProtectionKeychain）的条目不绑定到 ad-hoc 签名
+// 的 cdhash，重建 App 后不会反复弹授权；文件型（fallback）钥匙串则相反。
+// 本仓库不再访问上游命名空间：那些条目会让系统授权框显示上游名称，并在
+// ad-hoc 签名变更时触发登录钥匙串密码确认。升级后的用户需要重新输入一次
+// 网络密码，保存后会写入本仓库的服务名。
+static inline NSDictionary* SSIDKeychainBaseQuery(NSData* ssid, BOOL dataProtection) {
 	NSString* decoded = SSIDLegacyString(ssid);
 	// Preserve existing UTF-8 accounts; binary accounts use a separate service
 	// so a literal textual SSID cannot collide with a hex-encoded binary SSID.
-	return @{(__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-			 (__bridge id)kSecAttrService : decoded ? @"br.com.jonasw8.Ath10kConnectivity" : @"br.com.jonasw8.Ath10kConnectivity.BinarySSID",
-			 (__bridge id)kSecAttrAccount : decoded ?: SSIDHex(ssid)};
+	NSMutableDictionary* query = [@{(__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+					(__bridge id)kSecAttrService : decoded ? SSIDKeychainService : SSIDKeychainBinaryService,
+					(__bridge id)kSecAttrAccount : decoded ?: SSIDHex(ssid)} mutableCopy];
+	if (dataProtection)
+		query[(__bridge id)kSecUseDataProtectionKeychain] = @YES;
+	return query;
+}
+// 新写入（以及删除、更新）目标：数据保护钥匙串。
+static inline NSDictionary* SSIDKeychainQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, YES); }
+// 当前服务在 ad-hoc/无 entitlement 环境下的文件型回退。
+static inline NSDictionary* SSIDKeychainFallbackQuery(NSData* ssid) { return SSIDKeychainBaseQuery(ssid, NO); }
+// 读取顺序：当前服务数据保护条目，再回退到当前服务文件型条目。
+static inline NSArray<NSDictionary*>* SSIDKeychainReadQueries(NSData* ssid) {
+	return @[ SSIDKeychainQuery(ssid), SSIDKeychainFallbackQuery(ssid) ];
+}
+// 当前服务 data-protection 写入成功后需要清理的文件型重复条目。
+static inline NSArray<NSDictionary*>* SSIDKeychainMigrationQueries(NSData* ssid) {
+	return @[ SSIDKeychainFallbackQuery(ssid) ];
 }
 static inline BOOL SSIDDeletionSucceeded(OSStatus status) { return status == errSecSuccess || status == errSecItemNotFound; }
 

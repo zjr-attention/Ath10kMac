@@ -7,15 +7,16 @@
 
 const OSString *Ath10kPCIDevice::newModelString() const
 {
-    return OSString::withCString("Ath10k WLAN Adapter");
+    return OSString::withCString(Ath10kNetwork::EthernetAdapterPolicy::kModelName);
 }
 bool Ath10kPCIDevice::configureInterface(IONetworkInterface *interface)
 {
     if (!IOEthernetController::configureInterface(interface))
         return false;
-    interface->setProperty("IOModel", "Ath10k WLAN Adapter");
-    interface->setProperty("IOUserVisibleName", "Ath10k WLAN Adapter");
-    interface->setProperty("Product Name", "Ath10k WLAN Adapter");
+    using Properties = Ath10kNetwork::EthernetInterfaceProperties;
+    interface->setProperty(Properties::kModelKey, Properties::modelName());
+    interface->setProperty(Properties::kUserVisibleNameKey, Properties::userVisibleName());
+    interface->setProperty(Properties::kProductNameKey, Properties::productName());
     return true;
 }
 bool Ath10kPCIDevice::createWorkLoop()
@@ -39,17 +40,21 @@ IOReturn Ath10kPCIDevice::getHardwareAddress(IOEthernetAddress *address)
 UInt32 Ath10kPCIDevice::getFeatures() const
 {
     // Tags stay in the Ethernet frame. Ask macOS for software VLAN handling.
-    return (IOEthernetController::getFeatures() & ~static_cast<UInt32>(kIONetworkFeatureHardwareVlan)) | kIONetworkFeatureSoftwareVlan;
+    return Ath10kNetwork::EthernetAdapterPolicy::features(
+        IOEthernetController::getFeatures(),
+        static_cast<UInt32>(kIONetworkFeatureHardwareVlan),
+        static_cast<UInt32>(kIONetworkFeatureSoftwareVlan));
 }
 IOReturn Ath10kPCIDevice::selectMedium(const IONetworkMedium *medium)
 {
-    if (!medium || medium->getType() != kIOMediumEthernetAuto)
+    if (!medium || !Ath10kNetwork::EthernetMediumPolicy::supports(
+                       medium->getType(), static_cast<UInt32>(kIOMediumEthernetAuto)))
         return kIOReturnUnsupported;
     return setSelectedMedium(medium) ? kIOReturnSuccess : kIOReturnError;
 }
 IOReturn Ath10kPCIDevice::setPromiscuousMode(bool active)
 {
-    return active ? kIOReturnUnsupported : kIOReturnSuccess;
+    return Ath10kNetwork::EthernetCapabilityPolicy::supportsPromiscuousMode(active) ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 IOReturn Ath10kPCIDevice::multicastAction(OSObject *owner, void *mode, void *list, void *count, void *)
 {
@@ -64,11 +69,13 @@ IOReturn Ath10kPCIDevice::multicastAction(OSObject *owner, void *mode, void *lis
 }
 IOReturn Ath10kPCIDevice::setMulticastMode(bool enabled)
 {
+    if (!Ath10kNetwork::EthernetCapabilityPolicy::supportsMulticastFiltering())
+        return kIOReturnUnsupported;
     return _wmiWorkLoop ? _wmiWorkLoop->runAction(multicastAction, this, &enabled, nullptr, nullptr) : kIOReturnNotReady;
 }
 IOReturn Ath10kPCIDevice::setMulticastList(IOEthernetAddress *list, UInt32 count)
 {
-    if (count > 4096 || (count && !list))
+    if (!Ath10kNetwork::EthernetCapabilityPolicy::validMulticastListArguments(count, list != nullptr))
         return kIOReturnBadArgument;
     static_assert(sizeof(IOEthernetAddress) == 6, "Ethernet multicast ABI");
     return _wmiWorkLoop ? _wmiWorkLoop->runAction(multicastAction, this, nullptr, list, &count) : kIOReturnNotReady;
@@ -91,10 +98,8 @@ IOReturn Ath10kPCIDevice::disable(IONetworkInterface *)
 // A change to either input must never overwrite the other input's intent.
 void Ath10kPCIDevice::setNetworkEnabled(bool enabled, bool userIntent)
 {
-    bool &input = userIntent ? _wifiEnabled : _networkEnabled;
-    if (input == enabled)
+    if (!_ethernetAdapter.setEnableIntent(enabled, userIntent))
         return;
-    input = enabled;
     if (!enabled) {
         if (_connection.stage != Ath10k::LinkStage::Disabled && _connection.disconnect == Ath10k::DisconnectStage::None) {
             _connection.diagnostics.cancelOrigin = userIntent ? "wifi-disabled" : "interface-disabled";
@@ -111,17 +116,18 @@ void Ath10kPCIDevice::setNetworkEnabled(bool enabled, bool userIntent)
 }
 void Ath10kPCIDevice::networkLink(bool up)
 {
-    up = up && networkEnabled() && !_connection.cancelRequested && _wmiLive.active && _connection.disconnect == Ath10k::DisconnectStage::None;
+    up = Ath10kNetwork::EthernetLinkPolicy::admitted(
+        up, networkEnabled(), _connection.cancelRequested, _wmiLive.active,
+        _connection.disconnect != Ath10k::DisconnectStage::None);
     if (!up) {
         _dataTXStalled = false;
         flushNetworkRX();
         _rxReorder.reset([](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
         _rxDefrag.reset();
-        _rxBatch.reset();
+        _rxBatch.wipe();
     }
-    if (_networkLinkUp == up)
+    if (!_ethernetAdapter.transitionLink(up))
         return;
-    _networkLinkUp = up;
     if (!up && getOutputQueue()) {
         getOutputQueue()->stop();
         getOutputQueue()->flush();
@@ -148,7 +154,9 @@ bool Ath10kPCIDevice::prepareNetwork()
             return false;
         }
     auto *dict = OSDictionary::withCapacity(1);
-    auto *medium = IONetworkMedium::medium(kIOMediumEthernetAuto, 0);
+    auto *medium = IONetworkMedium::medium(
+        Ath10kNetwork::EthernetMediumPolicy::type(static_cast<UInt32>(kIOMediumEthernetAuto)),
+        Ath10kNetwork::EthernetMediumPolicy::speed());
     if (!dict || !medium) {
         ATH10K_LOG_ERROR("net", "prepare-failed reason=medium-allocation dict=%u medium=%u", dict != nullptr, medium != nullptr);
         if (dict)
@@ -166,10 +174,11 @@ bool Ath10kPCIDevice::prepareNetwork()
         ATH10K_LOG_ERROR("net", "prepare-failed reason=medium-publish");
         return false;
     }
-    setProperty("IOInterfaceName", "Ath10k WLAN Adapter");
-    setProperty("IOModel", "Ath10k WLAN Adapter");
-    setProperty("IOUserVisibleName", "Ath10k WLAN Adapter");
-    setProperty("Product Name", "Ath10k WLAN Adapter");
+    using Properties = Ath10kNetwork::EthernetInterfaceProperties;
+    setProperty(Properties::kInterfaceNameKey, Properties::interfaceName());
+    setProperty(Properties::kModelKey, Properties::modelName());
+    setProperty(Properties::kUserVisibleNameKey, Properties::userVisibleName());
+    setProperty(Properties::kProductNameKey, Properties::productName());
     setLinkStatus(kIONetworkLinkValid);
     // No implicit selection of a nearby open AP. Configuration is explicit and
     // remains disabled in the distributed personality until the user sets it.
@@ -202,14 +211,27 @@ bool Ath10kPCIDevice::prepareNetwork()
         }
     }
     const bool attached = attachInterface(&_networkInterface, false);
-    if (!attached)
+    if (!attached) {
         ATH10K_LOG_ERROR("net", "prepare-failed reason=attach-interface");
-    return attached;
+        return false;
+    }
+    // The current product exposes only the Ethernet adapter. Claim the radio
+    // after interface attachment succeeds; future Airport activation must
+    // explicitly release this lease before it can claim the same hardware.
+    if (!_ethernetAdapter.interfaceDidAttach()) {
+        ATH10K_LOG_ERROR("net", "prepare-failed reason=adapter-ownership-conflict owner=%u",
+                         static_cast<UInt32>(_ethernetAdapter.owner()));
+        detachInterface(_networkInterface, true);
+        _networkInterface->release();
+        _networkInterface = nullptr;
+        return false;
+    }
+    return true;
 }
 void Ath10kPCIDevice::publishConnection()
 {
-    setProperty("Ath10kInterfaceEnabled", _networkEnabled);
-    setProperty("Ath10kWiFiEnabled", _wifiEnabled);
+    setProperty("Ath10kInterfaceEnabled", _ethernetAdapter.interfaceEnabled());
+    setProperty("Ath10kWiFiEnabled", _ethernetAdapter.wifiEnabled());
     setProperty("Ath10kNetworkEnabled", networkEnabled());
     setProperty("Ath10kQoSEnabled", _connection.ap.wmmPresent);
     setProperty("Ath10kWMMParameterCount", _connection.ap.wmmCount, 32);
@@ -299,6 +321,19 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kConnectionMLMEReason", cd.mlmeReason, 32);
     setProperty("Ath10kConnectionMLMESubtype", cd.mlmeSubtype, 32);
     setProperty("Ath10kConnectionMLMEChannel", cd.mlmeChannel, 32);
+    setProperty("Ath10kConnectionMLMESequence", cd.mlmeSequence, 32);
+    setProperty("Ath10kConnectionMLMESnr", cd.mlmeSnr, 32);
+    setProperty("Ath10kConnectionMLMERetry", cd.mlmeRetry);
+    setProperty("Ath10kConnectionMLMEOperatingChannel", cd.mlmeOperatingChannel, 32);
+    setProperty("Ath10kConnectionMLMEDuringScan", cd.mlmeDuringScan);
+    setProperty("Ath10kConnectionMLMEScanGeneration", cd.mlmeScanGeneration, 32);
+    setProperty("Ath10kConnectionMLMEIgnoredOffChannel", cd.mlmeIgnoredOffChannel, 32);
+    setProperty("Ath10kConnectionMLMEDuplicates", cd.mlmeDuplicates, 32);
+    setProperty("Ath10kConnectionStatsTimeouts", cd.statsTimeouts, 32);
+    setProperty("Ath10kConnectionStatsAbandoned", cd.statsAbandoned, 32);
+    setProperty("Ath10kConnectionStatsTimeoutStep", cd.statsTimeoutStep, 32);
+    setProperty("Ath10kConnectionStatsTimeoutWmiOwned", cd.statsTimeoutWmiOwned);
+    setProperty("Ath10kConnectionStatsTimeoutCredits", cd.statsTimeoutCredits, 32);
     setProperty("Ath10kConnectionPeerCreateIssued", _connection.peerCreateIssued);
     setProperty("Ath10kConnectionVdevStartIssued", _connection.vdevStartIssued);
     setProperty("Ath10kConnectionState", _connection.disconnect != Ath10k::DisconnectStage::None ? "disconnecting" : _connection.secure && _connection.stage == Ath10k::LinkStage::Connected ? (_connection.portAuthorized ? "connected-wpa2" : "wpa2-handshake")
@@ -317,6 +352,35 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kSecurityIndRetired", _connection.securityInd.retired);
     setProperty("Ath10kSecurityIndAcknowledged", _connection.securityInd.ack);
     setProperty("Ath10kSecurityIndAction", _connection.securityInd.action);
+    const auto &securityTrace = _connection.securityCommandDiagnostics;
+    setProperty("Ath10kSecurityCommandAttempts", securityTrace.attempts, 32);
+    setProperty("Ath10kSecurityCommandSubmitted", securityTrace.submitted, 32);
+    setProperty("Ath10kSecurityCommandCE3Completions", securityTrace.ce3Completed, 32);
+    setProperty("Ath10kSecurityCommandSECIndications", securityTrace.indications, 32);
+    setProperty("Ath10kSecurityCommandAcceptedSECIndications", securityTrace.acceptedIndications, 32);
+    setProperty("Ath10kSecurityCommandIgnoredSECIndications", securityTrace.ignoredIndications, 32);
+    setProperty("Ath10kSecurityCommandDuplicateSECIndications", securityTrace.duplicateIndications, 32);
+    setProperty("Ath10kSecurityCommandSerial", securityTrace.serial, 32);
+    setProperty("Ath10kSecurityCommandPhase", securityTrace.phase, 32);
+    setProperty("Ath10kSecurityCommandPeer", securityTrace.peer, 32);
+    setProperty("Ath10kSecurityCommandCipher", securityTrace.cipher, 32);
+    setProperty("Ath10kSecurityCommandSecurityGeneration", securityTrace.securityGeneration, 32);
+    setProperty("Ath10kSecurityCommandRXKeyEpoch", securityTrace.rxKeyEpoch, 32);
+    setProperty("Ath10kSecurityCommandPeerIdentityGeneration", securityTrace.peerIdentityGeneration, 32);
+    setProperty("Ath10kSecurityCommandLastAttemptNS", securityTrace.lastAttemptNS, 64);
+    setProperty("Ath10kSecurityCommandLastSubmitNS", securityTrace.lastSubmitNS, 64);
+    setProperty("Ath10kSecurityCommandLastCE3CompleteNS", securityTrace.lastCE3CompleteNS, 64);
+    setProperty("Ath10kSecurityCommandLastSECIndicationNS", securityTrace.lastSECIndicationNS, 64);
+    setProperty("Ath10kSecurityCommandLastAcceptedSECIndicationNS", securityTrace.lastAcceptedSECIndicationNS, 64);
+    setProperty("Ath10kSecurityCommandLastPhase4EchoNS", securityTrace.lastPhase4EchoNS, 64);
+    setProperty("Ath10kSecurityCommandPhase4EchoLatencyNS", securityTrace.phase4EchoLatencyNS, 64);
+    setProperty("Ath10kSecurityCommandInFlight", _connection.securityCommandInFlight);
+    setProperty("Ath10kSecurityCommandActivePhase", _connection.securityCommandPhase, 32);
+    setProperty("Ath10kSecurityCommandSubmitToCE3NS", securityTrace.submitToCE3NS, 64);
+    setProperty("Ath10kSecurityCommandSubmitToSECIndNS", securityTrace.submitToSECIndNS, 64);
+    setProperty("Ath10kSecurityCommandCE3ToSECIndNS", securityTrace.ce3ToSECIndNS, 64);
+    setProperty("Ath10kSecurityCommandCE3BeforeSECIndication", securityTrace.lastCE3BeforeSECIndication);
+    setProperty("Ath10kSecurityCommandLastResult", securityTrace.lastResult);
     setProperty("Ath10kConnectionCancelRequested", _connection.cancelRequested);
     setProperty("Ath10kConnectionVdevStarted", _connection.vdevStarted);
     setProperty("Ath10kConnectionVdevUp", _connection.vdevUp);
@@ -329,7 +393,7 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kConnectionAID", _connection.aid, 32);
     setProperty("Ath10kConnectionPeerCount", _connection.peerCount, 32);
     setProperty("Ath10kConnectionPeerID", _connection.peerId, 32);
-    setProperty("Ath10kEthernetLinkUp", _networkLinkUp);
+    setProperty("Ath10kEthernetLinkUp", networkLinkUp());
     setProperty("Ath10kDataTxPauseMask", _connection.txPauseMask, 32);
     setProperty("Ath10kCSAPhase", Ath10k::channelSwitchPhaseName(_connection.csa.phase));
     setProperty("Ath10kCSAStatus", _connection.csa.status);
@@ -340,8 +404,15 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kCSACompleted", UInt64(_connection.csa.completed), 32);
     setProperty("Ath10kCSARejected", UInt64(_connection.csa.rejected), 32);
     setProperty("Ath10kDataTxPauseEvents", _connection.txPauseEvents, 32);
+    setProperty("Ath10kMulticastOverflow", _connection.multicast.overflow, 32);
+    setProperty("Ath10kMulticastDropped", _connection.multicast.dropped, 32);
     setProperty("Ath10kDataTxPackets", _connection.txPackets, 32);
     setProperty("Ath10kDataTxErrors", _connection.txErrors, 32);
+    // 提交前 CE 快照/同步失败的保守重试次数；持续增长说明硬件可见性异常，
+    // 但仍远小于把整条链路拆掉一次的代价。
+    setProperty("Ath10kDataTxTransientRetries", _connection.stallTransient, 32);
+    setProperty("Ath10kDataTxDoorbellDeferred", _connection.dataDoorbellDeferred, 32);
+    setProperty("Ath10kDataTxDoorbellUnconfirmed", _connection.dataDoorbellUnconfirmed, 32);
     setProperty("Ath10kDataRxPackets", _connection.rxPackets, 32);
     setProperty("Ath10kDataRxDropped", _connection.rxDropped, 32);
     setProperty("Ath10kPacketDMAOwned", _connection.txOwned || _connection.dataPending);
@@ -487,16 +558,8 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kRxDirectBuffers", _perf.rxDirect, 32);
     setProperty("Ath10kRxAssemblyCopies", _perf.rxAssembly, 32);
     UInt32 count = 0, hits = 0, misses = 0, refills = 0, failures = 0;
-    if (_rxReserveLock) {
-        IOSimpleLockLock(_rxReserveLock);
-        count = _rxReserveCount;
-        hits = _perf.reserveHits;
-        misses = _perf.reserveMisses;
-        refills = _perf.reserveRefills;
-        failures = _perf.reserveFailures;
-        IOSimpleLockUnlock(_rxReserveLock);
-    }
-    setProperty("Ath10kRxReserveEnabled", _rxReserveTimer != nullptr);
+    _rxReserveRuntime.snapshot(count, hits, misses, refills, failures);
+    setProperty("Ath10kRxReserveEnabled", _rxReserveRuntime.hasTimer());
     setProperty("Ath10kRxReserveAvailable", count, 32);
     setProperty("Ath10kRxReserveHits", hits, 32);
     setProperty("Ath10kRxReserveMisses", misses, 32);
@@ -527,9 +590,9 @@ void Ath10kPCIDevice::publishConnection()
 }
 UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet, void *)
 {
-    if (powerIOBlocked() || !_networkLinkUp || !networkEnabled() || !_wmiLive.active || _connection.stage != Ath10k::LinkStage::Connected) {
+    if (powerIOBlocked() || !networkLinkUp() || !networkEnabled() || !_wmiLive.active || _connection.stage != Ath10k::LinkStage::Connected) {
         ATH10K_LOG_WARN_RL("tx", 256, "drop reason=link-not-ready stage=%u link=%u enabled=%u active=%u power-blocked=%u",
-                           static_cast<UInt32>(_connection.stage), _networkLinkUp, networkEnabled(), _wmiLive.active, powerIOBlocked());
+                           static_cast<UInt32>(_connection.stage), networkLinkUp(), networkEnabled(), _wmiLive.active, powerIOBlocked());
         freePacket(packet);
         return kIOReturnOutputDropped;
     }
@@ -578,6 +641,19 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet, void *)
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now, &ns);
     const char *error = submitDataPacket(data, length, ns / 1000000u);
+    // 提交前的 CE 快照/同步失败是瞬时状态：先让队列重试同一个 mbuf，
+    // 连续多次仍失败才拆链路。此处不能释放 packet，否则队列重试会用到
+    // 已释放的 mbuf。
+    if (error && Ath10k::dataTxErrorRetryable(error) && _connection.txTransientRetries < Ath10k::kDataTxTransientRetries) {
+        // IOKit keeps this mbuf queued until service(). No DMA completion
+        // is guaranteed after a pre-submit failure, so arm the worker wake.
+        _dataTXStalled = true;
+        ++_connection.txTransientRetries;
+        ++_connection.stallTransient;
+        ATH10K_LOG_WARN_RL("tx", 64, "submit-retry reason=%s retries=%u stage=%u",
+                           error, _connection.txTransientRetries, static_cast<UInt32>(_connection.stage));
+        return kIOReturnOutputStall;
+    }
     freePacket(packet);
     if (error) {
         ATH10K_LOG_ERROR("tx", "submit-failed reason=%s stage=%u security=%u tx-errors=%u",
@@ -589,6 +665,7 @@ UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet, void *)
         // timer will tear down the runtime after this action has returned.
         return kIOReturnOutputDropped;
     }
+    _connection.txTransientRetries = 0;
     return kIOReturnOutputSuccess;
 }
 void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 peer, UInt16 indicatedLength, UInt32 availableBytes, bool discardFlagSource)
@@ -597,7 +674,7 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         return;
     if (!data || availableBytes < 300) {
         _rxBatch.failed = true;
-        Ath10k::rxDrop(_connection, Ath10k::ConnectionState::Length);
+        Ath10k::rxBatchDrop(_connection, _rxBatch, Ath10k::ConnectionState::Length);
         return;
     }
     const UInt32 mode = (Ath10k::connLE32(data + 32) >> 8) & 3;
@@ -619,7 +696,7 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         UInt32 normalized = 0;
         if (!Ath10k::normalizeRawRX(data, availableBytes, indicatedLength, _rxNormalized, normalized)) {
             _rxBatch.failed = true;
-            Ath10k::rxDrop(_connection, Ath10k::ConnectionState::Decap);
+            Ath10k::rxBatchDrop(_connection, _rxBatch, Ath10k::ConnectionState::Decap);
             return;
         }
         data = _rxNormalized;
@@ -627,12 +704,17 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         indicatedLength = 0;
     }
     if (!Ath10k::appendRXBatch(_connection, _rxBatch, data, availableBytes, status, peer, indicatedLength, discardFlagSource)) {
-        setProperty("Ath10kDataRxLastAttention", Ath10k::connLE32(data + 4), 32);
-        setProperty("Ath10kDataRxLastDecap", (Ath10k::connLE32(data + 32) >> 8) & 3, 32);
-        setProperty("Ath10kDataRxLastDescriptorLength", Ath10k::connLE32(data + 24) & 0x3fff, 32);
-        setProperty("Ath10kDataRxLastIndicatedLength", indicatedLength, 32);
-        setProperty("Ath10kDataRxLastPeer", peer, 32);
-        setProperty("Ath10kDataRxLastStatus", status, 32);
+        // 这 6 个属性由对端完全控制的内容触发。每个失败帧都写注册表会被
+        // 空口速率放大（每拍最多 64 帧 × 6 次 setProperty），因此只保留
+        // 首个样本，之后每 256 次刷新一次，其余仅计数。
+        ++_rxServiceScratch.decodeFailures;
+        _rxServiceScratch.decodeFailureValid = true;
+        _rxServiceScratch.lastAttention = Ath10k::connLE32(data + 4);
+        _rxServiceScratch.lastDecap = (Ath10k::connLE32(data + 32) >> 8) & 3;
+        _rxServiceScratch.lastDescriptorLength = Ath10k::connLE32(data + 24) & 0x3fff;
+        _rxServiceScratch.lastIndicatedLength = indicatedLength;
+        _rxServiceScratch.lastPeer = peer;
+        _rxServiceScratch.lastStatus = status;
     }
 }
 void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
@@ -644,15 +726,13 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
         Ath10k::rxDrop(s, Ath10k::ConnectionState::Key);
         return;
     }
-    UInt32 eapols = 0;
     if (s.secure)
         for (UInt32 i = 0; i < b.count; ++i) {
             const UInt8 *frame = b.data + b.offsets[i];
             if (frame[12] == 0x88 && frame[13] == 0x8e) {
-                ++eapols;
                 if (b.lengths[i] > 512 || !Ath10k::sameMAC(frame + 6, s.bssid)) {
-                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-invalid length=%u batch=%u eapols=%u stage=%u",
-                                       b.lengths[i], b.count, eapols, static_cast<UInt32>(s.stage));
+                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-invalid length=%u batch=%u index=%u stage=%u",
+                                       b.lengths[i], b.count, i, static_cast<UInt32>(s.stage));
                     Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                     return;
                 }
@@ -664,10 +744,8 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 return;
             }
         }
-    if (eapols > 4 - s.eapolCount) {
-        Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
-        return;
-    }
+    // 队列满时只丢该帧（下面的逐帧分支已经处理），不再整批丢弃：同批次的
+    // 普通数据帧不应因为握手报文拥塞被一起丢掉。
     if (!Ath10k::acceptSecureRX(s, b.descriptor, b.data + b.offsets[0], b.lengths[0], b.peer)) {
         if (s.rxLastReason == Ath10k::ConnectionState::Security) {
             s.rxSecurity.msduCount = b.count;
@@ -690,11 +768,23 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                 continue;
             }
+            // 内核只检查 EAPOL-Key 的结构和 RSN 描述符。Replay Counter、M3
+            // 和 MIC 的可信性由 Supplicant 判定；在 MIC 验证前，绝不推进任何
+            // 可信重放状态，也不设置可用于 Authorize 的 M3 标记。
+            UInt16 keyInfo = 0;
+            UInt64 replay = 0;
+            if (!Ath10k::eapolKeyHeader(frame, length, keyInfo, replay)) {
+                if (++s.eapolTypeDrops == 1)
+                    ATH10K_LOG_WARN_RL("rx", 32, "eapol-type-drop length=%u key-info=0x%04x dropped=%u",
+                                       length, keyInfo, s.eapolTypeDrops);
+                Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
+                continue;
+            }
             bcopy(frame, s.eapolFrames[s.eapolWrite], length);
             s.eapolLength[s.eapolWrite] = static_cast<UInt16>(length);
             s.eapolWrite = (s.eapolWrite + 1) % 4;
             ++s.eapolCount;
-        } else if (_networkLinkUp && (!s.secure || s.portAuthorized)) {
+        } else if (networkLinkUp() && (!s.secure || s.portAuthorized)) {
             if (!s.multicast.accepts(frame)) {
                 ++s.multicast.dropped;
                 continue;
@@ -707,9 +797,9 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 continue;
             }
             const UInt64 started = Ath10k::uptimeNS();
-            _networkInterface->inputPacket(packet, length, _rxDeliveryBatch ? IONetworkInterface::kInputOptionQueuePacket : 0);
+            _networkInterface->inputPacket(packet, length, _ethernetAdapter.rxBatchEnabled() ? IONetworkInterface::kInputOptionQueuePacket : 0);
             _perf.delivery.add(Ath10k::uptimeNS() - started);
-            if (_rxDeliveryBatch && ++_rxDeliveryQueued >= Ath10k::kRXDeliveryBatchLimit)
+            if (_ethernetAdapter.noteRXPacketQueued(Ath10k::kRXDeliveryBatchLimit))
                 flushNetworkRX();
             ++s.rxPackets;
             s.rxBytes += length;
@@ -719,14 +809,14 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
 }
 void Ath10kPCIDevice::flushNetworkRX()
 {
-    if (!_rxDeliveryQueued)
+    const UInt32 queued = _ethernetAdapter.takeRXQueuedForFlush();
+    if (!queued)
         return;
     if (_networkInterface)
         _networkInterface->flushInputQueue();
     ++_perf.rxFlushes;
-    if (_rxDeliveryQueued > _perf.rxFlushMax)
-        _perf.rxFlushMax = _rxDeliveryQueued;
-    _rxDeliveryQueued = 0;
+    if (queued > _perf.rxFlushMax)
+        _perf.rxFlushMax = queued;
 }
 void Ath10kPCIDevice::finishNetworkRX()
 {
@@ -1003,6 +1093,8 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         s.disconnect = Ath10k::DisconnectStage::Drain;
         s.sinceMs = nowMs;
         s.submitted = false;
+        s.securityCommandInFlight = false;
+        s.securityCommandPhase = 0;
         s.portAuthorized = false;
         networkLink(false);
         s.diagnostics.lastDisconnectReason = Ath10k::connectionHasError(s) ? s.error : "connection-cancelled";
@@ -1010,8 +1102,8 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         s.diagnostics.lastDisconnectStage = static_cast<UInt32>(s.stage);
         s.diagnostics.lastDisconnectSecurity = s.securityPhase;
         s.diagnostics.lastDisconnectPeers = s.peerCount;
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] disconnect-begin reason=%s stage=%u security=%u peers=%u\n",
-                          s.error, static_cast<UInt32>(s.stage), s.securityPhase, s.peerCount);
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] disconnect-begin reason=%s stage=%u security=%u peers=%u\n",
+                                 s.error, static_cast<UInt32>(s.stage), s.securityPhase, s.peerCount);
     }
     if (s.disconnect != Ath10k::DisconnectStage::None)
         return serviceDisconnect(nowMs);
@@ -1089,6 +1181,8 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         if (!s.submitted) {
             if (s.txOwned || s.wmiOwned || s.dataPending || !_wmiScan.completed || _wmiScan.txOwned || _wmi.credits.outstanding)
                 return nullptr;
+            if (s.securityPhase <= 2 && s.securityCommandInFlight)
+                return "security-command-overlap";
             UInt32 bytes = Ath10k::buildSecurityWMI(static_cast<UInt8 *>(_connectionCommand.virtualAddress()), 256, _htcWMIControl.endpoint, s);
             if (!bytes)
                 return "security-command-build";
@@ -1099,9 +1193,53 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             }
             s.submitted = true;
             s.securityAck = false;
+            if (s.securityPhase <= 2) {
+                s.securityCommandPhase = static_cast<UInt8>(s.securityPhase);
+                s.securityCommandInFlight = true;
+            }
+            const bool keyInstall = s.securityPhase <= 2;
+            auto &securityTrace = s.securityCommandDiagnostics;
+            if (keyInstall) {
+                ++securityTrace.attempts;
+                securityTrace.phase = static_cast<UInt8>(s.securityPhase);
+                securityTrace.peer = s.peerId;
+                securityTrace.cipher = s.securityPhase == 2 ? s.groupCipher : AthSecurity::cipherCCMP;
+                securityTrace.securityGeneration = s.securityGeneration;
+                securityTrace.rxKeyEpoch = s.rxKeyEpoch;
+                securityTrace.peerIdentityGeneration = s.peerIdentityGeneration;
+                securityTrace.lastAttemptNS = Ath10k::uptimeNS();
+                if (s.securityPhase == 1) {
+                    securityTrace.lastPhase4EchoNS = 0;
+                    securityTrace.phase4EchoLatencyNS = 0;
+                }
+                securityTrace.lastResult = "submit-attempt";
+            }
             const char *error = submitNetworkCE(3, _connectionCommand, bytes, s.wmiNext);
-            if (error)
+            if (error) {
+                if (keyInstall)
+                    securityTrace.lastResult = "submit-error";
+                s.securityCommandInFlight = false;
+                s.securityCommandPhase = 0;
                 return error;
+            }
+            if (s.securityPhase == 4)
+                _connectionEcho.startedNS = Ath10k::uptimeNS();
+            if (keyInstall) {
+                ++s.securityCommandSerial;
+                if (!s.securityCommandSerial)
+                    ++s.securityCommandSerial;
+                ++securityTrace.submitted;
+                securityTrace.serial = s.securityCommandSerial;
+                securityTrace.lastSubmitNS = Ath10k::uptimeNS();
+                securityTrace.lastCE3CompleteNS = 0;
+                securityTrace.lastSECIndicationNS = 0;
+                securityTrace.lastAcceptedSECIndicationNS = 0;
+                securityTrace.submitToCE3NS = 0;
+                securityTrace.submitToSECIndNS = 0;
+                securityTrace.ce3ToSECIndNS = 0;
+                securityTrace.lastCE3BeforeSECIndication = false;
+                securityTrace.lastResult = "submitted";
+            }
             ++s.wmiSequence;
             return nullptr;
         }
@@ -1114,10 +1252,22 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             if (!_connectionCommand.syncFromDevice() || !_ceSrcRings[3].syncFromDevice())
                 return "security-ce-sync";
             s.wmiOwned = false;
+            if (s.securityPhase <= 2)
+                Ath10k::recordSecurityCommandCE3Completion(s, Ath10k::uptimeNS());
             AthSecurity::wipe(_connectionCommand.virtualAddress(), 256);
         }
-        if (s.securityPhase <= 2 && !s.securityAck)
-            return nullptr;
+        if (s.securityPhase <= 2) {
+            if (!s.securityCommandInFlight || s.securityCommandPhase != s.securityPhase)
+                return "security-command-state";
+            if (!s.securityAck)
+                return nullptr;
+            // Both independent conditions are now satisfied: CE3 ownership was
+            // returned above and the matching local phase observed SEC_IND.
+            // This is not a firmware correlation token; same-phase stale SEC_IND
+            // remains indistinguishable without a protocol field or barrier.
+            s.securityCommandInFlight = false;
+            s.securityCommandPhase = 0;
+        }
         if (s.securityPhase == 4 && (!_connectionEcho.replyReceived || (s.rekeyKind && _rxSetup.pendingMPDUs)))
             return nullptr;
         if (s.securityPhase == 1) {
@@ -1143,7 +1293,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
                 flushNetworkRX();
                 _rxReorder.discardForKeyChange([](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
                 _rxDefrag.reset();
-                _rxBatch.reset();
+                _rxBatch.wipe();
                 if (s.rekeyKind == 2) {
                     bzero(s.pairPN, sizeof(s.pairPN));
                     bzero(s.pairSeqValid, sizeof(s.pairSeqValid));
@@ -1163,8 +1313,8 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             ++s.rxKeyEpoch;
             s.portAuthorized = true;
             networkLink(true);
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] port-authorized generation=%u peer=%u peers=%u channel=%u ap-step=%u\n",
-                              s.securityGeneration, s.peerId, s.peerCount, s.operatingChannel, s.maintenance.step);
+            ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] port-authorized generation=%u peer=%u peers=%u channel=%u ap-step=%u\n",
+                                     s.securityGeneration, s.peerId, s.peerCount, s.operatingChannel, s.maintenance.step);
             if (getOutputQueue())
                 getOutputQueue()->service(1);
         }
@@ -1188,7 +1338,11 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         if (!_connectionCommand.allocated() && !_connectionCommand.allocate(256, 128, _dmaMapper))
             return "connection-command-allocation";
     }
-    if (nowMs - s.sinceMs >= 5000 && !s.wmiOwned && !s.txOwned) {
+    // 只有命令真正发出子之后才按 5 s 计时；还没提交（在等 CE、信用或 TX
+    // pause）时用更长的上界，避免把排队时间误判成阶段超时。
+    const UInt64 timeoutBase = (s.submitted && s.stageSubmitMs) ? s.stageSubmitMs : s.sinceMs;
+    const UInt64 timeoutWindow = s.submitted ? 5000 : 15000;
+    if (nowMs >= timeoutBase && nowMs - timeoutBase >= timeoutWindow && !s.wmiOwned && !s.txOwned) {
         Ath10k::connectionFailure(s, "connection-stage-timeout");
         s.cancelRequested = true;
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: [connection] timeout stage=%u cmd=0x%x start-reply=%u peer-mapped=%u echo-reply=%u peers=%u\n",
@@ -1215,6 +1369,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             if (!length)
                 return "management-build";
             s.submitted = true;
+            s.stageSubmitMs = nowMs;
             const char *error = submitNetworkPacket(frame, length, true, nowMs);
             if (error)
                 return error;
@@ -1239,6 +1394,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
             if (s.stage == LinkStage::Peer)
                 s.peerCreateIssued = true;
             s.submitted = true;
+            s.stageSubmitMs = nowMs;
             const char *error = submitNetworkCE(3, _connectionCommand, bytes, s.wmiNext);
             if (error)
                 return error;
@@ -1291,7 +1447,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         s.maintenance.blocked = true;
         s.portAuthorized = !s.secure;
         networkLink(!s.secure);
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] association-complete aid=%u peer=%u; controlled port follows security state\n", s.aid, s.peerId);
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] association-complete aid=%u peer=%u; controlled port follows security state\n", s.aid, s.peerId);
     }
     publishConnection();
     return nullptr;
@@ -1450,8 +1606,28 @@ const char *Ath10kPCIDevice::serviceStatsMaintenance(UInt64 nowMs)
         ++m.generation;
         m.sinceMs = nowMs;
     }
-    if (nowMs - m.sinceMs >= 5000)
+    if (nowMs >= m.sinceMs && nowMs - m.sinceMs >= Ath10k::kStatsMaintenanceHostMs) {
+        auto &d = s.diagnostics;
+        ++d.statsTimeouts;
+        d.statsTimeoutStep = m.step;
+        d.statsTimeoutWmiOwned = s.wmiOwned;
+        d.statsTimeoutCredits = _wmi.credits.outstanding;
+        ATH10K_LOG_WARN_RL("conn", 32, "stats-timeout step=%u wmi-owned=%u credits=%u submitted=%u",
+                           m.step, s.wmiOwned, _wmi.credits.outstanding, m.submitted);
+        // Once CE3 and the WMI credit are returned, only the optional ECHO
+        // reply is missing. Abandoning that informational query is safe and
+        // must not reset the whole firmware runtime.
+        if (!s.wmiOwned && !_wmi.credits.outstanding) {
+            ++d.statsAbandoned;
+            _connectionEcho = {};
+            m.step = 0;
+            m.submitted = false;
+            m.nextMs = nowMs + 10000;
+            publishConnection();
+            return nullptr;
+        }
         return "stats-maintenance-timeout";
+    }
     if (!m.submitted) {
         if (s.wmiOwned || _wmi.credits.outstanding)
             return nullptr;
@@ -1655,7 +1831,7 @@ const char *Ath10kPCIDevice::serviceChannelSwitch(UInt64 nowMs)
         c.phase = P::Drain;
         c.sinceMs = nowMs;
         c.status = "draining";
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] channel-switch-drain old=%u new=%u center=%u width=%u mode=%u\n", s.operatingChannel, c.primary, c.center, c.width, c.mode);
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] channel-switch-drain old=%u new=%u center=%u width=%u mode=%u\n", s.operatingChannel, c.primary, c.center, c.width, c.mode);
     }
     if (nowMs - c.sinceMs >= 5000) {
         // Unknown DMA ownership is escalated to the existing quiesce path.
@@ -1684,7 +1860,7 @@ const char *Ath10kPCIDevice::serviceChannelSwitch(UInt64 nowMs)
         s.lastBeaconMs = nowMs;
         if (!s.radio.powerBlocked && getOutputQueue())
             getOutputQueue()->service(1);
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] channel-switch-complete channel=%u center=%u width=%u; keys/replay state retained\n", s.operatingChannel, s.centerChannel, s.width);
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] channel-switch-complete channel=%u center=%u width=%u; keys/replay state retained\n", s.operatingChannel, s.centerChannel, s.width);
         publishConnection();
         return nullptr;
     }
@@ -1864,7 +2040,7 @@ const char *Ath10kPCIDevice::serviceDisconnect(UInt64 nowMs)
         Ath10k::resetDisconnected(s);
         _connectionEcho = {};
         _controlOwner = nullptr;
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] disconnect-complete count=%u; runtime and RX ring retained, ready to reconnect\n", s.disconnectCount);
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] disconnect-complete count=%u; runtime and RX ring retained, ready to reconnect\n", s.disconnectCount);
     } else {
         s.disconnect = static_cast<DisconnectStage>(static_cast<UInt32>(s.disconnect) + 1);
         if (!s.secure && s.disconnect == DisconnectStage::ClearPair)
@@ -1933,6 +2109,7 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data, UInt32 bytes, U
     if (!_ceSrcRings[4].syncForDevice())
         return "data-tx-ring-publish";
     const UInt32 next = Ath10k::ceRingNext(s.dataWrite, entries);
+    const UInt32 previousWrite = s.dataWrite, previousHigh = s.dataHigh;
     slot = {};
     slot.id = s.txId;
     slot.ceNext = next;
@@ -1943,12 +2120,28 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data, UInt32 bytes, U
     s.dataWrite = next;
     if (s.dataPending > s.dataHigh)
         s.dataHigh = s.dataPending;
-    // Quarantine on any ambiguous write: ownership precedes the doorbell.
+    // The MMIO access hook can reject a write before it reaches the device
+    // (for example during a transient power transition). In that case no
+    // ownership was transferred and the queue may safely retry the same mbuf.
+    // Once the write is granted, descriptor ownership is committed: a stale
+    // readback is held as pending until serviceDataTX observes it or times out.
     OSSynchronizeIO();
     UInt32 back = 0xffffffffu;
     const UInt32 address = Ath10k::ceBaseAddress(4) + Ath10k::kCESrcWriteIndex;
-    if (!_regs.write32(address, next) || !_regs.read32(address, back) || back != next)
-        return "data-tx-doorbell";
+    const auto writeResult = _regs.write32Result(address, next);
+    if (writeResult != Ath10kRegisterIO::AccessResult::Granted) {
+        slot = {};
+        --s.dataPending;
+        s.dataWrite = previousWrite;
+        s.dataHigh = previousHigh;
+        ++s.dataDoorbellDeferred;
+        return "data-tx-doorbell-retryable";
+    }
+    if (_regs.read32Result(address, back) != Ath10kRegisterIO::AccessResult::Granted || back != next) {
+        ++s.dataDoorbellUnconfirmed;
+        ATH10K_LOG_WARN_RL("tx", 64, "doorbell-unconfirmed next=%u readback=%u pending=%u",
+                           next, back, s.dataPending);
+    }
     if (tid < 8)
         ++s.txTID[tid];
     ++s.txAC[tid < 8 ? Ath10k::txAccessCategory(tid) : 0];
@@ -1963,7 +2156,7 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
     // completion can arrive while radio/management/EAPOL still blocks TX.
     // Retry from the worker even with no outstanding DMA descriptors.
     auto resumeQueue = [&]() {
-        if (_dataTXStalled && networkEnabled() && _networkLinkUp && _wmiLive.active && !powerIOBlocked() && !Ath10k::dataTXBlocked(s) && s.dataPending <= Ath10k::kDataTxSlots * 3 / 4 && getOutputQueue()) {
+        if (_dataTXStalled && networkEnabled() && networkLinkUp() && _wmiLive.active && !powerIOBlocked() && !Ath10k::dataTXBlocked(s) && s.dataPending <= Ath10k::kDataTxSlots * 3 / 4 && getOutputQueue()) {
             _dataTXStalled = false;
             s.txWakePending = false;
             ++_perf.txWakeups;
@@ -1974,7 +2167,7 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
         s.dataStallArmed = false;
         // A lost firmware WAKE can stall the first packet, before any DMA
         // is posted. Bound this case only when the host actually has demand.
-        if (_dataTXStalled && networkEnabled() && _networkLinkUp && _wmiLive.active && s.txPauseMask && s.stage == Ath10k::LinkStage::Connected && s.portAuthorized && !s.cancelRequested && s.disconnect == Ath10k::DisconnectStage::None) {
+        if (_dataTXStalled && networkEnabled() && networkLinkUp() && _wmiLive.active && s.txPauseMask && s.stage == Ath10k::LinkStage::Connected && s.portAuthorized && !s.cancelRequested && s.disconnect == Ath10k::DisconnectStage::None) {
             if (!s.dataPauseArmed) {
                 s.dataPauseArmed = true;
                 s.dataPauseSinceMs = nowMs;
@@ -1991,11 +2184,22 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
         return nullptr;
     }
     const UInt32 entries = Ath10k::kCEHostConfig[4].srcEntries, mask = entries - 1;
+    auto oldestPendingAge = [&]() {
+        UInt64 age = 0;
+        for (const auto &slot : s.dataTX)
+            if (slot.owned && nowMs >= slot.sinceMs && nowMs - slot.sinceMs > age)
+                age = nowMs - slot.sinceMs;
+        return age;
+    };
     Ath10k::CESnapshot snap {};
     if (!Ath10k::readCESnapshot(_regs, 4, snap) || !validateBMIPipeStructure(4, snap) || snap.srcWriteIndex != s.dataWrite || snap.currentSrcRead >= entries) {
-        ATH10K_LOG_ERROR("tx", "completion-ce-invalid ce=4 write=%u expected-write=%u read=%u entries=%u pending=%u",
-                         snap.srcWriteIndex, s.dataWrite, snap.currentSrcRead, entries, s.dataPending);
-        return "data-tx-completion-ce";
+        ATH10K_LOG_ERROR_RL("tx", 64, "completion-ce-invalid ce=4 write=%u expected-write=%u read=%u entries=%u pending=%u",
+                            snap.srcWriteIndex, s.dataWrite, snap.currentSrcRead, entries, s.dataPending);
+        if (oldestPendingAge() >= 5000) {
+            ++s.dataTimeouts;
+            return "data-tx-completion-ce-timeout";
+        }
+        return nullptr;
     }
     const UInt32 moved = (snap.currentSrcRead - s.dataRead) & mask, queued = (s.dataWrite - s.dataRead) & mask;
     if (moved > queued) {
@@ -2003,8 +2207,15 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
                          snap.currentSrcRead, s.dataRead, s.dataWrite, moved, queued, s.dataPending);
         return "data-tx-ce-overrun";
     }
-    if (moved && !_ceSrcRings[4].syncFromDevice())
-        return "data-tx-completion-sync";
+    if (moved && !_ceSrcRings[4].syncFromDevice()) {
+        if (oldestPendingAge() >= 5000) {
+            ++s.dataTimeouts;
+            ATH10K_LOG_ERROR("tx", "completion-sync-timeout ce=4 read=%u data-read=%u write=%u pending=%u oldest-age-ms=%llu",
+                             snap.currentSrcRead, s.dataRead, s.dataWrite, s.dataPending, oldestPendingAge());
+            return "data-tx-completion-sync-timeout";
+        }
+        return nullptr;
+    }
     const bool blocked = s.txPauseMask || !_wmiScan.completed;
     bool progress = false;
     UInt32 oldest = Ath10k::kDataTxSlots;
@@ -2023,8 +2234,15 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
         if (!slot.ceConsumed) {
             const UInt32 distance = (slot.ceNext - s.dataRead) & mask;
             if (distance && distance <= moved) {
-                if (!_dataBuffers[i].command.syncFromDevice())
-                    return "data-tx-command-sync";
+                if (!_dataBuffers[i].command.syncFromDevice()) {
+                    if (oldestPendingAge() >= 5000) {
+                        ++s.dataTimeouts;
+                        ATH10K_LOG_ERROR("tx", "command-sync-timeout slot=%u pending=%u age-ms=%llu bytes=%u",
+                                         i, s.dataPending, nowMs - slot.sinceMs, slot.bytes);
+                        return "data-tx-command-sync-timeout";
+                    }
+                    return nullptr;
+                }
                 slot.ceConsumed = true;
                 progress = true;
                 const UInt64 latency = nowMs - slot.sinceMs;

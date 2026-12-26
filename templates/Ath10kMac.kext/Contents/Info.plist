@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Ath10kMac</string>
 	<key>CFBundleIdentifier</key>
-	<string>br.com.jonasw8.driver.ath10kmac</string>
+	<string>com.github.zjr-attention.Ath10kMac.ethernet</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -15,11 +15,11 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.0.16</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.0.16</string>
 	<key>OSBundleCompatibleVersion</key>
-	<string>1.0.0</string>
+	<string>1.0.16</string>
 	<key>OSBundleRequired</key>
 	<string>Network-Root</string>
 	<key>OSBundleLibraries</key>
@@ -42,7 +42,7 @@
 		<key>QCA6174</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
-			<string>br.com.jonasw8.driver.ath10kmac</string>
+			<string>com.github.zjr-attention.Ath10kMac.ethernet</string>
 			<key>IOClass</key>
 			<string>Ath10kPCIDevice</string>
 			<key>IOPCIMatch</key>
@@ -56,14 +56,18 @@
 			<key>Ath10kOpenConnect</key>
 			<false/>
 			<key>Ath10kStationDFS</key>
-			<true/>
+			<false/>
 			<key>Ath10kBeaconTimeoutMs</key>
 			<integer>30000</integer>
+			<key>Ath10kControlAdminOnly</key>
+			<false/>
+			<key>Ath10kPublishBSSDetails</key>
+			<false/>
 		</dict>
 		<key>QCA9377</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
-			<string>br.com.jonasw8.driver.ath10kmac</string>
+			<string>com.github.zjr-attention.Ath10kMac.ethernet</string>
 			<key>IOClass</key>
 			<string>Ath10kPCIDevice</string>
 			<key>IOPCIMatch</key>
@@ -77,9 +81,13 @@
 			<key>Ath10kOpenConnect</key>
 			<false/>
 			<key>Ath10kStationDFS</key>
-			<true/>
+			<false/>
 			<key>Ath10kBeaconTimeoutMs</key>
 			<integer>30000</integer>
+			<key>Ath10kControlAdminOnly</key>
+			<false/>
+			<key>Ath10kPublishBSSDetails</key>
+			<false/>
 		</dict>
 	</dict>
 </dict>

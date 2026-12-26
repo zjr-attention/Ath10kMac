@@ -3,6 +3,7 @@
 #include "Ath10kScanPlan.hpp"
 #include "Ath10kInPlace.hpp"
 #include "../shared/Ath10kSecurity.hpp"
+#include "../wireless/Ath10kStationEngine.hpp"
 namespace Ath10k {
 static constexpr UInt32 kWMIBSSMax = 64;
 struct WMIBSS {
@@ -325,7 +326,13 @@ inline void recordWMIBSS(WMIBSSCache &cache, const UInt8 *f, UInt32 bytes,
     // cache, the pending scan list, or the connected-scan merge, so no
     // unsupported entry can ever reach a connect decision or the UI.
     const bool openNetwork = !candidate.privacy && !candidate.rsnPresent && !candidate.wpaPresent;
-    if (!openNetwork && !AthSecurity::supportsWPA2(candidate.rsn, candidate.rsnLength)) {
+    const auto parsedRSN = AthSecurity::inspectWPA2(candidate.rsn, candidate.rsnLength);
+    const Ath10kWireless::BSSSecuritySnapshot security {
+        parsedRSN.valid, parsedRSN.ccmpPairwise, parsedRSN.pskAKM,
+        parsedRSN.managementFrameProtectionRequired, parsedRSN.peerKeyEnabled,
+        parsedRSN.extendedKeyID, parsedRSN.groupCipher
+    };
+    if (!openNetwork && !Ath10kWireless::RSNCompatibilityPolicy::supportsWPA2PSKCCMP(security)) {
         ++cache.unsupportedDropped;
         ATH10K_LOG_INFO_RL("bss", 64, "unsupported-security-dropped channel=%u snr=%u total=%u",
                            candidate.rxChannel, candidate.snr, cache.unsupportedDropped);

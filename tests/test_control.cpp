@@ -4,6 +4,7 @@
 #include <memory>
 #include "Ath10kWMI.hpp"
 #include "../src/shared/Ath10kControl.hpp"
+#include "../src/network/Ath10kAdapter.hpp"
 // Native IOKit logger; the extracted handler now records protocol metadata.
 inline void IOLog(const char *, ...) { }
 using IOReturn = int;
@@ -38,17 +39,19 @@ public:
         UInt32 htCapability = 1, vhtCapability = 0, rfChains = 1;
         Ath10k::HTCCreditState credits {};
     } _wmi;
-    bool _networkLinkUp = false, _networkEnabled = true, blocked = false;
-    bool _wifiEnabled = true;
+    bool _networkLinkUp = false, blocked = false;
+    Ath10kNetwork::AdapterOwnership _adapterOwnership {};
+    Ath10kNetwork::EthernetAdapter<> _ethernetAdapter {_adapterOwnership};
     bool inactive = false, _pmStopping = false;
     void *_wmiWorkLoop = this;
     bool isInactive() { return inactive; }
-    bool networkEnabled() const { return _networkEnabled && _wifiEnabled; }
+    bool networkEnabled() const { return _ethernetAdapter.networkEnabled(); }
+    bool networkLinkUp() const { return _networkLinkUp; }
     bool powerIOBlocked() { return blocked; }
     IOUserClient *_controlOwner = nullptr;
     void setNetworkEnabled(bool, bool);
     static IOReturn controlAction(OSObject *, void *, void *, void *, void *);
-    Ath10kPCIDevice() { _wmiScan.completed = true; }
+    Ath10kPCIDevice() { _wmiScan.completed = true; _ethernetAdapter.setEnableIntent(true, false); }
     void fillControlInfo(AthControl::Response &) { }
     bool requestDeviceRestart() { return false; }
     void publishConnection() { }
@@ -82,7 +85,7 @@ static void wifiIntentTests()
     d._networkLinkUp = true;
     d._wmiScan.completed = false;
     d._controlOwner = &a;
-    assert(call(WiFiEnabled) == 0 && !(o.flags & 1024) && !d._wifiEnabled && d._networkEnabled);
+    assert(call(WiFiEnabled) == 0 && !(o.flags & 1024) && !d._ethernetAdapter.wifiEnabled() && d._ethernetAdapter.interfaceEnabled());
     assert(!d._networkLinkUp && s.cancelRequested && !s.portAuthorized && d._wmiScan.cancelRequested);
     d.setNetworkEnabled(false, false);
     d.setNetworkEnabled(true, false);
@@ -92,7 +95,7 @@ static void wifiIntentTests()
     r.index = 1;
     assert(call(Scan) == 0);
     d.setNetworkEnabled(false, false);
-    assert(call(WiFiEnabled) == 0 && d._wifiEnabled && !d.networkEnabled());
+    assert(call(WiFiEnabled) == 0 && d._ethernetAdapter.wifiEnabled() && !d.networkEnabled());
     r.index = 0;
     assert(call(Status) == 0 && !(o.flags & 1024));
     d.setNetworkEnabled(true, false);
@@ -102,7 +105,7 @@ static void wifiIntentTests()
     Ath10k::resetDisconnected(s);
     d._wmiScan.completed = true;
     d.setNetworkEnabled(false, false);
-    assert(d._wifiEnabled && !d.networkEnabled());
+    assert(d._ethernetAdapter.wifiEnabled() && !d.networkEnabled());
     assert(call(Scan) == kIOReturnNotReady);
     d.setNetworkEnabled(true, false);
     assert(call(Scan) == 0);
@@ -194,7 +197,12 @@ static void extensionTests()
     assert(call(RekeyGroup) == kIOReturnBusy && s.portAuthorized);
     s.stats.step = 0;
     const auto rxEpoch = s.rxKeyEpoch;
+    // 组重密钥只更新组密钥：载荷里的 TK 字段（此处故意写成非零）不得覆盖
+    // 已安装的成对密钥，否则阶段机一旦调整就会装进全 0 的单播密钥。
+    memset(s.temporalKey, 0x5a, sizeof(s.temporalKey));
+    memset(r.data, 0xff, 16);
     assert(call(RekeyGroup) == 0 && d._wmiScan.cancelRequested && s.rekeyKind == 1 && s.securityPhase == 2 && !s.portAuthorized && s.rxKeyEpoch == rxEpoch + 1);
+    assert(s.temporalKey[0] == 0x5a && s.temporalKey[15] == 0x5a);
     assert(call(RekeyGroup) == kIOReturnBusy);
     d._wmiScan.completed = true;
     s.rekeyKind = 0;
@@ -205,7 +213,13 @@ static void extensionTests()
     s.groupIndex = 1;
     assert(call(RekeyGroup) == kIOReturnBadArgument);
     memset(r.data, 0x26, 16);
+    assert(call(RekeyPair) == kIOReturnNotReady); // PairKeys without delivered M3 is rejected.
+    s.eapolDeliveredM3 = true;
+    s.eapolDeliveredM3Replay = s.eapolM3Replay; // authenticated replay must strictly advance
+    assert(call(RekeyPair) == kIOReturnNotReady);
+    s.eapolDeliveredM3Replay = 19;
     assert(call(RekeyPair) == 0 && s.rekeyKind == 2 && s.rekeySkipGroup && s.securityPhase == 1);
+    assert(s.eapolM3Verified && s.eapolM3Replay == 19 && !s.eapolDeliveredM3);
     r.length = 0;
     assert(call(Cancel) == 0 && s.cancelRequested && d._wmiLive.active);
 }
@@ -233,7 +247,7 @@ int main()
         x.blocked = true;
         assert(invoke(Status) == 0);
         assert(invoke(Scan) == kIOReturnNotReady);
-        assert(invoke(WiFiEnabled) == kIOReturnNotReady && x._networkEnabled);
+        assert(invoke(WiFiEnabled) == kIOReturnNotReady && x.networkEnabled());
         x.blocked = false;
         x._wmiLive.active = false;
         x._wmiLive.prepared = true;
@@ -253,7 +267,7 @@ int main()
     r.version = version;
     assert(call(Status) == 0 && o.version == version && o.flags == (131 | 512 | 1024 | 2048));
     r.index = 0;
-    assert(call(WiFiEnabled) == 0 && !d._wifiEnabled && d._networkEnabled);
+    assert(call(WiFiEnabled) == 0 && !d._ethernetAdapter.wifiEnabled() && d._ethernetAdapter.interfaceEnabled());
     r.index = 1;
     assert(call(WiFiEnabled) == 0 && d.networkEnabled());
     r.index = 2;
@@ -332,15 +346,45 @@ int main()
     s.eapolLength[0] = 20;
     s.eapolFrames[0][0] = 42;
     assert(call(ReceiveEAPOL) == 0 && o.length == 20 && o.data[0] == 42 && s.eapolFrames[0][0] == 0);
+    assert(!s.eapolDeliveredM3 && !s.eapolM3Verified);
     r.length = 55;
     assert(call(InstallKeys) == kIOReturnBadArgument);
     r.length = 56;
     r.data[48] = AthSecurity::cipherCCMP;
     r.data[49] = 4;
     assert(call(InstallKeys) == kIOReturnBadArgument);
+    // GTK 索引 0 保留给 pairwise key：1..3 之外必须拒绝。
+    r.data[49] = 0;
+    assert(call(InstallKeys) == kIOReturnBadArgument);
     r.data[49] = 1;
     r.data[50] = 9;
+    assert(call(InstallKeys) == kIOReturnNotReady); // no MIC-verified M3 delivery
+
+    // A structurally valid M3 is only a delivery candidate, not trusted state.
+    auto queueKey = [&](UInt16 keyInfo, UInt64 replay) {
+        s.eapolWrite = s.eapolRead;
+        UInt8 *f = s.eapolFrames[s.eapolWrite];
+        memset(f, 0, 113);
+        memcpy(f, s.bssid, 6);
+        memcpy(f + 6, s.local, 6);
+        f[12] = 0x88; f[13] = 0x8e;
+        f[14] = 2; f[15] = 3; f[16] = 0; f[17] = 95; f[18] = 2;
+        f[19] = static_cast<UInt8>(keyInfo >> 8); f[20] = static_cast<UInt8>(keyInfo);
+        for (unsigned i = 0; i < 8; ++i) f[23 + i] = static_cast<UInt8>(replay >> (56 - i * 8));
+        s.eapolLength[s.eapolWrite] = 113;
+        s.eapolWrite = (s.eapolWrite + 1) % 4;
+        ++s.eapolCount;
+    };
+    queueKey(0x13ca, 6);
+    r.length = 0;
+    assert(call(ReceiveEAPOL) == 0 && s.eapolDeliveredM3 && s.eapolDeliveredM3Replay == 6);
+    assert(call(ReceiveEAPOL) == kIOReturnNotReady && !s.eapolDeliveredM3); // empty poll expires token
+    queueKey(0x13ca, 7);
+    assert(call(ReceiveEAPOL) == 0 && s.eapolDeliveredM3 && s.eapolDeliveredM3Replay == 7);
+    assert(!s.eapolM3Verified && s.eapolM3Replay == 0);
+    r.length = 56;
     assert(call(InstallKeys) == 0 && s.securityPhase == 1 && s.groupPN[0] == 9);
+    assert(s.eapolM3Verified && s.eapolM3Replay == 7 && !s.eapolDeliveredM3);
     assert(call(InstallKeys) == kIOReturnBadArgument);
     r.length = 0;
     assert(call(Authorize) == kIOReturnNotReady);
@@ -353,14 +397,44 @@ int main()
     s.txStatus = 1;
     assert(call(Authorize) == kIOReturnNotReady);
     s.txStatus = 0;
+    s.eapolTxKeyInfo = 0x010a; // M2 has MIC but is not M4.
+    s.eapolTxReplay = 7;
+    assert(call(Authorize) == kIOReturnNotReady);
+    s.eapolTxKeyInfo = 0x030a;
+    s.eapolTxReplay = 6;
+    assert(call(Authorize) == kIOReturnNotReady);
+    s.eapolTxReplay = 7;
     assert(call(Authorize) == 0 && s.authorizeRequested);
+    // 构造一个形状合法的 EAPOL-Key（RSN 描述符、无 Ack、带 MIC 位）。
+    auto buildEapol = [&](UInt16 keyInfo, UInt64 replay) {
+        r = {};
+        memset(r.data, 0, 512);
+        memcpy(r.data, s.bssid, 6);
+        memcpy(r.data + 6, s.local, 6);
+        r.data[12] = 0x88;
+        r.data[13] = 0x8e;
+        r.data[14] = 2;
+        r.data[15] = 3;
+        r.data[18] = 2;
+        r.length = 113;
+        const UInt32 body = r.length - 18;
+        // 802.1X 长度字段是大端。
+        r.data[16] = static_cast<UInt8>(body >> 8);
+        r.data[17] = static_cast<UInt8>(body & 0xff);
+        r.data[19] = static_cast<UInt8>(keyInfo >> 8); // Key Information 是大端
+        r.data[20] = static_cast<UInt8>(keyInfo & 0xff);
+        for (unsigned i = 0; i < 8; ++i)
+            r.data[23 + i] = static_cast<UInt8>((replay >> (8 * (7 - i))) & 0xff);
+    };
+    // 截断的 EAPOL 仍按参数错误拒绝；Ack 位属于 AP 侧语义，也必须拒绝。
+    r = {};
     r.length = 18;
-    memset(r.data, 0, 512);
     r.data[12] = 0x88;
     r.data[13] = 0x8e;
     assert(call(SendEAPOL) == kIOReturnBadArgument);
-    memcpy(r.data, s.bssid, 6);
-    memcpy(r.data + 6, s.local, 6);
+    buildEapol(0x038a, 7);
+    assert(call(SendEAPOL) == kIOReturnBadArgument);
+    buildEapol(0x030a, 7);
     const unsigned installingPhases[] = { 1, 2, 4 };
     for (unsigned phase : installingPhases) {
         s.securityPhase = phase;
@@ -374,7 +448,7 @@ int main()
     s.maintenance.step = 8;
     assert(call(SendEAPOL) == kIOReturnBusy && !s.txOwned && d._wmiLive.active);
     s.maintenance.step = 0;
-    assert(call(SendEAPOL) == 0 && s.txOwned);
+    assert(call(SendEAPOL) == 0 && s.txOwned && s.eapolTxKeyInfo == 0x030a && s.eapolTxReplay == 7);
     d.controlAction(&d, &b, nullptr, nullptr, nullptr);
     assert(d._wmiLive.active);
     r.length = 0;

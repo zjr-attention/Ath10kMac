@@ -10,9 +10,10 @@
 
 | 脚本 | 作用 | 调用方 |
 | --- | --- | --- |
-| `prepare-firmware.py` | 构建期枚举 `board-2.bin` 的精确 API2 条目，生成 `src/kext/Ath10kPayload.hpp` | `make kext`（prepare-firmware 目标） |
+| `prepare-firmware.py` | 构建期枚举 `board-2.bin` 的精确 API2 条目，生成 `build/Ath10kPayload.hpp` | `make kext`（prepare-firmware 目标） |
 | `check-kext-symbols.py` | 检查 kext 二进制符号，未通过则构建失败 | `make kext` |
-| `build-connectivity.sh` | 构建 Ath10k Connectivity.app：版本号与 kext `Info.plist` 同步、写入 app `Info.plist`、生成图标 | `make app` |
+| `build-kext.sh` | 按 `release`/`debug` 模式构建 kext；无参数时同时构建两种版本，产物写入 `build/release` 与 `build/debug` | `make`、`make kext`、直接调用 |
+| `build-connectivity.sh` | 构建 Ath10k Connectivity.app：版本号与 kext `Info.plist` 同步、写入 fork 独立 bundle identifier 与 app `Info.plist`、生成图标 | `make app` |
 | `generate-app-icon.swift` | 生成 app 图标 iconset，交由 `iconutil` 合成 `.icns` | `build-connectivity.sh` |
 
 ### 测试入口（由 CI 与本地共用）
@@ -37,8 +38,8 @@
 
 | 脚本 | 作用 |
 | --- | --- |
-| `configure-regulatory.py` | 配置国家码、安装环境与既有 10 dBm 功率上限；配置逻辑由 `tests/test_regulatory_config.py` 校验 |
-| `configure-open-network.py` | 构建前显式配置开放网络测试 AP；配置逻辑由 `tests/test_connection_config.py` 校验 |
+| `configure-regulatory.py` | 配置国家码、安装环境与既有 10 dBm 功率上限；DFS 默认关闭，可显式使用 `--station-dfs` 开启；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_regulatory_config.py` 校验 |
+| `configure-open-network.py` | 构建前显式配置开放网络测试 AP；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_connection_config.py` 校验 |
 
 ### 数据生成（手动触发，产物已提交）
 
@@ -53,9 +54,10 @@ All entry points and tool scripts live here; unit tests and fixtures stay in `te
 
 ### Build chain (Makefile-driven; normally not invoked directly)
 
-- `prepare-firmware.py` — enumerates exact API2 board entries from `board-2.bin` at build time and generates `src/kext/Ath10kPayload.hpp` (`make kext`).
+- `prepare-firmware.py` — enumerates exact API2 board entries from `board-2.bin` at build time and generates `build/Ath10kPayload.hpp` (`make kext`).
 - `check-kext-symbols.py` — kext symbol checks; the build fails when they do not pass (`make kext`).
-- `build-connectivity.sh` — builds Ath10k Connectivity.app with the version synced from the kext `Info.plist` and generated icon (`make app`).
+- `build-kext.sh` — builds the kext in `release` or `debug` mode; with no argument it builds both and writes artifacts under `build/release` and `build/debug` (`make`, `make kext`, or direct invocation).
+- `build-connectivity.sh` — builds Ath10k Connectivity.app with the version synced from the kext `Info.plist`, the fork's independent bundle identifier and a generated icon (`make app`).
 - `generate-app-icon.swift` — produces the app iconset consumed by `iconutil` (called by `build-connectivity.sh`).
 
 ### Test entry points (CI and local)
@@ -72,8 +74,8 @@ All entry points and tool scripts live here; unit tests and fixtures stay in `te
 
 ### Pre-build configuration (edits sources/templates, never a loaded kext)
 
-- `configure-regulatory.py` — sets country code, installation environment and the existing 10 dBm ceiling; logic verified by `tests/test_regulatory_config.py`.
-- `configure-open-network.py` — configures an explicit OPEN test AP before building; logic verified by `tests/test_connection_config.py`.
+- `configure-regulatory.py` — sets country code, installation environment and the existing 10 dBm ceiling; station DFS is disabled by default and can be explicitly enabled with `--station-dfs`; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_regulatory_config.py`.
+- `configure-open-network.py` — configures an explicit OPEN test AP before building; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_connection_config.py`.
 
 ### Data generation (manual; outputs are committed)
 

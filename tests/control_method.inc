@@ -1,196 +1,3 @@
-#include "Ath10kDebug.hpp"
-#include "Ath10kPCIDevice.hpp"
-#include "Ath10kUserClient.hpp"
-#include <IOKit/IOLib.h>
-#include <kern/task.h>
-#define super IOUserClient
-OSDefineMetaClassAndStructors(Ath10kUserClient, IOUserClient)
-    // Local login sessions may control the adapter; root remains available for diagnostics.
-    static bool athControlAllowed(task_t task)
-{
-    return task && (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess || IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
-}
-bool Ath10kUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
-{
-    if (!athControlAllowed(task) || !super::initWithTask(task, security, type, properties))
-        return false;
-    openingTask = task;
-    task_reference(openingTask);
-    return true;
-}
-void Ath10kUserClient::free()
-{
-    if (openingTask) {
-        task_deallocate(openingTask);
-        openingTask = nullptr;
-    }
-    super::free();
-}
-bool Ath10kUserClient::start(IOService *p)
-{
-    device = OSDynamicCast(Ath10kPCIDevice, p);
-    return device && super::start(p);
-}
-void Ath10kUserClient::stop(IOService *p)
-{
-    if (device) {
-        device->closeControl(this);
-        device = nullptr;
-    }
-    super::stop(p);
-}
-IOReturn Ath10kUserClient::clientClose()
-{
-    if (device)
-        device->closeControl(this);
-    terminate();
-    return kIOReturnSuccess;
-}
-IOReturn Ath10kUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *)
-{
-    if (!device || isInactive())
-        return kIOReturnNotAttached;
-    if (selector || !a || a->structureInputSize != sizeof(AthControl::Request) || a->structureOutputSize != sizeof(AthControl::Response) || !a->structureInput || !a->structureOutput || a->scalarInputCount || a->scalarOutputCount || a->structureInputDescriptor || a->structureOutputDescriptor)
-        return kIOReturnBadArgument;
-    // Authentication at open is not enough for a port transferred to another process.
-    if (current_task() != openingTask || !athControlAllowed(openingTask))
-        return kIOReturnNotPrivileged;
-    return device->controlRequest(this, static_cast<const AthControl::Request *>(a->structureInput), static_cast<AthControl::Response *>(a->structureOutput));
-}
-IOReturn Ath10kPCIDevice::newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out)
-{
-    if (type != AthControl::clientType)
-        return IOEthernetController::newUserClient(task, security, type, properties, out);
-    if (!athControlAllowed(task))
-        return kIOReturnNotPrivileged;
-    auto *client = new Ath10kUserClient;
-    if (!client)
-        return kIOReturnNoMemory;
-    if (!client->initWithTask(task, security, type, properties)) {
-        client->release();
-        return kIOReturnError;
-    }
-    client->setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
-    if (!client->attach(this)) {
-        client->release();
-        return kIOReturnError;
-    }
-    if (!client->start(this)) {
-        client->detach(this);
-        client->release();
-        return kIOReturnError;
-    }
-    *out = client;
-    return kIOReturnSuccess;
-}
-bool Ath10kPCIDevice::requestDeviceRestart()
-{
-    if (isInactive() || _pmStopping || _systemSuspended || _reprobeRequested || !_pci || _dmaQuarantine || (powerIOBlocked() && !powerRestartAllowed()))
-        return false;
-    // Prepared is not a failed runtime: the deferred worker still owns
-    // initialization. Do not terminate it from a wake/status poll.
-    if (_wmiLive.prepared && !_wmiLive.active)
-        return false;
-    if (_wmiLive.active)
-        endWMIRuntime("app-restart-requested");
-    // A priority sleep notification can block I/O before taking this gate.
-    // Do not request termination if it arrived during quiescence.
-    if (_dmaQuarantine || (powerIOBlocked() && !powerRestartAllowed()))
-        return false;
-    _reprobeRequested = true;
-    setProperty("Ath10kRestartTerminationFailed", false);
-    _pci->setProperty("Ath10kRecoveryPhase", "restart-requested");
-    _pci->setProperty("Ath10kRecoveryDetail", "App requested guarded driver termination and PCI rematch");
-    // Only prepare under the hardware gate. IOService termination runs after
-    // runAction returns, so stop() can never release a currently executing gate.
-    return true;
-}
-IOReturn Ath10kPCIDevice::controlRestartFailed(OSObject *owner, void *, void *, void *, void *)
-{
-    auto *self = OSDynamicCast(Ath10kPCIDevice, owner);
-    if (!self)
-        return kIOReturnBadArgument;
-    // A concurrent stop may already own the teardown/rematch. Never access
-    // its provider or change its decision after the service becomes inactive.
-    if (self->isInactive() || self->_pmStopping || !self->_pci || !self->_reprobeRequested)
-        return kIOReturnNotReady;
-    self->_reprobeRequested = false;
-    ++self->_restartTerminationFailures;
-    self->setProperty("Ath10kRestartTerminationFailed", true);
-    self->setProperty("Ath10kRestartTerminationFailures", self->_restartTerminationFailures, 32);
-    // The old runtime was stopped before terminate(). Keep it stopped; a
-    // later Restart can retry termination without another reset. Do not set
-    // PowerState::needsRestart: PM teardown interprets it as a sleep handoff
-    // with independently verified DMA isolation. Preserve PM/quarantine state.
-    if (!self->_systemSuspended && !self->_dmaQuarantine && (!self->powerIOBlocked() || self->powerRestartAllowed())) {
-        self->_wmiLive.status = "restart-terminate-failed";
-        self->_connection.error = "restart-terminate-failed";
-        self->setProperty("Ath10kWMIRuntimeStatus", self->_wmiLive.status);
-        self->setProperty("Ath10kConnectionError", self->_connection.error);
-        self->_pci->setProperty("Ath10kRecoveryPhase", "restart-terminate-failed");
-        self->_pci->setProperty("Ath10kRecoveryDetail", "Runtime stopped; IOService termination refused; guarded retry required");
-    }
-    return kIOReturnSuccess;
-}
-void Ath10kPCIDevice::fillControlInfo(AthControl::Response &o)
-{
-    Ath10k::htcWriteLE32(o.data, 0x2ff | (_regulatory.stationDFS ? 256u : 0u));
-    Ath10k::htcWriteLE32(o.data + 4, _wmiScan.generation);
-    Ath10k::htcWriteLE32(o.data + 8, _connection.operatingChannel);
-    Ath10k::htcWriteLE32(o.data + 12, static_cast<UInt32>(_connection.signalDbm));
-    Ath10k::htcWriteLE32(o.data + 16, _connection.width);
-    Ath10k::htcWriteLE32(o.data + 20, _connection.nss);
-    Ath10k::htcWriteLE32(o.data + 24, _connection.securityGeneration);
-    Ath10k::htcWriteLE32(o.data + 28, (_systemSuspended ? 1u : 0u) | (_dmaQuarantine ? 2u : 0u) | (_power.needsRestart ? 4u : 0u));
-    o.data[32] = _connection.ssidLength;
-    bcopy(_connection.ssid, o.data + 33, _connection.ssidLength);
-    strlcpy(reinterpret_cast<char *>(o.data + 68), "1.0.0", 16);
-    o.length = 112;
-    const auto &r = _connection.radio;
-    Ath10k::htcWriteLE32(o.data + 84, (r.requestedPS ? 1u : 0u) | (r.appliedPS ? 2u : 0u) | (r.step ? 4u : 0u));
-    Ath10k::htcWriteLE32(o.data + 88, _connection.beaconMisses);
-    Ath10k::htcWriteLE32(o.data + 92, _connection.txPowerHalfDbm);
-    Ath10k::htcWriteLE32(o.data + 96, _connection.powerConstraintDb);
-    Ath10k::htcWriteLE32(o.data + 100, r.completed);
-    Ath10k::htcWriteLE32(o.data + 104, _connection.beaconTimeoutMs);
-    Ath10k::htcWriteLE32(o.data + 108, (_wmiScan.completed ? 1u : 0u) | (_wmiScan.failed ? 2u : 0u) | (_wmiScan.cancelRequested ? 4u : 0u) | (_wmiScan.started ? 8u : 0u));
-}
-IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client, const AthControl::Request *r, AthControl::Response *o)
-{
-    // The network WorkLoop is the same gate used by WMI, but its owner
-    // reference lives until free(), not stop(). Keep this device retained
-    // across both gated actions and the out-of-gate termination call.
-    retain();
-    auto *loop = getWorkLoop();
-    if (!loop || isInactive()) {
-        ATH10K_LOG_WARN("app", "request-not-ready operation=%u workloop=%u inactive=%u",
-                        r->operation, loop != nullptr, isInactive());
-        release();
-        return kIOReturnNotReady;
-    }
-    IOReturn result = loop->runAction(controlAction, this, client, const_cast<AthControl::Request *>(r), o);
-    // NotReady 是 App 轮询时的正常空结果，只有真正的异常返回才记录。
-    if (result != kIOReturnSuccess && result != kIOReturnNotReady)
-        ATH10K_LOG_WARN_RL("app", 64, "request-action-failed operation=%u result=0x%x",
-                           r->operation, static_cast<unsigned>(result));
-    if (result == kIOReturnSuccess && r->operation == AthControl::Restart) {
-        if (!terminate(kIOServiceRequired)) {
-            // The retained network loop is still valid even if stop released the
-            // WMI reference. Never roll back the flag from outside the gate.
-            const IOReturn recovery = loop->runAction(controlRestartFailed, this);
-            ATH10K_LOG_WARN("app", "restart-terminate-failed rollback=0x%x", static_cast<unsigned>(recovery));
-            (void)recovery;
-            result = kIOReturnNotReady;
-        }
-    }
-    release();
-    return result;
-}
-void Ath10kPCIDevice::closeControl(IOUserClient *client)
-{
-    if (_wmiWorkLoop)
-        _wmiWorkLoop->runAction(controlAction, this, client, nullptr, nullptr);
-}
 IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input, void *output, void *)
 {
     auto *self = OSDynamicCast(Ath10kPCIDevice, owner);
@@ -236,7 +43,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
     o.version = version;
     o.stage = static_cast<UInt32>(s.stage);
     o.phase = s.securityPhase;
-    o.flags = 128 | 512 | 2048 | (self->networkEnabled() ? 1024 : 0) | ((self->_wmiScan.attempted && !self->_wmiScan.completed) ? 256 : 0) | (s.disconnect != Ath10k::DisconnectStage::None ? 64 : 0) | (self->_wmiLive.active ? 1 : 0) | (self->_wmiScan.completed ? 2 : 0) | (self->_networkLinkUp ? 4 : 0) | (s.txOwned ? 8 : 0) | (s.secure ? 16 : 0) | (s.eapolTxFailed ? 32 : 0);
+    o.flags = 128 | 512 | 2048 | (self->networkEnabled() ? 1024 : 0) | ((self->_wmiScan.attempted && !self->_wmiScan.completed) ? 256 : 0) | (s.disconnect != Ath10k::DisconnectStage::None ? 64 : 0) | (self->_wmiLive.active ? 1 : 0) | (self->_wmiScan.completed ? 2 : 0) | (self->networkLinkUp() ? 4 : 0) | (s.txOwned ? 8 : 0) | (s.secure ? 16 : 0) | (s.eapolTxFailed ? 32 : 0);
     o.count = self->_wmiBSS.count;
     bcopy(s.local, o.local, 6);
     bcopy(s.bssid, o.bssid, 6);
@@ -288,7 +95,7 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         if (r.index > 1 || r.length)
             return reject(kIOReturnBadArgument, "wifi-argument");
         self->setNetworkEnabled(r.index != 0, true);
-        o.flags = (o.flags & ~(1024u | 4u)) | (self->networkEnabled() ? 1024u : 0u) | (self->_networkLinkUp ? 4u : 0u);
+        o.flags = (o.flags & ~(1024u | 4u)) | (self->networkEnabled() ? 1024u : 0u) | (self->networkLinkUp() ? 4u : 0u);
         return kIOReturnSuccess;
     }
     if (s.disconnect != Ath10k::DisconnectStage::None)
@@ -311,17 +118,26 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
                 self->_wmiScan.cancelRequested = true;
             return kIOReturnSuccess;
         }
-        if (!self->networkEnabled())
+        const auto scanAdmission = Ath10kWireless::StationEnginePolicy::scanAdmission(
+            self->networkEnabled(),
+            r.index != 2 || (s.stage == Ath10k::LinkStage::Connected && s.portAuthorized && s.operatingChannel),
+            self->_wmiEvents.rfKill,
+            s.stats.step || s.maintenance.step || s.radio.step ||
+                s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || !self->_wmiScan.completed ||
+                s.wmiOwned || s.txOwned || self->_wmi.credits.outstanding ||
+                (s.stage != Ath10k::LinkStage::Disabled &&
+                 (s.stage != Ath10k::LinkStage::Connected || !s.portAuthorized)));
+        if (scanAdmission == Ath10kWireless::ScanAdmission::NetworkDisabled)
             return reject(kIOReturnNotReady, "scan-network-disabled");
-        if (r.index == 2 && (s.stage != Ath10k::LinkStage::Connected || !s.portAuthorized || !s.operatingChannel))
+        if (scanAdmission == Ath10kWireless::ScanAdmission::QuickScanUnavailable)
             return reject(kIOReturnNotReady, "scan-quick-not-connected");
-        if (self->_wmiEvents.rfKill)
+        if (scanAdmission == Ath10kWireless::ScanAdmission::RadioBlocked)
             return reject(kIOReturnNotReady, "rfkill");
-        if (s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || !self->_wmiScan.completed || s.wmiOwned || s.txOwned || self->_wmi.credits.outstanding || (s.stage != Ath10k::LinkStage::Disabled && (s.stage != Ath10k::LinkStage::Connected || !s.portAuthorized)))
+        if (scanAdmission == Ath10kWireless::ScanAdmission::Busy)
             return reject(kIOReturnBusy, "scan-busy");
-        // The app supplies the macOS region code; an absent/unknown code keeps the
-        // configured regulatory policy. Never treat a locale region as a hardcoded
-        // country database entry.
+        // An explicit caller may supply a scan restriction; an absent/unknown
+        // code keeps the configured regulatory policy. The companion app leaves
+        // this unset instead of treating the macOS locale as the user's location.
         char requestedCountry[3] {};
         bool requestedCountryValid = false;
         if (r.length >= 2 && r.data[0] && r.data[1]) {
@@ -374,13 +190,22 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         return kIOReturnSuccess;
     }
     if (r.operation == Connect) {
-        if (self->_wmiEvents.rfKill)
+        const auto admission = Ath10kWireless::StationEnginePolicy::connectAdmission(
+            self->_wmiEvents.rfKill,
+            self->_controlOwner != nullptr,
+            s.stage == Ath10k::LinkStage::Disabled,
+            self->_wmiScan.failed,
+            self->networkEnabled(),
+            self->_wmiScan.completed,
+            self->_wmiScan.cancelRequested);
+        if (admission == Ath10kWireless::ConnectAdmission::RadioBlocked)
             return reject(kIOReturnNotReady, "connect-rfkill");
-        if (self->_controlOwner || s.stage != Ath10k::LinkStage::Disabled)
+        if (admission == Ath10kWireless::ConnectAdmission::SessionBusy)
             return reject(kIOReturnExclusiveAccess, "connect-exclusive");
-        if (self->_wmiScan.failed || !self->networkEnabled())
+        if (admission == Ath10kWireless::ConnectAdmission::ScanFailed ||
+            admission == Ath10kWireless::ConnectAdmission::NetworkDisabled)
             return reject(kIOReturnNotReady, "connect-scan-not-ready");
-        if (!self->_wmiScan.completed || self->_wmiScan.cancelRequested) {
+        if (admission == Ath10kWireless::ConnectAdmission::ScanPending) {
             // Priority preemption: the connect request interrupts an in-flight
             // sweep immediately. The cancelled sweep discards the pending list and
             // keeps the live cache, so the re-issued Connect validates the
@@ -391,7 +216,8 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
                 self->_wmiScan.cancelRequested = true;
             return reject(kIOReturnBusy, "connect-scan-preempted");
         }
-        if (r.index > 1 || r.length < 9 || !r.data[0] || r.data[0] > 32 || r.length != 8u + r.data[0] || r.data[1] > 1 || (r.data[2] & 1))
+        if (!Ath10kWireless::StationEnginePolicy::validConnectRequest(
+                r.index, r.length, r.data))
             return reject(kIOReturnBadArgument, "connect-argument");
         Ath10k::BSSSelection candidate {};
         Ath10k::initBSSSelection(candidate, s);
@@ -405,14 +231,28 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         candidate.firmwareHT = self->_wmi.htCapability;
         candidate.firmwareVHT = self->_wmi.vhtCapability;
         candidate.rfChains = static_cast<UInt8>(self->_wmiInit.requestedChainMask == 1 ? 1 : 2);
-        const char *error = Ath10k::validateBSSSelection(candidate, self->_wmiBSS);
-        if (error) {
+        const auto selection = Ath10kWireless::BSSSelectionTransaction::validateAndCommitResult(
+            candidate,
+            [self](Ath10k::BSSSelection &staged) {
+                return Ath10k::validateBSSSelection(staged, self->_wmiBSS);
+            },
+            [&s](const Ath10k::BSSSelection &staged) {
+                Ath10k::commitBSSSelection(s, staged);
+            });
+        if (!selection.succeeded()) {
+            const char *error = selection.legacyReason;
             ATH10K_LOG_ERROR("app", "connect-rejected reason=%s bss-count=%u security=%u channel=%u",
                              error, self->_wmiBSS.count, candidate.secure, candidate.operatingChannel);
             s.error = error;
             return kIOReturnUnsupported;
         }
-        Ath10k::commitBSSSelection(s, candidate);
+        // A new association starts a new EAPOL-Key sequence: reset the replay
+        // baseline and the M3/M4 binding so an earlier handshake can never
+        // authorize this one.
+        s.eapolDeliveredM3Replay = s.eapolM3Replay = s.eapolTxReplay = 0;
+        s.eapolTxKeyInfo = 0;
+        s.eapolDeliveredM3 = s.eapolM3Verified = false;
+        s.eapolTypeDrops = 0;
         bcopy(self->_wmiInit.mac, s.local, 6);
         self->_controlOwner = static_cast<IOUserClient *>(who);
         s.error = "none";
@@ -458,15 +298,32 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         self->endWMIRuntime("app-disconnected-reload-required");
         return kIOReturnSuccess;
     }
-    if (!self->networkEnabled() || s.cancelRequested)
-        return reject(kIOReturnNotReady, "security-network-disabled");
-    if (!s.secure || s.stage != Ath10k::LinkStage::Connected)
+    if (!Ath10kWireless::StationEnginePolicy::securityOperationAllowed(
+            self->networkEnabled(), s.cancelRequested, s.secure,
+            s.stage == Ath10k::LinkStage::Connected)) {
+        if (!self->networkEnabled() || s.cancelRequested)
+            return reject(kIOReturnNotReady, "security-network-disabled");
         return reject(kIOReturnNotReady, "secure-link-required");
+    }
     if (r.operation == ReceiveEAPOL) {
+        // A delivery token is valid only until the next receive poll or its
+        // immediate key-commit operation. An empty poll also expires it, so an
+        // ignored/bad-MIC M3 cannot remain eligible for a later InstallKeys.
+        s.eapolDeliveredM3 = false;
+        s.eapolDeliveredM3Replay = 0;
         if (!s.eapolCount)
             return kIOReturnNotReady;
         o.length = s.eapolLength[s.eapolRead];
         bcopy(s.eapolFrames[s.eapolRead], o.data, o.length);
+        // This is only a delivery token, not an authentication decision. It is
+        // consumed by InstallKeys/RekeyPair after the trusted Supplicant has
+        // successfully verified the MIC for this exact delivered M3.
+        UInt16 keyInfo = 0;
+        UInt64 replay = 0;
+        if (Ath10k::eapolKeyHeader(o.data, o.length, keyInfo, replay) && keyInfo == 0x13ca) {
+            s.eapolDeliveredM3 = true;
+            s.eapolDeliveredM3Replay = replay;
+        }
         AthSecurity::wipe(s.eapolFrames[s.eapolRead], 512);
         s.eapolRead = (s.eapolRead + 1) % 4;
         --s.eapolCount;
@@ -480,6 +337,12 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             return reject(kIOReturnBusy, "eapol-busy");
         if (r.length < 18 || r.data[12] != 0x88 || r.data[13] != 0x8e || !Ath10k::sameMAC(r.data, s.bssid) || !Ath10k::sameMAC(r.data + 6, s.local) || AthSecurity::be16(r.data + 16) != r.length - 18)
             return reject(kIOReturnBadArgument, "eapol-argument");
+        // STA 只发送不带 Ack 的 EAPOL-Key（M2/M4/组密钥确认）。Ack 是 AP 侧
+        // 的语义，转发 AP 报文等于伪造握手方向，直接拒绝。
+        UInt16 keyInfo = 0;
+        UInt64 replay = 0;
+        if (!Ath10k::eapolKeyHeader(r.data, r.length, keyInfo, replay) || (keyInfo & 0x0080))
+            return reject(kIOReturnBadArgument, "eapol-key-header");
         uint64_t now = 0, ns = 0;
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now, &ns);
@@ -489,12 +352,13 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             self->endWMIRuntime(e);
             return kIOReturnError;
         }
-        const UInt16 keyInfo = r.data[15] == 3 && r.length >= 21 ? AthSecurity::be16(r.data + 19) : 0;
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: [connection] eapol-tx-submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n", s.txId, r.data[15], keyInfo, r.length, s.securityPhase);
+        s.eapolTxKeyInfo = keyInfo;
+        s.eapolTxReplay = replay;
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: [connection] eapol-tx-submit id=%u type=%u key-info=0x%04x bytes=%u security=%u\n", s.txId, r.data[15], keyInfo, r.length, s.securityPhase);
         return kIOReturnSuccess;
     }
     if (r.operation == RekeyGroup || r.operation == RekeyPair) {
-        if (s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || r.length != 56 || r.data[48] != s.groupCipher || r.data[49] > 3 || !s.portAuthorized || s.securityPhase != 5 || s.wmiOwned || s.rekeyKind)
+        if (s.stats.step || s.maintenance.step || s.radio.step || s.csa.phase != Ath10k::ChannelSwitchPhase::Idle || r.length != 56 || r.data[48] != s.groupCipher || r.data[49] < 1 || r.data[49] > 3 || !s.portAuthorized || s.securityPhase != 5 || s.wmiOwned || s.rekeyKind)
             return reject(kIOReturnBusy, "rekey-busy");
         const UInt32 groupKeyLength = s.groupCipher == AthSecurity::cipherTKIP ? 32 : 16;
         if (groupKeyLength == 16)
@@ -510,7 +374,13 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
                 return kIOReturnBadArgument;
         if (sameGroup && (!pair || r.data[49] != s.groupIndex))
             return kIOReturnBadArgument;
-        bcopy(r.data, s.temporalKey, 16);
+        if (pair && (!s.eapolDeliveredM3 || s.eapolDeliveredM3Replay <= s.eapolM3Replay))
+            return reject(kIOReturnNotReady, "pair-rekey-m3-unverified");
+        // 只有 RekeyPair 携带新的成对密钥；组重密钥不重装成对密钥，载荷里的
+        // TK 字段（ABI 上保留）不得写进 s.temporalKey，否则一旦阶段机调整就会
+        // 把全 0 的单播密钥装进固件。
+        if (pair)
+            bcopy(r.data, s.temporalKey, 16);
         bcopy(r.data + 16, s.groupKey, 32);
         s.groupIndex = r.data[49];
         bcopy(r.data + 50, s.groupRSC, 6);
@@ -524,6 +394,13 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         s.submitted = false;
         s.authorizeRequested = false;
         s.securityAck = false;
+        if (pair) {
+            // RekeyPair is issued only after Supplicant MIC-verifies this M3.
+            s.eapolM3Replay = s.eapolDeliveredM3Replay;
+            s.eapolM3Verified = true;
+            s.eapolDeliveredM3 = false;
+            s.eapolDeliveredM3Replay = 0;
+        }
         uint64_t t = 0, n = 0;
         clock_get_uptime(&t);
         absolutetime_to_nanoseconds(t, &n);
@@ -531,8 +408,10 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
         return kIOReturnSuccess;
     }
     if (r.operation == InstallKeys) {
-        if (r.length != 56 || r.data[48] != s.groupCipher || r.data[49] > 3 || s.securityPhase || s.portAuthorized)
+        if (r.length != 56 || r.data[48] != s.groupCipher || r.data[49] < 1 || r.data[49] > 3 || s.securityPhase || s.portAuthorized)
             return reject(kIOReturnBadArgument, "install-argument");
+        if (!s.eapolDeliveredM3)
+            return reject(kIOReturnNotReady, "install-m3-unverified");
         if (s.groupCipher == AthSecurity::cipherCCMP)
             for (unsigned i = 16; i < 32; ++i)
                 if (r.data[16 + i])
@@ -548,11 +427,22 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner, void *who, void *input,
             v = pn;
         s.securityPhase = 1;
         s.submitted = false;
+        // InstallKeys is the trusted Supplicant's post-MIC-verification commit.
+        // Only now may this M3 replay value be used for the M4 authorization check.
+        s.eapolM3Replay = s.eapolDeliveredM3Replay;
+        s.eapolM3Verified = true;
+        s.eapolDeliveredM3 = false;
+        s.eapolDeliveredM3Replay = 0;
         return kIOReturnSuccess;
     }
     if (r.operation == Authorize) {
         if (s.securityPhase != 3 || !s.lastTxEAPOL || s.txOwned || !s.txComplete || s.txStatus || s.eapolTxFailed)
             return reject(kIOReturnNotReady, "authorize-precondition");
+        // Authorize requires an M3 that the trusted Supplicant has MIC-verified
+        // and committed through InstallKeys, followed by an actual M4 (not M2 or
+        // a group-key ACK) carrying the exact same replay counter.
+        if (!s.eapolM3Verified || s.eapolTxKeyInfo != 0x030a || s.eapolTxReplay != s.eapolM3Replay)
+            return reject(kIOReturnNotReady, "authorize-handshake-binding");
         s.authorizeRequested = true;
         return kIOReturnSuccess;
     }

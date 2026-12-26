@@ -366,7 +366,7 @@ struct WMIEchoState {
     bool attempted = false, submitted = false, txOwned = false, txConsumed = false;
     bool replyReceived = false, creditReturned = false, completed = false;
     UInt32 cookie = 0xa7100033u, txSlot = 0, txNext = 0;
-    UInt64 startedMs = 0, elapsedMs = 0;
+    UInt64 startedMs = 0, elapsedMs = 0, startedNS = 0, replyObservedNS = 0;
     const char *status = "not-run";
 };
 static constexpr UInt32 kWMIEchoFrameBytes = 20;
@@ -616,13 +616,79 @@ struct WMIRuntimeState {
     bool attempted = false, prepared = false, active = false;
     UInt32 rawCount = 0, rawCE1 = 0, rawCE2 = 0, rawMgmt = 0, rejected = 0;
     UInt32 polls = 0, rxCount = 0, budgetHits = 0, lastEventId = 0, lastBytes = 0;
+    // Separate HTC receive-pipe evidence from the WMI event stream. QCA6174
+    // routes HTT data on CE1 and WMI control/events on CE2.
+    UInt32 lastEndpointCE1 = 0, lastEndpointCE2 = 0;
+    UInt32 lastPayloadByteCE1 = 0xffffffffu, lastPayloadByteCE2 = 0xffffffffu;
+    UInt32 lastHTTType = 0xffffffffu;
+    UInt32 httFrames = 0, httRejected = 0;
+    // Preserve the physical CE carrying each HTT frame. The validated QCA9377
+    // path receives HTT_DATA on CE1 and WMI control/events on CE2; aggregate
+    // counts alone cannot distinguish a routing regression from parser loss.
+    UInt32 httFramesCE1 = 0, httFramesCE2 = 0;
+    UInt32 httRejectedCE1 = 0, httRejectedCE2 = 0;
+    UInt32 lastHTTCE = 0xffffffffu, lastHTTEndpoint = 0xffffffffu;
+    UInt32 lastHTTBytes = 0, lastHTTPayloadBytes = 0;
+    const char *lastHTTReject = "none";
     const char *status = "not-run";
+    // Transient CE-state retry budget. A pending repost is completed before
+    // another CE1/CE2 packet is parsed, so the same event is never delivered twice.
+    const char *stateRetryReason = nullptr;
+    UInt32 stateRetries = 0;
+    UInt64 stateRetrySinceMs = 0;
+    bool mmioDeferred = false;
+    bool ce1RepostPending = false, ce2RepostPending = false;
+    bool ce1RepostRetryable = false, ce2RepostRetryable = false;
+    UInt64 ce1RepostSinceMs = 0, ce2RepostSinceMs = 0;
 };
+template <typename State>
+inline bool deferRetryableRuntimeState(State &state, const char *error, UInt64 nowMs)
+{
+    if (!runtimeStateErrorRetryable(error))
+        return false;
+    if (!state.stateRetryReason || !sameText(state.stateRetryReason, error)) {
+        state.stateRetryReason = error;
+        state.stateRetrySinceMs = nowMs;
+    }
+    if (nowMs < state.stateRetrySinceMs || nowMs - state.stateRetrySinceMs >= kRuntimeStateRetryMs)
+        return false;
+    ++state.stateRetries;
+    return true;
+}
+template <typename State>
+inline void clearRetryableRuntimeState(State &state)
+{
+    state.stateRetryReason = nullptr;
+    state.stateRetrySinceMs = 0;
+}
+inline void recordHTTRuntimeFrame(WMIRuntimeState &state, UInt32 ce, UInt32 endpoint,
+                                 UInt32 bytes, UInt32 payloadBytes, UInt32 type,
+                                 const char *reject)
+{
+    ++state.httFrames;
+    if (ce == 1)
+        ++state.httFramesCE1;
+    else if (ce == 2)
+        ++state.httFramesCE2;
+    state.lastHTTCE = ce;
+    state.lastHTTEndpoint = endpoint;
+    state.lastHTTBytes = bytes;
+    state.lastHTTPayloadBytes = payloadBytes;
+    state.lastHTTType = type;
+    if (reject) {
+        ++state.httRejected;
+        if (ce == 1)
+            ++state.httRejectedCE1;
+        else if (ce == 2)
+            ++state.httRejectedCE2;
+        state.lastHTTReject = reject;
+    }
+}
 
 // Accept READY on the negotiated WMI endpoint and trailer-only reports on
 // endpoint 0 or WMI. Credits are committed only after the entire frame validates.
 inline const char *parseWMIInitResponse(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
-                                        HTCCreditState &credits, WMIInitState &out, WMIEchoState *echo = nullptr, WMIScanState *scan = nullptr, WMIBSSCache *bss = nullptr, bool allowVdevDelete = false, ConnectionState *connection = nullptr, WMIBSSCache *bssMerge = nullptr)
+                                        HTCCreditState &credits, WMIInitState &out, WMIEchoState *echo = nullptr, WMIScanState *scan = nullptr, WMIBSSCache *bss = nullptr, bool allowVdevDelete = false, ConnectionState *connection = nullptr, WMIBSSCache *bssMerge = nullptr, UInt64 observedNS = 0)
 {
     if (!f || bytes < 8 || bytes > kWMIRxBytes)
         return "wmi-init-rx-size";
@@ -1118,7 +1184,9 @@ inline const char *parseWMIInitResponse(const UInt8 *f, UInt32 bytes, UInt8 endp
         }
     }
     if (mgmt && connection) {
-        receiveStationManagement(*connection, mgmtData, mgmtLen, mgmtStatus, mgmtChannel);
+        const bool scanActive = scan && scan->attempted && !scan->completed;
+        receiveStationManagement(*connection, mgmtData, mgmtLen, mgmtStatus, mgmtChannel, mgmtSnr,
+                                 scanActive, scan ? scan->generation : 0, observedNS / 1000000u);
         if (mgmtLen >= 24 && sameMAC(mgmtData + 16, connection->bssid) && mgmtSnr <= 95)
             connection->signalDbm = static_cast<int32_t>(mgmtSnr) - 95;
     }
@@ -1132,8 +1200,18 @@ inline const char *parseWMIInitResponse(const UInt8 *f, UInt32 bytes, UInt8 endp
         if (bssMerge)
             recordWMIBSS(*bssMerge, mgmtData, mgmtLen, mgmtChannel, mgmtSnr, mgmtStatus);
     }
-    if (echoEvent && !rollbackEcho)
+    if (echoEvent && !rollbackEcho) {
         echo->replyReceived = true;
+        echo->replyObservedNS = observedNS;
+        // This is a CE2/WMI Echo observation, not a CE1 flush barrier.
+        // Record it only for the security Phase-4 exchange selected by caller.
+        if (connection && connection->secure && connection->securityPhase == 4) {
+            auto &trace = connection->securityCommandDiagnostics;
+            trace.lastPhase4EchoNS = observedNS;
+            trace.phase4EchoLatencyNS = echo->startedNS && observedNS >= echo->startedNS ? observedNS - echo->startedNS : 0;
+            trace.lastResult = "phase4-echo-observed";
+        }
+    }
     if (rollbackEcho)
         connection->rollback.echoPending = false;
     out.lastEventId = eventId;

@@ -63,52 +63,73 @@ inline const uint8_t *stationRSNForGroup(uint8_t group, size_t &n)
     n = 0;
     return nullptr;
 }
-// Strict bounds on optional fields; require AES/CCMP pairwise and PSK.
-// TKIP is allowed only for the group cipher; TKIP pairwise remains unsupported.
-inline bool supportsWPA2(const uint8_t *ie, size_t n)
+// Parsed, bounded RSN summary. Parsing stays in the shared security layer;
+// Station Engine consumes this value to make connection compatibility decisions.
+struct RSNCapabilities {
+    bool valid = false;
+    bool ccmpPairwise = false;
+    bool pskAKM = false;
+    bool managementFrameProtectionRequired = false;
+    bool peerKeyEnabled = false;
+    bool extendedKeyID = false;
+    uint8_t groupCipher = 0;
+};
+inline RSNCapabilities inspectWPA2(const uint8_t *ie, size_t n)
 {
-    if (n < 20 || n > 257 || !wpa2GroupCipher(ie, n))
-        return false;
+    RSNCapabilities result {};
+    if (!ie || n < 20 || n > 257)
+        return result;
+    result.groupCipher = wpa2GroupCipher(ie, n);
+    if (!result.groupCipher)
+        return result;
     size_t p = 8;
-    bool pair = false, psk = false;
     for (unsigned section = 0; section < 2; ++section) {
         if (n - p < 2)
-            return false;
+            return result;
         unsigned count = le16(ie + p);
         p += 2;
         if (!count || count > (n - p) / 4)
-            return false;
+            return result;
         for (unsigned i = 0; i < count; ++i, p += 4) {
-            if (suite(ie + p, section ? 2 : 4)) {
-                if (section)
-                    psk = true;
-                else
-                    pair = true;
-            }
+            if (section == 0 && suite(ie + p, cipherCCMP))
+                result.ccmpPairwise = true;
+            if (section == 1 && suite(ie + p, 2))
+                result.pskAKM = true;
         }
     }
     if (n > p) {
         if (n - p < 2)
-            return false;
-        uint16_t caps = le16(ie + p);
+            return RSNCapabilities {};
+        const uint16_t caps = le16(ie + p);
         p += 2;
-        if (caps & ((1u << 6) | (1u << 9) | (1u << 13)))
-            return false; // MFPR, PeerKey, extended key ID
+        result.managementFrameProtectionRequired = (caps & (1u << 6)) != 0;
+        result.peerKeyEnabled = (caps & (1u << 9)) != 0;
+        result.extendedKeyID = (caps & (1u << 13)) != 0;
     }
     if (n > p) {
         if (n - p < 2)
-            return false;
-        unsigned count = le16(ie + p);
+            return RSNCapabilities {};
+        const unsigned count = le16(ie + p);
         p += 2;
         if (count > (n - p) / 16)
-            return false;
+            return RSNCapabilities {};
         p += 16 * count;
     }
     if (n > p) {
         if (n - p != 4)
-            return false;
+            return RSNCapabilities {};
         p += 4;
     }
-    return p == n && pair && psk;
+    result.valid = p == n;
+    return result;
 }
+// Compatibility wrapper retained for supplicant/control paths. The shared
+// parser is authoritative; Station Engine owns the connection policy decision.
+inline bool supportsWPA2(const uint8_t *ie, size_t n)
+{
+    const RSNCapabilities r = inspectWPA2(ie, n);
+    return r.valid && r.ccmpPairwise && r.pskAKM &&
+           !r.managementFrameProtectionRequired && !r.peerKeyEnabled && !r.extendedKeyID;
+}
+
 } // namespace AthSecurity

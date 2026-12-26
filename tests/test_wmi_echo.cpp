@@ -206,6 +206,28 @@ int main()
     assert(!Ath10k::parseWMIInitResponse(packet.data(), packet.size(), 2, ledger, out, &state));
     assert(Ath10k::parseWMIInitResponse(packet.data(), packet.size(), 2, ledger, out, &state));
     assert(state.replyReceived && !out.ready && ledger.outstanding == 1);
+
+    // A Phase-4 Echo is timestamped as a CE2 observation. It is diagnostic
+    // metadata only and does not claim to flush or order the independent CE1 path.
+    Ath10k::ConnectionState secureConnection {};
+    secureConnection.secure = true;
+    secureConnection.securityPhase = 4;
+    Ath10k::WMIEchoState phase4Echo {};
+    phase4Echo.cookie = 0xa7100057;
+    phase4Echo.submitted = true;
+    phase4Echo.startedNS = 8500;
+    auto phase4Packet = echoPacket(phase4Echo.cookie, false);
+    Ath10k::HTCCreditState phase4Ledger;
+    phase4Ledger.initialize(2, 1792, 2);
+    Ath10k::WMIInitState phase4Out;
+    assert(!Ath10k::parseWMIInitResponse(phase4Packet.data(), phase4Packet.size(), 2,
+                                         phase4Ledger, phase4Out, &phase4Echo, nullptr, nullptr,
+                                         false, &secureConnection, nullptr, 9000));
+    assert(phase4Echo.replyReceived && phase4Echo.replyObservedNS == 9000);
+    assert(secureConnection.securityCommandDiagnostics.lastPhase4EchoNS == 9000);
+    assert(secureConnection.securityCommandDiagnostics.phase4EchoLatencyNS == 500);
+    assert(!strcmp(secureConnection.securityCommandDiagnostics.lastResult, "phase4-echo-observed"));
+
     UInt8 frame[20];
     assert(!Ath10k::buildWMIEcho(frame, 19, 2, 1));
     assert(!Ath10k::buildWMIEcho(frame, 20, 0, 1));

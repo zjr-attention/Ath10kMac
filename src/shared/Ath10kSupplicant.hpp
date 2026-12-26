@@ -18,6 +18,10 @@ class Supplicant {
     uint64_t groupReplay = 0, pairwiseSinceMs = 0;
     uint8_t currentGTKIndex = 0, groupCipher = 0;
     bool pairRekey = false, pairwiseTimerArmed = false;
+    // 候选重密钥的时间基准：nowMs 由 receiveAt 提供（直接调用 receive 时为 0）；
+    // candidateMs 记录上一次创建候选的时刻，用于限制未认证 M1 的触发频率。
+    uint64_t nowMs = 0, candidateMs = 0;
+    static constexpr uint64_t kPairRekeyCooldownMs = 5000;
     bool derive()
     {
         static constexpr char label[] = "Pairwise key expansion";
@@ -45,16 +49,16 @@ class Supplicant {
         wipe(digest, sizeof(digest));
         return true;
     }
-    bool mic(uint8_t *p, size_t n)
+    bool mic(uint8_t *p, size_t n, const uint8_t *kck)
     {
         uint8_t digest[20] {};
-        bool ok = Crypto::hmac(ptk, 16, p, n, digest);
+        bool ok = Crypto::hmac(kck, 16, p, n, digest);
         if (ok)
             copy(p + 81, digest, 16);
         wipe(digest, 20);
         return ok;
     }
-    size_t response(uint8_t *frame, const uint8_t *request, bool second, bool group = false)
+    size_t response(uint8_t *frame, const uint8_t *request, bool second, bool group = false, const uint8_t *kck = nullptr)
     {
         size_t rsnBytes = 0;
         const uint8_t *rsn = stationRSNForGroup(groupCipher, rsnBytes);
@@ -78,9 +82,9 @@ class Supplicant {
             put16(p + 97, uint16_t(rsnBytes));
             copy(p + 99, rsn, rsnBytes);
         }
-        return mic(p, n) ? n + 14 : 0;
+        return mic(p, n, kck ? kck : ptk) ? n + 14 : 0;
     }
-    bool unwrap(const uint8_t *in, size_t n, uint8_t *out)
+    bool unwrap(const uint8_t *in, size_t n, uint8_t *out, const uint8_t *kek)
     {
         if (n < 24 || n > 392 || n % 8)
             return false;
@@ -96,7 +100,7 @@ class Supplicant {
                 for (unsigned k = 0; k < 8; ++k)
                     b[7 - k] ^= uint8_t(t >> (8 * k));
                 copy(b + 8, out + 8 * (i - 1), 8);
-                if (!Crypto::decrypt(ptk + 16, b, dec)) {
+                if (!Crypto::decrypt(kek, b, dec)) {
                     ok = false;
                     break;
                 }
@@ -126,7 +130,7 @@ public:
     uint8_t output[160] {}, keys[keyPayloadLength] {};
     size_t outputLength = 0;
     const char *error = "none";
-    bool pairwisePending() const { return pairRekey && state == 2; }
+    bool pairwisePending() const { return pairRekey; }
     void cancelPairwiseAttempt()
     {
         if (!pairwisePending())
@@ -144,6 +148,14 @@ public:
         m2Length = 0;
         wipe(output, sizeof(output));
     }
+    // 未认证的 M1 不能无限制地驱动 STA 生成 M2（那等于提供离线爆破素材）。
+    // 没有时间信息时（nowMs 为 0，直接调用 receive）保持原行为。
+    bool candidateAllowed() const
+    {
+        if (!nowMs || !candidateMs)
+            return true;
+        return nowMs < candidateMs || nowMs - candidateMs >= kPairRekeyCooldownMs;
+    }
     // A candidate M1 is not authenticated. Never let retries extend its lifetime.
     bool expirePairwiseAttempt(uint64_t nowMs)
     {
@@ -155,7 +167,9 @@ public:
     Result receiveAt(const uint8_t *frame, size_t length, uint64_t nowMs)
     {
         const bool pending = pairwisePending();
+        this->nowMs = nowMs;
         const Result result = receive(frame, length);
+        this->nowMs = 0;
         if (!pending && pairwisePending()) {
             pairwiseSinceMs = nowMs;
             pairwiseTimerArmed = true;
@@ -212,18 +226,25 @@ public:
             if (!nz)
                 return Ignore;
             if (state >= 3) {
-                if (replay <= replay3 || replay <= groupReplay || equal(p + 17, anonce, 32))
+                // M1 未认证。候选材料（nonce/PTK）与已建立状态分离：候选期间
+                // state 保持 3，组密钥重密钥与真实 M3 都不会被冻结，只有验证
+                // 通过的 M3 才会把候选提升为已建立密钥。
+                if (!pairRekey) {
+                    if (replay <= replay3 || replay <= groupReplay || equal(p + 17, anonce, 32) || !candidateAllowed())
+                        return Ignore;
+                    if (!Crypto::random(snonce, 32))
+                        return fail("Failed to generate rekey nonce.");
+                    copy(anonce, p + 17, 32);
+                    if (!derive())
+                        return fail("Failed to derive the new PTK.");
+                    pairRekey = true;
+                    candidateMs = nowMs;
+                    replay1 = replay;
+                } else if (replay < replay1 || !equal(p + 17, anonce, 32)) {
+                    // 已有候选：只接受同一轮的重传（重发同一份 M2），绝不因为
+                    // 新的 M1 重新生成 SNonce 或重新派生 PTK。
                     return Ignore;
-                // M1 is unauthenticated. Retain the established keys until a valid M3;
-                // a timed-out candidate can be discarded without tearing down the link.
-                if (!Crypto::random(snonce, 32))
-                    return fail("Failed to generate rekey nonce.");
-                copy(anonce, p + 17, 32);
-                if (!derive())
-                    return fail("Failed to derive the new PTK.");
-                pairRekey = true;
-                state = 2;
-                replay1 = replay;
+                }
             }
             if (state == 2 && (replay < replay1 || !equal(p + 17, anonce, 32)))
                 return Ignore;
@@ -238,7 +259,9 @@ public:
                 return fail("Message 2 MIC failed.");
             copy(output, m2, m2Length);
             outputLength = m2Length;
-            state = 2;
+            // 候选重密钥期间保持"已建立"状态；只有初次握手才进入 state 2。
+            if (!pairRekey)
+                state = 2;
             return Reply;
         }
         if (state >= 3 && info == 0x1382) {
@@ -254,12 +277,12 @@ public:
             uint8_t check[512] {}, plain[384] {}, candidate[keyPayloadLength] {};
             copy(check, p, n);
             wipe(check + 81, 16);
-            bool verified = mic(check, n) && equal(check + 81, p + 81, 16);
+            bool verified = mic(check, n, establishedPTK) && equal(check + 81, p + 81, 16);
             wipe(check, sizeof(check));
             if (!verified)
                 return Ignore;
             size_t encrypted = be16(p + 97);
-            if (!unwrap(p + 99, encrypted, plain)) {
+            if (!unwrap(p + 99, encrypted, plain, establishedPTK + 16)) {
                 wipe(plain, sizeof(plain));
                 return fail("Invalid rekey GTK.");
             }
@@ -305,7 +328,7 @@ public:
                 wipe(plain, sizeof(plain));
                 return fail("GTK reused at another index.");
             }
-            groupAckLength = response(groupAck, p, false, true);
+            groupAckLength = response(groupAck, p, false, true, establishedPTK);
             if (!groupAckLength) {
                 wipe(candidate, sizeof(candidate));
                 wipe(plain, sizeof(plain));
@@ -331,7 +354,9 @@ public:
         }
         if (state < 2 || be16(p + 7) != 16 || !equal(p + 17, anonce, 32))
             return Ignore;
-        if (state >= 3) {
+        // 有候选时 state 仍是 3，但这一帧是候选 M3，必须走下面的 MIC 校验与
+        // 密钥提升逻辑，不能落进"已建立 M3 重传"的快捷分支。
+        if (state >= 3 && !pairRekey) {
             if (replay == replay3 && n == savedLength && equal(p, savedM3, n)) {
                 copy(output, m4, m4Length);
                 outputLength = m4Length;
@@ -343,7 +368,7 @@ public:
                 uint8_t check[512] {};
                 copy(check, p, n);
                 wipe(check + 81, 16);
-                bool verified = mic(check, n) && equal(check + 81, p + 81, 16);
+                bool verified = mic(check, n, establishedPTK) && equal(check + 81, p + 81, 16);
                 wipe(check, sizeof(check));
                 if (verified) {
                     m4Length = response(m4, p, false);
@@ -363,7 +388,7 @@ public:
         uint8_t check[512] {}, plain[384] {};
         copy(check, p, n);
         wipe(check + 81, 16);
-        if (!mic(check, n)) {
+        if (!mic(check, n, ptk)) {
             wipe(check, sizeof(check));
             return fail("Cryptographic failure.");
         }
@@ -372,8 +397,13 @@ public:
         if (!verified)
             return pairRekey ? Ignore : fail("Invalid MIC: check the network password.");
         size_t encrypted = be16(p + 97);
-        if (!unwrap(p + 99, encrypted, plain)) {
+        if (!unwrap(p + 99, encrypted, plain, ptk + 16)) {
             wipe(plain, sizeof(plain));
+            // 候选 M3 的密钥数据非法：丢弃候选、保留已建立密钥，不拆链路。
+            if (pairRekey) {
+                cancelPairwiseAttempt();
+                return Ignore;
+            }
             return fail("Invalid key data.");
         }
         size_t bytes = encrypted - 8, at = 0;

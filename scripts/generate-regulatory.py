@@ -1,10 +1,35 @@
 #!/usr/bin/env python3
 """Generate bounded STA 2.4/5GHz rules from pinned wireless-regdb and ath maps."""
 from pathlib import Path
-import re, math, hashlib
+import re, math, hashlib, sys
 
 root = Path(__file__).resolve().parents[1]
 base = root / "regulatory"
+
+# 生成物完全由这三个输入决定，因此这里把它们的 SHA256 钉死：换数据必须显式
+# 改这个表（等于一次评审），而不是让 db.txt 被悄悄替换后放宽信道/功率。
+PINNED_SHA256 = {
+    "db.txt": "b71c815bd90c284131a27ab5af6fb4951b3580dc8af83345f31fcd34c5cd0581",
+    "regd.h": "17ddca22d3e35d396cc6dc9005f364157dc34937d609156c80c48d37c7afc73f",
+    "regd_common.h": "95eca0ec1ab9e7ea248b4b9cc4ad3081cc9f61eb036e7faa9959acb49b356941",
+}
+
+
+def verify_inputs():
+    """只接受钉死版本的数据文件，避免监管域数据被静默替换。"""
+    for name, expected in PINNED_SHA256.items():
+        path = base / name
+        if not path.is_file():
+            raise SystemExit(f"missing regulatory input: {path}")
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise SystemExit(
+                f"regulatory input {name} sha256 {actual} does not match the pinned {expected}; "
+                "review the data change and update PINNED_SHA256 explicitly"
+            )
+
+
+verify_inputs()
 symbols = {
     "CTRY_DEBUG": 511,
     "CTRY_DEFAULT": 0,
@@ -95,7 +120,19 @@ out += (
     + "".join('{%d,%d,"%s"},\n' % x for x in ath)
     + "};\n}\n"
 )
-(root / "src/kext/Ath10kRegulatoryData.hpp").write_text(out)
+target = root / "src/kext/Ath10kRegulatoryData.hpp"
+if "--check" in sys.argv:
+    # 校验模式：生成物必须与提交的头文件逐字节一致，否则生成器或数据被改过。
+    committed = target.read_text() if target.is_file() else ""
+    if committed != out:
+        raise SystemExit(
+            "src/kext/Ath10kRegulatoryData.hpp is stale or was edited by hand; "
+            "run scripts/generate-regulatory.py and review the diff"
+        )
+    print(f"regulatory data up to date: {len(countries)} countries, {len(rules)} rules, {len(pairs)} pairs")
+    raise SystemExit(0)
+
+target.write_text(out)
 print(f"{len(countries)} countries, {len(rules)} rules, {len(pairs)} ath domain pairs")
 (base / "SOURCE.md").write_text(
     "# Sources\n\nwireless-regdb master-2026-09-03, https://kernel.googlesource.com/pub/scm/linux/kernel/git/wens/wireless-regdb/+/refs/tags/master-2026-09-03/\n\nLinux v6.12 ath regd.h/regd_common.h, https://github.com/torvalds/linux/tree/v6.12/drivers/net/wireless/ath\n\n"

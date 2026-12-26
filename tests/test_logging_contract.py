@@ -23,7 +23,7 @@ class LoggingContractTests(unittest.TestCase):
     def test_connection_events_use_one_category_and_stable_event_names(self):
         kext = "\n".join(
             (ROOT / p).read_text(encoding="utf-8")
-            for p in ("src/kext/Ath10kNetwork.cpp", "src/kext/Ath10kUserClient.cpp", "src/kext/Ath10kPCIDevice.cpp")
+            for p in ("src/network/ethernet/Ath10kNetwork.cpp", "src/control/Ath10kUserClient.cpp", "src/kext/Ath10kPCIDevice.cpp")
         )
         app = (ROOT / "app/Main.mm").read_text(encoding="utf-8")
         required = (

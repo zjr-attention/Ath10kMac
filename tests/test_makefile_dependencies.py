@@ -20,6 +20,54 @@ class MakefileDependencyTests(unittest.TestCase):
         self.assertGreaterEqual(len(compile_lines), 2)
         self.assertTrue(all("$(DEPFLAGS)" in line for line in compile_lines), compile_lines)
 
+    def test_path_variables_are_quoted_and_spaced_root_is_rejected(self):
+        # R40: 工作区路径含空格时，未加引号的 rm -rf / -I / -F 会被拆成多个
+        # 参数（rm 可能删错目录），因此路径必须加引号并由 make 直接拒绝空格路径。
+        text = MAKEFILE.read_text(encoding="utf-8")
+        self.assertIn('rm -rf "$(BUILD_DIR)"', text)
+        self.assertIn('-isysroot "$(SDK)"', text)
+        self.assertIn('-I"$(MKSDK)/Headers"', text)
+        self.assertIn('-o "$@" $(OBJS)', text)
+        self.assertIn("仓库路径包含空格", text)
+        self.assertRegex(text, r"(?m)^make_space := \$\(subst ,, \)$")
+
+    def test_generated_payload_header_is_an_explicit_prerequisite(self):
+        # R37/R46: make -j 下对象不能早于 build/ 中的 payload 头生成步骤开始编译。
+        text = MAKEFILE.read_text(encoding="utf-8")
+        self.assertIn("PAYLOAD_HEADER := $(BUILD_DIR)/Ath10kPayload.hpp", text)
+        self.assertIn("$(OBJS): $(PAYLOAD_HEADER)", text)
+        self.assertNotIn("$(OBJS): src/kext/Ath10kPayload.hpp", text)
+        self.assertIn('-I"$(BUILD_DIR)"', text)
+        self.assertIn('-I"$(PROJ_ROOT)/src/kext"', text)
+
+    def test_host_runner_generates_payload_before_all_dependent_compiles(self):
+        # The host suite includes test_board_flow.cpp through several WMI and
+        # regulatory translation units. The generated header must exist first,
+        # and every such compile must search build/ regardless of include path.
+        runner = (ROOT / "scripts/run-tests.sh").read_text(encoding="utf-8")
+        prepare = runner.index("python3 scripts/prepare-firmware.py")
+        dependent_loop = runner.index("for target in runtime_irq")
+        self.assertLess(prepare, dependent_loop)
+        self.assertIn('-I"$PWD/build" -Isrc/kext', runner)
+
+    def test_maintenance_runner_generates_and_includes_payload_header(self):
+        runner = (ROOT / "scripts/run-maintenance-tests.sh").read_text(encoding="utf-8")
+        prepare = runner.index("python3 scripts/prepare-firmware.py")
+        first_compile = runner.index('"tests/test_$test_case.cpp"')
+        connection_compile = runner.index("tests/test_connection.cpp")
+        self.assertLess(prepare, first_compile)
+        self.assertLess(prepare, connection_compile)
+        self.assertGreaterEqual(runner.count('-I"$PWD/build"'), 2)
+
+    def test_firmware_generator_writes_atomically(self):
+        # R37: 固定 .tmp 名在并发/中断下会留下半写文件；必须用唯一临时文件。
+        text = (ROOT / "scripts/prepare-firmware.py").read_text(encoding="utf-8")
+        self.assertIn('path = root / "build/Ath10kPayload.hpp"', text)
+        self.assertNotIn('path = root / "src/kext/Ath10kPayload.hpp"', text)
+        self.assertIn("tempfile.mkstemp", text)
+        self.assertIn("os.replace(temporary, path)", text)
+        self.assertNotIn('path.with_name(path.name + ".tmp")', text)
+
     @unittest.skipUnless(
         shutil.which("make") and shutil.which(os.environ.get("CXX", "clang++")), "make and a C++ compiler are required"
     )

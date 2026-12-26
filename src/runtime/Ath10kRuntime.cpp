@@ -1,5 +1,6 @@
 #include "Ath10kPCIDevice.hpp"
 #include <libkern/OSAtomic.h>
+#include <machine/machine_routines.h>
 #include <sys/kpi_mbuf.h>
 
 UInt64 Ath10k::uptimeNS()
@@ -9,6 +10,20 @@ UInt64 Ath10k::uptimeNS()
     absolutetime_to_nanoseconds(t, &ns);
     return ns;
 }
+
+// Separate IOKit callback owner for the RX-reserve timer. The context is
+// owned by Ath10kPCIDevice and remains alive until the timer event source has
+// been removed/released after a successful WorkLoop drain. Its device pointer
+// is non-owning; stop/free synchronously drains the callback before clearing it.
+class Ath10kRXReserveTimerContext : public OSObject {
+OSDeclareDefaultStructors(Ath10kRXReserveTimerContext)
+public:
+    // OSObject::init() is protected; expose initialization through the
+    // subclass so allocation sites do not violate the IOKit access contract.
+    bool initializeContext() { return OSObject::init(); }
+    Ath10kPCIDevice *device = nullptr;
+};
+OSDefineMetaClassAndStructors(Ath10kRXReserveTimerContext, OSObject)
 
 bool Ath10kPCIDevice::prepareRuntimePower()
 {
@@ -23,23 +38,52 @@ bool Ath10kPCIDevice::prepareRuntimePower()
     _regs.setAccessHook(runtimeMMIOBegin, runtimeMMIOEnd, this);
     return true;
 }
-bool Ath10kPCIDevice::runtimeMMIOBegin(void *context, UInt32 offset, UInt64 &token)
+Ath10kRegisterIO::AccessResult Ath10kPCIDevice::runtimeMMIOBegin(void *context, UInt32 offset, UInt64 &token)
 {
     auto *self = static_cast<Ath10kPCIDevice *>(context);
     const auto &l = Ath10k::kQca6174RegisterLayout;
     if (offset == Ath10k::socWakeOffset(l) || offset == Ath10k::rtcStateOffset(l))
-        return true;
+        return Ath10kRegisterIO::AccessResult::Granted;
     if (!self || !self->_runtimeWakeLock)
-        return false;
+        return Ath10kRegisterIO::AccessResult::Fault;
+    // The context check is per-CPU: a worker on another CPU must not inherit
+    // an interrupt filter's no-wait policy. MSI filters defer rather than spin
+    // behind the wake lock or wake a sleeping target; INTx keeps the bounded
+    // wake path below until shared-line ownership semantics are validated.
+    const bool interruptContext = ml_at_interrupt_context();
+    if (interruptContext && self->_irqMessaged) {
+        const IOInterruptState state = ml_set_interrupts_enabled(false);
+        if (!IOSimpleLockTryLock(self->_runtimeWakeLock)) {
+            ml_set_interrupts_enabled(state);
+            return Ath10kRegisterIO::AccessResult::Deferred;
+        }
+        token = static_cast<UInt64>(state);
+        const bool permitted = !self->powerIOBlocked() || self->_runtimePowerCleanup;
+        if (!permitted) {
+            IOSimpleLockUnlockEnableInterrupt(self->_runtimeWakeLock, state);
+            return Ath10kRegisterIO::AccessResult::Denied;
+        }
+        if (!self->_runtimePower.awake) {
+            IOSimpleLockUnlockEnableInterrupt(self->_runtimeWakeLock, state);
+            return Ath10kRegisterIO::AccessResult::Deferred;
+        }
+        return Ath10kRegisterIO::AccessResult::Granted;
+    }
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->_runtimeWakeLock);
     token = static_cast<UInt64>(state);
-    const bool ok = (!self->powerIOBlocked() || self->_runtimePowerCleanup) && self->_runtimePower.wake([self](UInt32 o, UInt32 &v) { return self->_regs.read32Direct(o, v); }, [self](UInt32 o, UInt32 v) { return self->_regs.write32Direct(o, v); }, [](UInt32 us) { IODelay(us); });
+    // Non-MSI callers retain the bounded wake path. The MSI filter above is
+    // strictly no-wait and never attempts SOC_WAKE/RTC polling in interrupt context.
+    const UInt32 wakeBudget = interruptContext ? Ath10k::kInterruptWakeTimeoutUs : Ath10k::kRuntimeWakeTimeoutUs;
+    const bool permitted = !self->powerIOBlocked() || self->_runtimePowerCleanup;
+    const bool ok = permitted && self->_runtimePower.wake([self](UInt32 o, UInt32 &v) { return self->_regs.read32Direct(o, v); }, [self](UInt32 o, UInt32 v) { return self->_regs.write32Direct(o, v); }, [](UInt32 us) { IODelay(us); }, wakeBudget);
     self->_runtimeWakeAsserted = self->_runtimePower.asserted;
     if (!ok)
         IOSimpleLockUnlockEnableInterrupt(self->_runtimeWakeLock, state);
     // Retain the lock across the actual MMIO. A check followed by unlocking
     // would race the work-loop's sleep against an ISR's register access.
-    return ok;
+    if (!permitted)
+        return Ath10kRegisterIO::AccessResult::Denied;
+    return ok ? Ath10kRegisterIO::AccessResult::Granted : Ath10kRegisterIO::AccessResult::Fault;
 }
 void Ath10kPCIDevice::runtimeMMIOEnd(void *context, UInt32 offset, UInt64 token)
 {
@@ -53,7 +97,9 @@ bool Ath10kPCIDevice::runtimeASPM(bool enabled)
 {
     if (!_pci || !_hasPCIe || !_pcieCapOffset || !_aspmDisableAttempted || _pcieLinkControlBefore == 0xffff)
         return !enabled;
-    const UInt8 offset = static_cast<UInt8>(_pcieCapOffset + 0x10);
+    const UInt32 offset = _pcieCapOffset + 0x10;
+    if (offset < 0x40 || offset + 2 > 0x100)
+        return false;
     const UInt16 current = _pci->configRead16(offset);
     if (current == 0xffff)
         return false;
@@ -156,14 +202,30 @@ bool Ath10kPCIDevice::unmaskRuntimeWorkerIRQ()
         return false;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_runtimeIRQLock);
     const bool ok = powerIOBlocked() || (_runtimeIRQArmed && !_runtimeIRQMaskFailed && unmaskRuntimeWorkerIRQLocked());
+    if (ok)
+        _runtimeIRQWakePending = false;
     IOSimpleLockUnlockEnableInterrupt(_runtimeIRQLock, state);
     return ok;
 }
-bool Ath10kPCIDevice::maskRuntimeWorkerIRQLocked()
+Ath10kRegisterIO::AccessResult Ath10kPCIDevice::maskRuntimeWorkerIRQLockedResult()
 {
     const auto &l = Ath10k::kQca6174RegisterLayout;
     UInt32 core = 0, flush = 0;
-    return _regs.write32(Ath10k::socCoreOffset(l, Ath10k::kPCIeIntrEnableAddress), 0) && _regs.write32(Ath10k::socCoreOffset(l, Ath10k::kPCIeIntrClearAddress), Ath10k::kPCIeIntrFirmwareMask | Ath10k::kPCIeIntrCEMaskAll) && _regs.read32(Ath10k::socCoreOffset(l, Ath10k::kCoreCtrlAddress), core) && _regs.write32(Ath10k::socCoreOffset(l, Ath10k::kCoreCtrlAddress), core & ~Ath10k::kCoreCtrlPCIeReg31Mask) && _regs.read32(Ath10k::socCoreOffset(l, Ath10k::kPCIeIntrEnableAddress), flush) && flush == 0;
+    auto result = _regs.write32Result(Ath10k::socCoreOffset(l, Ath10k::kPCIeIntrEnableAddress), 0);
+    if (result != Ath10kRegisterIO::AccessResult::Granted) return result;
+    result = _regs.write32Result(Ath10k::socCoreOffset(l, Ath10k::kPCIeIntrClearAddress), Ath10k::kPCIeIntrFirmwareMask | Ath10k::kPCIeIntrCEMaskAll);
+    if (result != Ath10kRegisterIO::AccessResult::Granted) return result;
+    result = _regs.read32Result(Ath10k::socCoreOffset(l, Ath10k::kCoreCtrlAddress), core);
+    if (result != Ath10kRegisterIO::AccessResult::Granted) return result;
+    result = _regs.write32Result(Ath10k::socCoreOffset(l, Ath10k::kCoreCtrlAddress), core & ~Ath10k::kCoreCtrlPCIeReg31Mask);
+    if (result != Ath10kRegisterIO::AccessResult::Granted) return result;
+    result = _regs.read32Result(Ath10k::socCoreOffset(l, Ath10k::kPCIeIntrEnableAddress), flush);
+    if (result != Ath10kRegisterIO::AccessResult::Granted) return result;
+    return flush == 0 ? Ath10kRegisterIO::AccessResult::Granted : Ath10kRegisterIO::AccessResult::Fault;
+}
+bool Ath10kPCIDevice::maskRuntimeWorkerIRQLocked()
+{
+    return maskRuntimeWorkerIRQLockedResult() == Ath10kRegisterIO::AccessResult::Granted;
 }
 bool Ath10kPCIDevice::unmaskRuntimeWorkerIRQLocked()
 {
@@ -199,21 +261,64 @@ bool Ath10kPCIDevice::runtimeIRQFilter(OSObject *owner, IOFilterInterruptEventSo
         IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
         return false;
     }
+    // Coalesce repeated MSI notifications while a deferred wake/mask action
+    // is already pending. The work-loop clears this only after mask readback.
+    if (self->_irqMessaged && self->_runtimeIRQWakePending) {
+        IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
+        return true;
+    }
     if (!self->_irqMessaged) {
         UInt32 cause = 0;
-        if (!self->_regs.read32(Ath10k::socCoreOffset(Ath10k::kQca6174RegisterLayout, Ath10k::kPCIeIntrCauseAddress), cause) || cause == 0xffffffffu) {
+        const auto causeResult = self->_regs.read32Result(
+            Ath10k::socCoreOffset(Ath10k::kQca6174RegisterLayout, Ath10k::kPCIeIntrCauseAddress), cause);
+        if (causeResult != Ath10kRegisterIO::AccessResult::Granted) {
+            OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxCauseReadFailureCount));
+            switch (causeResult) {
+            case Ath10kRegisterIO::AccessResult::Deferred:
+                OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxCauseDeferredCount));
+                break;
+            case Ath10kRegisterIO::AccessResult::Denied:
+                OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxCauseDeniedCount));
+                break;
+            case Ath10kRegisterIO::AccessResult::Fault:
+            default:
+                OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxCauseFaultCount));
+                break;
+            }
+            // Preserve the established fail-closed INTx policy. These typed
+            // counters explain why ownership could not be established; they do
+            // not authorize claiming or replaying a shared-line interrupt.
+            self->_runtimeIRQMaskFailed = true;
+            IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
+            return true;
+        }
+        if (cause == 0xffffffffu) {
+            OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxCauseAllOnesCount));
             self->_runtimeIRQMaskFailed = true;
             IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
             return true;
         }
         if (!(cause & (Ath10k::kPCIeIntrFirmwareMask | Ath10k::kPCIeIntrCEMaskAll))) {
+            OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxNotOursCount));
             IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
             return false;
         }
+        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxOwnedCount));
     }
     OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_irqObservedCount));
-    if (!self->maskRuntimeWorkerIRQLocked())
+    const auto maskResult = self->maskRuntimeWorkerIRQLockedResult();
+    if (maskResult == Ath10kRegisterIO::AccessResult::Deferred && self->_irqMessaged) {
+        // MSI identifies this vector as ours. The work-loop action must acquire
+        // wake access and verify the complete device-side mask before CE ACK.
+        self->_runtimeIRQWakePending = true;
+        IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
+        return true;
+    }
+    if (maskResult != Ath10kRegisterIO::AccessResult::Granted) {
+        if (!self->_irqMessaged)
+            OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_runtimeIRQIntxMaskFailureCount));
         self->_runtimeIRQMaskFailed = true;
+    }
     IOSimpleLockUnlockEnableInterrupt(self->_runtimeIRQLock, state);
     return true;
 }
@@ -225,7 +330,9 @@ const char *Ath10kPCIDevice::startRuntimeWorkerIRQ()
         return nullptr;
     if (!_pci || !_irqPrepared || _irqIndex < 0 || !_wmiWorkLoop)
         return "runtime-irq-prerequisite";
-    if (_runtimeIRQ)
+    // An allocated source is not necessarily registered: addEventSource() can
+    // fail after allocation. Only the fully attached source is reusable as-is.
+    if (_runtimeIRQ && _runtimeIRQAdded)
         return nullptr;
     if (!_runtimeIRQLock)
         _runtimeIRQLock = IOSimpleLockAlloc();
@@ -236,19 +343,32 @@ const char *Ath10kPCIDevice::startRuntimeWorkerIRQ()
     // until the replacement source has been constructed.
     if (!maskRuntimeWorkerIRQ())
         return "runtime-irq-mask";
-    if (_irqRegistered) {
-        if (_pci->unregisterInterrupt(_irqIndex) != kIOReturnSuccess)
-            return "runtime-irq-handoff";
-        _irqRegistered = false;
+    if (!_runtimeIRQ) {
+        if (_irqRegistered) {
+            if (_pci->unregisterInterrupt(_irqIndex) != kIOReturnSuccess)
+                return "runtime-irq-handoff";
+            _irqRegistered = false;
+        }
+        _runtimeIRQ = IOFilterInterruptEventSource::filterInterruptEventSource(
+            this, runtimeIRQAction, runtimeIRQFilter, _pci, _irqIndex);
+        if (!_runtimeIRQ)
+            return "runtime-irq-allocation";
+        // Capture only public IOKit metadata. Failure to query it is diagnostic,
+        // not a reason to change interrupt ownership or abort runtime startup.
+        _runtimeIRQAutoDisable = _runtimeIRQ->getAutoDisable();
+        int providerInterruptType = -1;
+        if (_pci->getInterruptType(_irqIndex, &providerInterruptType) == kIOReturnSuccess)
+            _runtimeIRQProviderType = providerInterruptType;
+        else
+            _runtimeIRQProviderType = -1;
+        _runtimeIRQMetadataValid = (_runtimeIRQProviderType >= 0);
     }
-    _runtimeIRQ = IOFilterInterruptEventSource::filterInterruptEventSource(
-        this, runtimeIRQAction, runtimeIRQFilter, _pci, _irqIndex);
-    if (!_runtimeIRQ)
-        return "runtime-irq-allocation";
     _runtimeIRQ->disable();
-    if (_wmiWorkLoop->addEventSource(_runtimeIRQ) != kIOReturnSuccess)
-        return "runtime-irq-add";
-    _runtimeIRQAdded = true;
+    if (!_runtimeIRQAdded) {
+        if (_wmiWorkLoop->addEventSource(_runtimeIRQ) != kIOReturnSuccess)
+            return "runtime-irq-add";
+        _runtimeIRQAdded = true;
+    }
     for (UInt32 ce = 1; ce <= 3; ++ce) {
         const UInt32 base = Ath10k::ceBaseAddress(ce);
         UInt32 value = 0;
@@ -275,6 +395,7 @@ const char *Ath10kPCIDevice::startRuntimeWorkerIRQ()
         return "runtime-irq-unmask";
     _runtimeInterruptsEnabled = true;
     _runtimeStatus = _irqMessaged ? "wmi-msi-worker" : "wmi-intx-worker";
+    publishWMIRuntimeProperties();
     return nullptr;
 }
 void Ath10kPCIDevice::stopRuntimeWorkerIRQ()
@@ -282,9 +403,12 @@ void Ath10kPCIDevice::stopRuntimeWorkerIRQ()
     if (_runtimeIRQLock) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_runtimeIRQLock);
         _runtimeIRQArmed = false;
+        _runtimeIRQWakePending = false;
         IOSimpleLockUnlockEnableInterrupt(_runtimeIRQLock, state);
-    } else
+    } else {
         _runtimeIRQArmed = false;
+        _runtimeIRQWakePending = false;
+    }
     if (_runtimeIRQ)
         _runtimeIRQ->disable();
     _runtimeIRQDeferred = false;
@@ -297,7 +421,10 @@ void Ath10kPCIDevice::runtimeIRQAction(OSObject *owner, IOInterruptEventSource *
     if (!self || source != self->_runtimeIRQ || !self->_wmiLive.active || !self->_runtimeIRQArmed || self->powerIOBlocked())
         return;
     ++self->_runtimeIRQWorkers;
-    if (self->runtimeIRQMaskFailure()) {
+    // A deferred MSI filter may have been unable to acquire the wake lock or
+    // the target may have been runtime-asleep. In the work-loop context, wake
+    // and verify the full device-side mask before acknowledging any CE cause.
+    if (!self->maskRuntimeWorkerIRQ() || self->runtimeIRQMaskFailure()) {
         self->endWMIRuntime("runtime-irq-mask");
         return;
     }
@@ -308,17 +435,40 @@ void Ath10kPCIDevice::runtimeIRQAction(OSObject *owner, IOInterruptEventSource *
         }
     const char *error = self->serviceRuntime();
     if (error) {
+        if (Ath10k::deferRetryableRuntimeState(self->_wmiLive, error, Ath10k::uptimeNS() / 1000000u)) {
+            self->_runtimeIRQDeferred = true;
+            if (self->_wmiTimer->setTimeoutMS(1) != kIOReturnSuccess)
+                self->endWMIRuntime("runtime-timer-failed");
+            return;
+        }
         self->endWMIRuntime(error);
         return;
     }
+    Ath10k::clearRetryableRuntimeState(self->_wmiLive);
+    const bool mmioDeferred = self->_wmiLive.mmioDeferred;
+    self->_wmiLive.mmioDeferred = false;
     UInt32 summary = 0;
-    if (!self->_regs.read32(Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress, summary)) {
-        self->endWMIRuntime("runtime-irq-summary");
+    const auto summaryResult = self->_regs.read32Result(
+        Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress, summary);
+    if (summaryResult == Ath10kRegisterIO::AccessResult::Deferred) {
+        // A concurrent MSI filter may briefly own the wake/MMIO lock, or the
+        // target may still be transitioning to awake. This is not a hardware
+        // fault: keep the interrupt masked and retry from the shared workloop.
+        self->_runtimeIRQDeferred = true;
+        if (self->_wmiTimer->setTimeoutMS(1) != kIOReturnSuccess)
+            self->endWMIRuntime("runtime-timer-failed");
+        return;
+    }
+    if (summaryResult != Ath10kRegisterIO::AccessResult::Granted) {
+        self->endWMIRuntime(summaryResult == Ath10kRegisterIO::AccessResult::Denied
+                                ? "runtime-irq-summary-denied"
+                                : "runtime-irq-summary-fault");
         return;
     }
     // Recheck after processing to close the MSI lost-wakeup window. Defer
     // remaining work to the next bounded timer action (yield to output).
-    self->_runtimeIRQDeferred = self->_rxSetup.pendingMPDUs || ((summary >> 8) & 0x0e);
+    self->_runtimeIRQDeferred = mmioDeferred || self->_wmiLive.ce1RepostPending || self->_wmiLive.ce2RepostPending ||
+                                self->_rxSetup.pendingMPDUs || ((summary >> 8) & 0x0e);
     if (self->_runtimeIRQDeferred) {
         ++self->_runtimeIRQReschedules;
         if (self->_wmiTimer->setTimeoutMS(1) != kIOReturnSuccess) {
@@ -341,122 +491,112 @@ bool Ath10kPCIDevice::prepareRXReserve()
 {
     if (!ATH10K_RX_RESERVE)
         return true;
-    _rxReserveLock = IOSimpleLockAlloc();
-    if (!_rxReserveLock)
+
+    // Preparation is called before the data path is enabled. If a previous
+    // attempt left a partial resource set (or a caller retries preparation),
+    // drain it before replacing any pointer. releaseRXReserve() is idempotent.
+    if (_rxReserveRuntime.hasResources() || _rxReserveRuntime.count())
+        releaseRXReserve();
+    if (!_rxReserveRuntime.beginPrepare())
         return false;
-    _rxReserveWorkLoop = IOWorkLoop::workLoop();
-    if (!_rxReserveWorkLoop)
+
+    _rxReserveTimerContext = new Ath10kRXReserveTimerContext;
+    if (!_rxReserveTimerContext || !_rxReserveTimerContext->initializeContext()) {
+        if (_rxReserveTimerContext)
+            _rxReserveTimerContext->release();
+        _rxReserveTimerContext = nullptr;
+        _rxReserveRuntime.beginRelease();
+        _rxReserveRuntime.drain(this);
+        _rxReserveRuntime.releaseHandles();
         return false;
-    _rxReserveTimer = IOTimerEventSource::timerEventSource(
-        kIOTimerEventSourceOptionsPriorityWorkLoop, this, rxReserveTimerFired);
-    if (!_rxReserveTimer || _rxReserveWorkLoop->addEventSource(_rxReserveTimer) != kIOReturnSuccess)
+    }
+    _rxReserveTimerContext->device = this;
+
+    auto rollback = [this]() {
+        releaseRXReserve();
         return false;
-    _rxReserveAdded = true;
-    // Before starting data service, prime a bounded reserve.
+    };
+
+    if (!_rxReserveRuntime.prepare(_rxReserveTimerContext, rxReserveTimerFired))
+        return rollback();
+
+    // Before starting data service, prime a bounded reserve. Individual mbuf
+    // allocation failures remain recoverable and retain direct-allocation
+    // fallback; only failure to arm the refill timer aborts preparation.
     for (UInt32 i = 0; i < Ath10k::kRXReserveCapacity / Ath10k::kRXReserveRefillBudget; ++i)
         refillRXReserve();
-    return _rxReserveTimer->setTimeoutMS(10) == kIOReturnSuccess;
+    if (!_rxReserveRuntime.arm(10))
+        return rollback();
+    if (!_rxReserveRuntime.activate())
+        return rollback();
+    return true;
+}
+mbuf_t Ath10kPCIDevice::allocateRXReservePacket(UInt32 size)
+{
+    return allocatePacket(size);
+}
+bool Ath10kPCIDevice::validateRXReservePacket(mbuf_t packet, UInt32 size)
+{
+    return packet && !mbuf_next(packet) && mbuf_len(packet) >= size;
+}
+void Ath10kPCIDevice::freeRXReservePacket(mbuf_t packet)
+{
+    freePacket(packet);
+}
+void Ath10kPCIDevice::finalizeRXReservePacket(mbuf_t packet, UInt32 size)
+{
+    // Reserve entries are single mbufs, so both lengths can shrink without
+    // leaving trailing data in an mbuf chain.
+    mbuf_setlen(packet, size);
+    mbuf_pkthdr_setlen(packet, size);
 }
 void Ath10kPCIDevice::refillRXReserve()
 {
-    if (!_rxReserveLock)
-        return;
-    for (UInt32 i = 0; i < Ath10k::kRXReserveRefillBudget; ++i) {
-        IOSimpleLockLock(_rxReserveLock);
-        const bool full = _rxReserveCount == Ath10k::kRXReserveCapacity;
-        IOSimpleLockUnlock(_rxReserveLock);
-        if (full)
-            break;
-        mbuf_t packet = allocatePacket(Ath10k::kEthernetFrameMax);
-        if (!packet || mbuf_next(packet) || mbuf_len(packet) < Ath10k::kEthernetFrameMax) {
-            if (packet)
-                freePacket(packet);
-            IOSimpleLockLock(_rxReserveLock);
-            ++_perf.reserveFailures;
-            IOSimpleLockUnlock(_rxReserveLock);
-            break;
-        }
-        IOSimpleLockLock(_rxReserveLock);
-        _rxReserve[_rxReserveCount++] = packet;
-        ++_perf.reserveRefills;
-        IOSimpleLockUnlock(_rxReserveLock);
-    }
+    _rxReserveRuntime.refill(
+        Ath10k::kRXReserveRefillBudget, Ath10k::kEthernetFrameMax, *this,
+        _perf.reserveFailures, _perf.reserveRefills);
 }
 void Ath10kPCIDevice::rxReserveTimerFired(OSObject *owner, IOTimerEventSource *timer)
 {
-    auto *self = OSDynamicCast(Ath10kPCIDevice, owner);
-    if (!self || timer != self->_rxReserveTimer)
+    auto *context = OSDynamicCast(Ath10kRXReserveTimerContext, owner);
+    auto *self = context ? context->device : nullptr;
+    if (!self)
         return;
-    self->refillRXReserve();
-    IOSimpleLockLock(self->_rxReserveLock);
-    const bool low = self->_rxReserveCount < Ath10k::kRXReserveLowWater;
-    IOSimpleLockUnlock(self->_rxReserveLock);
-    // Allocation failure is recoverable: RX can allocate directly meanwhile.
-    if (timer->setTimeoutMS(low ? 1 : 10) != kIOReturnSuccess) {
-        IOSimpleLockLock(self->_rxReserveLock);
-        ++self->_perf.reserveFailures;
-        IOSimpleLockUnlock(self->_rxReserveLock);
-    }
+    // The OSObject proxy is independently owned from the embedded C++ Runtime.
+    // Scheduling policy and low-water/rearm handling remain in the Runtime.
+    self->_rxReserveRuntime.timerFired(
+        timer, Ath10k::kRXReserveLowWater,
+        [self]() { self->refillRXReserve(); }, self->_perf.reserveFailures);
 }
 mbuf_t Ath10kPCIDevice::takeRXPacket(UInt32 length)
 {
-    mbuf_t packet = nullptr;
-    if (_rxReserveLock && length <= Ath10k::kEthernetFrameMax) {
-        IOSimpleLockLock(_rxReserveLock);
-        if (_rxReserveCount) {
-            packet = _rxReserve[--_rxReserveCount];
-            _rxReserve[_rxReserveCount] = nullptr;
-            ++_perf.reserveHits;
-        } else
-            ++_perf.reserveMisses;
-        IOSimpleLockUnlock(_rxReserveLock);
-    }
-    if (!packet)
-        return allocatePacket(length);
-    // Reserve entries are deliberately single mbufs, so both lengths can
-    // shrink without leaving trailing data in an mbuf chain.
-    mbuf_setlen(packet, length);
-    mbuf_pkthdr_setlen(packet, length);
-    return packet;
+    return _rxReserveRuntime.take(
+        length, Ath10k::kEthernetFrameMax, *this,
+        _perf.reserveHits, _perf.reserveMisses);
 }
-IOReturn Ath10kPCIDevice::stopRXReserve(OSObject *owner, void *, void *, void *, void *)
+bool Ath10kPCIDevice::pauseRXReserve()
 {
-    auto *self = OSDynamicCast(Ath10kPCIDevice, owner);
-    if (self && self->_rxReserveTimer) {
-        self->_rxReserveTimer->cancelTimeout();
-        self->_rxReserveTimer->disable();
-    }
-    return kIOReturnSuccess;
-}
-void Ath10kPCIDevice::pauseRXReserve()
-{
-    if (_rxReserveWorkLoop)
-        _rxReserveWorkLoop->runAction(stopRXReserve, this);
+    // A failed WorkLoop barrier must prevent timer/lock destruction. The caller
+    // may retry teardown; the Runtime keeps its handles intact until drained.
+    return _rxReserveRuntime.drain(this);
 }
 void Ath10kPCIDevice::releaseRXReserve()
 {
-    pauseRXReserve();
-    if (_rxReserveTimer) {
-        _rxReserveTimer->cancelTimeout();
-        _rxReserveTimer->disable();
-        if (_rxReserveAdded)
-            _rxReserveWorkLoop->removeEventSource(_rxReserveTimer);
-        _rxReserveTimer->release();
-        _rxReserveTimer = nullptr;
-        _rxReserveAdded = false;
-    }
-    if (_rxReserveWorkLoop) {
-        _rxReserveWorkLoop->release();
-        _rxReserveWorkLoop = nullptr;
-    }
+    // Caller contract: the WMI/runtime WorkLoop has already been stopped and
+    // drained before this method is entered. RX consumers call takeRXPacket()
+    // only from that serialized runtime path. First drain the independent
+    // reserve WorkLoop; only then may timer, mbufs, and lock be destroyed.
+    if (!_rxReserveRuntime.releasing() && !_rxReserveRuntime.beginRelease())
+        return;
+    if (!pauseRXReserve())
+        return;
     // Runtime is already stopped and the reserve worker has been drained.
-    for (UInt32 i = 0; i < _rxReserveCount; ++i) {
-        freePacket(_rxReserve[i]);
-        _rxReserve[i] = nullptr;
-    }
-    _rxReserveCount = 0;
-    if (_rxReserveLock) {
-        IOSimpleLockFree(_rxReserveLock);
-        _rxReserveLock = nullptr;
+    _rxReserveRuntime.releasePackets(*this);
+    if (!_rxReserveRuntime.releaseHandles())
+        return;
+    if (_rxReserveTimerContext) {
+        _rxReserveTimerContext->device = nullptr;
+        _rxReserveTimerContext->release();
+        _rxReserveTimerContext = nullptr;
     }
 }

@@ -4,7 +4,7 @@ class SetupDriver : public RadioDriver {
 public:
     unsigned setupCommands = 0, httCommands = 0;
     UInt8 version = 3;
-    bool badBarrier = false, holdCredit = false;
+    bool badBarrier = false, holdCredit = false, transientCE3Read = false, persistentCE3Read = false;
     SetupDriver()
     {
         _rxSetup = {};
@@ -22,7 +22,12 @@ public:
         _httTxBuffer.iovm = 0x200000;
         _httRxIndex.iovm = 0x300000;
         _httRxRing.iovm = 0x400000;
-        _httRxPool.iovm = 0x500000;
+        _httRxIndex.isAllocated = false;
+        _httRxRing.isAllocated = false;
+        for (UInt32 c = 0; c < Ath10k::kHTTRxChunks; ++c) {
+            _httRxPool[c].isAllocated = false;
+            _httRxPool[c].iovm = 0x500000 + UInt64(c) * Ath10k::kHTTRxChunkBytes;
+        }
         auto previous = _regs.tx3Consume;
         _regs.tx3Consume = [this, previous]() {
             if (!_rxSetup.attempted || _rxSetup.stage >= 3) {
@@ -35,8 +40,18 @@ public:
             const UInt32 ids[] = { 0x5001, 0x5002, 0x1d001 };
             assert(Ath10k::wmiReadLE32(p + 8) == ids[stage]);
             assert(p[5] == stage + 2 && _rxSetup.txOwned && !_wmiVdevCreate.attempted);
-            if (stage == 1)
+            if (stage == 1) {
                 assert(Ath10k::htcReadLE16(p + 14) == 87 && !Ath10k::wmiReadLE32(p + 16));
+                if (transientCE3Read) {
+                    _regs.tx3ReadFailCount = 1;
+                    _regs.tx3ReadOverrideValue = 0xffffffffu;
+                    _regs.tx3ReadOverrideCount = 1;
+                }
+                if (persistentCE3Read) {
+                    _regs.tx3ReadOverrideValue = 0xffffffffu;
+                    _regs.tx3ReadOverrideCount = 10000;
+                }
+            }
             if (stage == 2)
                 deliver(2, echoPacket(Ath10k::kHTTSetupCookie + badBarrier));
             else if (stage == 1) {
@@ -95,16 +110,34 @@ int main()
     good.deliver(1, { 1, 0, 4, 0, 0, 0, 0, 0, 8, 0, 0, 0 });
     good.tick(1270);
     assert(good._rxSetup.messages == 2 && good._rxSetup.lastType == 8);
-    auto *pool = static_cast<UInt8 *>(good._httRxPool.virtualAddress());
+    auto *pool = httRxPoolBuffer(good._httRxPool, 0);
     Ath10k::htcWriteLE32(pool + 4, 0x80000000);
     assert(!good.sampleHTTRxPool() && good._rxSetup.rxDone == 1);
     for (unsigned i = 1; i < 1023; ++i)
-        Ath10k::htcWriteLE32(pool + i * 2048 + 4, 0x80000000);
+        Ath10k::htcWriteLE32(httRxPoolBuffer(good._httRxPool, i) + 4, 0x80000000);
     assert(!strcmp(good.sampleHTTRxPool(), "htt-diagnostic-pool-exhausted"));
     good._wmiLive.lastMaintenanceMs = 280;
     good.tick(1280);
     assert(!good._wmiLive.active && good.resets == 1 && !good._rxSetup.ringOwned);
     good.releaseWMIRuntime();
+    SetupDriver transientIndex;
+    transientIndex.transientCE3Read = true;
+    transientIndex.run();
+    assert(transientIndex._wmiLive.active && transientIndex._rxSetup.completed);
+    assert(transientIndex._rxSetup.txIndexReadFailures == 1);
+    assert(transientIndex._rxSetup.txIndexUnexpectedReads == 1);
+    assert(transientIndex._rxSetup.txIndexLastReadSucceeded && transientIndex._rxSetup.txIndexLastValue == transientIndex._rxSetup.txNext);
+    transientIndex.releaseWMIRuntime();
+    SetupDriver stuckIndex;
+    stuckIndex.persistentCE3Read = true;
+    stuckIndex.run();
+    assert(stuckIndex._wmiLive.active && stuckIndex._rxSetup.stage == 1);
+    assert(stuckIndex._rxSetup.txOwned && stuckIndex._rxSetup.submitted);
+    const UInt32 submittedNext = stuckIndex._rxSetup.txNext;
+    assert(!strcmp(stuckIndex.serviceRxSetup(7000), "rx-setup-tx-index-timeout"));
+    assert(stuckIndex._rxSetup.txOwned && stuckIndex._rxSetup.submitted);
+    assert(stuckIndex._rxSetup.txNext == submittedNext && stuckIndex._rxSetup.txIndexUnexpectedReads > 0);
+    stuckIndex.releaseWMIRuntime();
     SetupDriver unsupported;
     unsupported.version = 1;
     unsupported.run();
@@ -142,12 +175,14 @@ int main()
     failed.releaseWMIRuntime();
     assert(failed._rxSetup.ringOwned);
     SetupDriver alloc;
-    alloc._httRxPool.allocationFails = true;
+    alloc._httRxPool[0].allocationFails = true;
     alloc.run();
+    for (unsigned t = 1250; t <= 3000 && alloc._wmiLive.active; t += 10)
+        alloc.tick(t);
     assert(!alloc.scans && !alloc._rxSetup.ringOwned && !strcmp(alloc._rxSetup.status, "htt-rx-allocation"));
     alloc.releaseWMIRuntime();
     SetupDriver span;
-    span._httRxPool.iovm = 0xfffff800ULL;
+    span._httRxPool[0].iovm = 0xfffff800ULL;
     span.run();
     assert(!span.scans && !strcmp(span._rxSetup.status, "htt-rx-address"));
     span.releaseWMIRuntime();

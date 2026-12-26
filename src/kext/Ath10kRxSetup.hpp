@@ -16,8 +16,25 @@ static constexpr UInt32 kHTTRingEntries = 2048, kHTTRxPosted = 1023, kHTTRxBuffe
 static constexpr UInt32 kHTTRxBudget = 64;
 static constexpr UInt32 kHTTRxDoneRetryLimit = 100;
 static constexpr UInt32 kHTTSetupCookie = 0xa7100044;
+// The HTT RX pool is posted as 1023 independent 2 KiB buffers. Splitting it
+// into 64 KiB chunks keeps every DMA mapping inside the CE-ring size class
+// that already works without an IOMMU mapper, instead of requiring one 2 MiB
+// physically contiguous 32-bit span.
+static constexpr UInt32 kHTTRxChunkBytes = 65536;
+static constexpr UInt32 kHTTRxBuffersPerChunk = kHTTRxChunkBytes / kHTTRxBufferBytes;
+static constexpr UInt32 kHTTRxChunks = (kHTTRxPosted + kHTTRxBuffersPerChunk - 1) / kHTTRxBuffersPerChunk;
+static constexpr UInt32 kHTTRxAllocationAttempts = 5;
+static constexpr UInt32 kHTTRxAllocationRetryMs = 200;
+inline UInt32 httRxChunkOf(UInt32 id) { return id / kHTTRxBuffersPerChunk; }
+inline UInt32 httRxChunkOffset(UInt32 id) { return id % kHTTRxBuffersPerChunk; }
 struct RxSetupState {
     UInt32 stage = 0, txSlot = 0, txNext = 0, wmiNext = 0, httNext = 0;
+    // TX source-read index is sampled asynchronously after a CE doorbell.
+    // Preserve DMA ownership and retry transient/unstable samples until the
+    // existing stage deadline; never infer completion from an invalid index.
+    UInt32 txIndexReadAttempts = 0, txIndexReadFailures = 0, txIndexUnexpectedReads = 0;
+    UInt32 txIndexLastCE = 0xffffffffu, txIndexLastValue = 0xffffffffu;
+    bool txIndexLastReadSucceeded = false;
     UInt32 major = 0, minor = 0, messages = 0, lastType = 0, rxDone = 0;
     UInt32 pendingMPDUs = 0, rxIndications = 0, recycled = 0, discardedMPDUs = 0;
     UInt32 rxMode = 0; // 1: ordered RX_IND, 2: explicit paddr ownership.
@@ -32,15 +49,32 @@ struct RxSetupState {
     UInt32 rxCompletionNotDone = 0, rxCompletionWaits = 0;
     UInt32 rxDoneConsecutiveWaits = 0, rxDoneTimeouts = 0;
     UInt32 rxDoneLastBuffer = 0xffffffffu, rxDoneLastAttention = 0;
+    UInt32 rxDoneFirstBuffer = 0xffffffffu, rxDoneFirstAttention = 0;
+    UInt32 rxDoneFirstInfo = 0, rxDoneLastInfo = 0;
+    UInt32 rxDoneScanLastBuffer = 0xffffffffu, rxDoneScanLastAttention = 0;
+    UInt32 ringHostWriteIndex = 0xffffffffu;
+    UInt32 ringFirstAddress = 0, ringLastAddress = 0;
     UInt32 readIndex = 0, writeIndex = kHTTRxPosted;
     UInt16 bufferIds[kHTTRingEntries] {};
     UInt8 mpduStatus[kHTTRingEntries] {};
     UInt16 mpduPeer[kHTTRingEntries] {};
+    // Snapshot the peer-identity epoch when each HTT indication is parsed.
+    // A queued completion must not survive a later PEER_UNMAP/PEER_REMAP.
+    UInt32 mpduPeerGeneration[kHTTRingEntries] {};
     UInt32 statusRead = 0, statusWrite = 0;
     UInt64 startedMs = 0;
     bool attempted = false, submitted = false, txOwned = false, ringOwned = false;
     bool versionRequested = false, versionReceived = false, completed = false;
     const char *status = "not-run";
+    // Stage-4 DMA allocation diagnostics survive the retry window so the
+    // runtime stop reason stays traceable to one mapping and IOKit status.
+    UInt32 allocationAttempts = 0;
+    UInt64 allocationRetryMs = 0;
+    const char *allocationBuffer = "none";
+    UInt32 allocationChunk = 0xffffffffu;
+    const char *allocationFailure = "not-run";
+    UInt32 allocationStatus = 0;
+    UInt64 allocationBytes = 0, allocationPhysical = 0;
 };
 inline bool dmaSpan32(UInt64 address, UInt64 length)
 {
@@ -102,7 +136,8 @@ inline UInt32 buildRxSetup(UInt8 *f, UInt32 capacity, UInt32 stage,
 // Validate VERSION_CONF and ordered RX_IND transactionally with HTC credits.
 // Other control notifications do not authorize reclaiming any RX memory.
 inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
-                                 HTCCreditState &credits, RxSetupState &state, ConnectionState *connection = nullptr)
+                                 HTCCreditState &credits, RxSetupState &state, ConnectionState *connection = nullptr,
+                                 UInt64 observedNS = 0)
 {
     if (!f || bytes < 8 || f[0] != endpoint || !endpoint || endpoint == 255)
         return "htt-envelope";
@@ -222,7 +257,7 @@ inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
     }
     credits = next;
     if (connection)
-        commitConnectionHTT(*connection, f);
+        commitConnectionHTT(*connection, f, observedNS);
     if (type == 0) {
         state.major = f[10];
         state.minor = f[9];
@@ -236,6 +271,7 @@ inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
         for (UInt32 i = 0; i < ranges; ++i)
             for (UInt32 n = 0; n < f[offset + 4 * i]; ++n) {
                 state.mpduPeer[state.statusWrite] = htcReadLE16(f + 10);
+                state.mpduPeerGeneration[state.statusWrite] = connection ? peerIdentityGeneration(*connection, htcReadLE16(f + 10)) : 0;
                 state.mpduStatus[state.statusWrite] = f[offset + 4 * i + 1];
                 state.completionFragment[state.statusWrite] = false;
                 state.statusWrite = (state.statusWrite + 1) & (kHTTRingEntries - 1);
@@ -253,6 +289,7 @@ inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
             state.completionLengths[slot] = htcReadLE16(f + 20 + 8 * n);
             state.completionFragment[slot] = (f[9] & 0x40) != 0;
             state.mpduPeer[slot] = htcReadLE16(f + 10);
+            state.mpduPeerGeneration[slot] = connection ? peerIdentityGeneration(*connection, htcReadLE16(f + 10)) : 0;
             // rx_desc.h FW_RX_DESC_INFO0_DISCARD: recycle, do not deliver.
             state.mpduStatus[slot] = (f[22 + 8 * n] & 1) ? 8 : 1;
             state.addressPending[id] = true;
@@ -267,6 +304,7 @@ inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
         if (connection)
             connection->firmwareReorder = false;
         state.mpduPeer[state.statusWrite] = htcReadLE16(f + 10);
+        state.mpduPeerGeneration[state.statusWrite] = connection ? peerIdentityGeneration(*connection, htcReadLE16(f + 10)) : 0;
         state.mpduStatus[state.statusWrite] = (f[20] & 1) ? 8 : 1;
         state.completionFragment[state.statusWrite] = true;
         state.statusWrite = (state.statusWrite + 1) & (kHTTRingEntries - 1);

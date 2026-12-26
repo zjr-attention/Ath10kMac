@@ -76,6 +76,72 @@ static void parserCases()
     assert(!parse(reused, map(reused, 71, false)));
     assert(!Ath10k::retiredPeer(reused, 71));
     assert(!parse(reused, capturedClear()) && !reused.securityAck);
+    // Duplicate MAP and unknown UNMAP must not corrupt the tracked-peer count.
+    {
+        Ath10k::ConnectionState peers {};
+        peers.stage = LinkStage::Connected;
+        peers.peerIDs[2] = 1u << 7;
+        peers.peerCount = 1;
+        const UInt32 beforeDuplicateMap = peers.peerIdentityGeneration;
+        assert(!parse(peers, map(peers, 71)));
+        assert(peers.peerCount == 1 && Ath10k::mappedPeer(peers, 71));
+        assert(peers.peerIdentityGeneration == beforeDuplicateMap + 1);
+        const UInt32 beforeUnknownUnmap = peers.peerIdentityGeneration;
+        assert(!parse(peers, unmap(72)));
+        assert(peers.peerCount == 1 && Ath10k::mappedPeer(peers, 71));
+        assert(peers.peerIdentityGeneration == beforeUnknownUnmap + 1);
+        assert(peers.diagnostics.unknownUnmaps == 1);
+        assert(!parse(peers, unmap(71)));
+        assert(!peers.peerCount && Ath10k::retiredPeer(peers, 71));
+        peers.stage = LinkStage::Peer; // a later association's peer-create phase
+        assert(!parse(peers, map(peers, 71)));
+        assert(peers.peerCount == 1 && Ath10k::mappedPeer(peers, 71));
+        assert(!Ath10k::retiredPeer(peers, 71));
+    }
+    // Known protocol limitation: SEC_IND carries peer/cipher state but no
+    // host securityGeneration or command token. A delayed old 0x86 indication
+    // for the still-mapped same peer is indistinguishable from the current
+    // pairwise-install acknowledgement. This test intentionally records the
+    // ambiguity; it is NOT evidence that stale acknowledgements are safe.
+    {
+        Ath10k::ConnectionState stale {};
+        stale.stage = LinkStage::Connected;
+        stale.secure = true;
+        stale.submitted = true;
+        stale.securityPhase = 1;
+        stale.securityCommandPhase = 1;
+        stale.securityCommandInFlight = true;
+        stale.securityCommandSerial = 12;
+        stale.securityGeneration = 41;
+        stale.rxKeyEpoch = 9;
+        stale.peerIDs[2] = 1u << 7;
+        stale.peerCount = 1;
+        assert(!parse(stale, sec(71, 0x86)));
+        assert(stale.securityAck && stale.securityInd.ack);
+        assert(stale.securityGeneration == 41 && stale.rxKeyEpoch == 9);
+        // SEC_IND may be parsed before CE3 ownership is observed as returned.
+        // Parsing the indication must not consume or clear the independent CE3
+        // ownership state; the connection worker waits for both conditions.
+        Ath10k::ConnectionState ackFirst = stale;
+        ackFirst.securityAck = false;
+        ackFirst.wmiOwned = true;
+        assert(!parse(ackFirst, sec(71, 0x86)));
+        assert(ackFirst.securityAck && ackFirst.securityCommandInFlight && ackFirst.wmiOwned);
+        // A phase-looking indication outside an outstanding local INSTALL_KEY
+        // transaction is not an acknowledgement, even if generic submitted is set.
+        Ath10k::ConnectionState orphan = stale;
+        orphan.securityAck = false;
+        orphan.securityCommandInFlight = false;
+        orphan.securityCommandPhase = 0;
+        assert(parse(orphan, sec(71, 0x86)));
+        assert(!orphan.securityAck && orphan.securityInd.ignored == 0);
+        // A locally outstanding transaction must also match the captured phase.
+        Ath10k::ConnectionState wrongPhase = stale;
+        wrongPhase.securityAck = false;
+        wrongPhase.securityCommandPhase = 2;
+        assert(parse(wrongPhase, sec(71, 0x86)));
+        assert(!wrongPhase.securityAck);
+    }
     // NONE may not acknowledge install/rekey, open the port, or reset PN/key material.
     for (UInt32 phase : { 0u, 1u, 2u, 3u, 4u, 5u }) {
         Ath10k::ConnectionState s {};
@@ -92,6 +158,12 @@ static void parserCases()
     }
     Ath10k::ConnectionState idle {};
     assert(!parse(idle, capturedClear()) && !idle.securityAck);
+    Ath10k::ConnectionState wiped {};
+    wiped.securityCommandInFlight = true;
+    wiped.securityCommandPhase = 2;
+    wiped.securityCommandSerial = 7;
+    Ath10k::wipeConnectionSecrets(wiped);
+    assert(!wiped.securityCommandInFlight && !wiped.securityCommandPhase && wiped.securityCommandSerial == 7);
     // A cipher loss of an authorized mapped peer closes the port before next TX/RX.
     Ath10k::ConnectionState live {};
     live.stage = LinkStage::Connected;

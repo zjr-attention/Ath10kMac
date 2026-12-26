@@ -3,6 +3,10 @@
 
 namespace Ath10k {
 static constexpr UInt32 kRXAssemblyBytes = 16384 + 300, kRXBatchBytes = 16384, kRXSubframes = 192;
+// 重排序队列按字节预算限流：单批 sizeof(RXBatch) 约 16.6 KB，128 批接近
+// 2 MB 且可由对端通过制造序列号空洞长期占满。上限固定为约 1 MB。
+static constexpr UInt32 kReorderBudgetBytes = 1u << 20;
+static constexpr UInt32 kReorderMaxHeld = kReorderBudgetBytes / (kRXBatchBytes + 512);
 inline const char *rxDropName(ConnectionState::RxDrop reason)
 {
     const char *names[] = { "status", "integrity", "length", "peer", "decap", "aggregate",
@@ -28,15 +32,46 @@ struct RXBatch {
     bool nativeHeaderValid = false;
     UInt32 count = 0, used = 0, rxKeyEpoch = 0;
     UInt8 tid = 16;
-    bool failed = false, fragment = false;
+    bool failed = false, fragment = false, transactional = false;
+    UInt32 stagedDrops[ConnectionState::DropCount] {};
+    void wipe()
+    {
+        if (used <= sizeof(data) && used)
+            AthSecurity::wipe(data, used);
+        AthSecurity::wipe(descriptor, sizeof(descriptor));
+        AthSecurity::wipe(offsets, sizeof(offsets));
+        AthSecurity::wipe(lengths, sizeof(lengths));
+        AthSecurity::wipe(nativeHeader, sizeof(nativeHeader));
+        peer = sequence = 0;
+        rxKeyEpoch = 0;
+        reset();
+    }
+    void commitDiagnostics(ConnectionState &s)
+    {
+        for (UInt32 reason = 0; reason < ConnectionState::DropCount; ++reason)
+            for (UInt32 n = 0; n < stagedDrops[reason]; ++n)
+                rxDrop(s, static_cast<ConnectionState::RxDrop>(reason));
+        for (auto &stagedDropCount : stagedDrops)
+            stagedDropCount = 0;
+        transactional = false;
+    }
     void reset()
     {
         count = used = 0;
-        failed = fragment = false;
+        failed = fragment = transactional = false;
+        for (auto &stagedDropCount : stagedDrops)
+            stagedDropCount = 0;
         nativeHeaderValid = false;
         tid = 16;
     }
 };
+inline void rxBatchDrop(ConnectionState &s, RXBatch &b, ConnectionState::RxDrop reason)
+{
+    if (b.transactional)
+        ++b.stagedDrops[reason];
+    else
+        rxDrop(s, reason);
+}
 // 802.11 fragmentation is separate from DMA buffer chaining. A station only
 // accepts unicast fragments from its AP. CCMP fragments must have consecutive
 // PNs; no PN is committed until the complete MSDU passes normal RX validation.
@@ -49,21 +84,81 @@ struct RXDefrag {
         UInt64 pn = 0, since = 0;
         UInt16 offset[16] {}, length[16] {}, moreMask = 0, qosControl = 0;
         UInt64 fragmentPN[16] {};
-        UInt32 securityGeneration = 0, rxKeyEpoch = 0;
+        UInt32 securityGeneration = 0, rxKeyEpoch = 0, peerGeneration = 0;
         UInt8 htControl[16][4] {};
         bool active = false, encrypted = false;
     } entries[17] {};
     UInt32 completed = 0, waiting = 0, rejected = 0, timeouts = 0, duplicates = 0;
+    // One HTT RX completion is a transaction boundary. Defrag may consume a
+    // fragment before the DMA refill/index is committed, so keep the affected
+    // TID entry and its counters private until the caller commits that RX slot.
+    Entry pendingEntry {};
+    UInt32 pendingCompleted = 0, pendingWaiting = 0, pendingRejected = 0;
+    UInt32 pendingTimeouts = 0, pendingDuplicates = 0, pendingDrops = 0;
+    UInt8 pendingTID = 0;
+    bool transactionActive = false, pendingEntryValid = false;
+    static void clearEntry(Entry &entry)
+    {
+        AthSecurity::wipe(&entry, sizeof(entry));
+    }
+    static void invalidateStalePeerEntry(Entry &entry, UInt16 peer, UInt32 generation)
+    {
+        if (entry.active && (entry.peer != peer || entry.peerGeneration != generation))
+            clearEntry(entry);
+    }
+    void syncPeerIdentityGenerations(const ConnectionState &s)
+    {
+        // Wipe only fragment entries whose own peer identity changed. Do not
+        // reset unrelated TIDs merely because another firmware peer changed.
+        for (auto &entry : entries)
+            if (entry.active && entry.peerGeneration != peerIdentityGeneration(s, entry.peer))
+                clearEntry(entry);
+        if (transactionActive && pendingEntryValid && pendingEntry.active &&
+            pendingEntry.peerGeneration != peerIdentityGeneration(s, pendingEntry.peer))
+            clearEntry(pendingEntry);
+    }
+    void beginTransaction()
+    {
+        clearEntry(pendingEntry);
+        transactionActive = true;
+        pendingEntryValid = false;
+        pendingCompleted = pendingWaiting = pendingRejected = 0;
+        pendingTimeouts = pendingDuplicates = pendingDrops = 0;
+    }
+    void cancelTransaction()
+    {
+        transactionActive = false;
+        pendingEntryValid = false;
+        pendingCompleted = pendingWaiting = pendingRejected = 0;
+        pendingTimeouts = pendingDuplicates = pendingDrops = 0;
+        clearEntry(pendingEntry);
+    }
+    void commitTransaction(ConnectionState &s)
+    {
+        if (!transactionActive)
+            return;
+        if (pendingEntryValid)
+            entries[pendingTID] = pendingEntry;
+        completed += pendingCompleted;
+        waiting += pendingWaiting;
+        rejected += pendingRejected;
+        timeouts += pendingTimeouts;
+        duplicates += pendingDuplicates;
+        for (UInt32 n = 0; n < pendingDrops; ++n)
+            rxDrop(s, ConnectionState::Fragment);
+        cancelTransaction();
+    }
     void reset()
     {
         for (auto &e : entries)
-            e.active = false;
+            clearEntry(e);
+        cancelTransaction();
     }
     void poll(UInt64 now)
     {
         for (auto &e : entries)
             if (e.active && now - e.since >= 1000) {
-                e.active = false;
+                clearEntry(e);
                 ++timeouts;
             }
     }
@@ -72,7 +167,13 @@ struct RXDefrag {
     int receive(ConnectionState &s, const UInt8 *d, UInt32 available, UInt16 peer,
                 UInt16 indicated, UInt64 now, UInt8 *out, UInt32 &outBytes)
     {
-        auto fail = [&]() {++rejected;rxDrop(s,ConnectionState::Fragment);return -1; };
+        auto addRejected = [&]() { if (transactionActive) ++pendingRejected; else ++rejected; };
+        auto addTimeout = [&]() { if (transactionActive) ++pendingTimeouts; else ++timeouts; };
+        auto addDuplicate = [&]() { if (transactionActive) ++pendingDuplicates; else ++duplicates; };
+        auto addWaiting = [&]() { if (transactionActive) ++pendingWaiting; else ++waiting; };
+        auto addCompleted = [&]() { if (transactionActive) ++pendingCompleted; else ++completed; };
+        auto noteDrop = [&]() { if (transactionActive) ++pendingDrops; else rxDrop(s, ConnectionState::Fragment); };
+        auto fail = [&]() { addRejected(); noteDrop(); return -1; };
         if (!d || available < 324)
             return fail();
         const UInt32 mode = (connLE32(d + 32) >> 8) & 3, length = indicated ? indicated : (connLE32(d + 24) & 0x3fff);
@@ -82,7 +183,20 @@ struct RXDefrag {
         const UInt16 fc = htcReadLE16(p), sc = htcReadLE16(p + 22);
         const bool qos = (fc & 0x80) != 0, more = (fc & 0x400) != 0, encrypted = (fc & 0x4000) != 0;
         const UInt8 fragment = sc & 15, tid = qos ? (d[260] & 15) : 16;
-        auto &e = entries[tid];
+        if (transactionActive) {
+            if (!pendingEntryValid) {
+                pendingTID = tid;
+                pendingEntry = entries[tid];
+                pendingEntryValid = true;
+            } else if (pendingTID != tid) {
+                return fail();
+            }
+        }
+        auto &e = transactionActive ? pendingEntry : entries[tid];
+        const UInt32 currentPeerGeneration = peerIdentityGeneration(s, peer);
+        // A peer ID may be unmapped and reused while a fragment is resident.
+        // Invalidate only this TID's entry when its own peer epoch changes.
+        invalidateStalePeerEntry(e, peer, currentPeerGeneration);
         UInt32 header = qos ? 26 : 24;
         if (mode == 1 && qos) {
             // Only fragment zero contains LLC. Remember that layout for all
@@ -100,13 +214,13 @@ struct RXDefrag {
         if ((fc & 0x030c) != 0x0208 || (p[4] & 1) || !sameMAC(p + 4, s.local) || !sameMAC(p + 10, s.bssid) || !mappedPeer(s, peer) || length < header || (qos && (d[260] & 0x80)))
             return fail();
         if (e.active && now - e.since >= 1000) {
-            e.active = false;
-            ++timeouts;
+            clearEntry(e);
+            addTimeout();
         }
         const UInt32 info = connLE32(d + 12), attention = connLE32(d + 4);
         const UInt32 bad = (1u << 3) | (1u << 4) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 13) | (1u << 16) | (1u << 17) | (1u << 24) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 30);
         if (!(attention & 0x80000000u) || (attention & bad)) {
-            e.active = false;
+            clearEntry(e);
             return fail();
         }
         const UInt64 pn = UInt64(connLE32(d + 16)) | (UInt64(htcReadLE16(d + 20)) << 32);
@@ -122,7 +236,7 @@ struct RXDefrag {
         const UInt32 body = length - skip - trim;
         const UInt16 qosControl = qos ? htcReadLE16(d + 260) : 0;
         auto identityMatches = [&]() {
-            if (e.peer != peer || e.key != key || e.encrypted != encrypted || e.header != header || e.mode != mode || e.securityGeneration != s.securityGeneration || e.rxKeyEpoch != s.rxKeyEpoch || e.qosControl != qosControl || ((fc ^ htcReadLE16(e.identity)) & 0xc3ff))
+            if (e.peer != peer || e.peerGeneration != currentPeerGeneration || e.key != key || e.encrypted != encrypted || e.header != header || e.mode != mode || e.securityGeneration != s.securityGeneration || e.rxKeyEpoch != s.rxKeyEpoch || e.qosControl != qosControl || ((fc ^ htcReadLE16(e.identity)) & 0xc3ff))
                 return false;
             for (UInt32 i = 4; i < 22; ++i)
                 if (p[i] != e.identity[i])
@@ -136,25 +250,25 @@ struct RXDefrag {
         // integrity/cipher and the committed replay counter were checked above.
         if (e.active && e.sequence == (sc >> 4) && fragment < e.next) {
             if (!(fc & 0x800) || !identityMatches() || body != e.length[fragment] || more != bool(e.moreMask & (1u << fragment)) || (s.secure && pn != e.fragmentPN[fragment])) {
-                e.active = false;
+                clearEntry(e);
                 return fail();
             }
             if (mode == 0 && qos && (fc & 0x8000))
                 for (UInt32 i = 0; i < 4; ++i)
                     if (p[26 + i] != e.htControl[fragment][i]) {
-                        e.active = false;
+                        clearEntry(e);
                         return fail();
                     }
             for (UInt32 i = 0; i < body; ++i)
                 if (p[skip + i] != e.bytes[e.offset[fragment] + i]) {
-                    e.active = false;
+                    clearEntry(e);
                     return fail();
                 }
-            ++duplicates;
+            addDuplicate();
             return 0;
         }
         if (!fragment) {
-            e.active = false;
+            clearEntry(e);
             e.used = 300 + header;
             e.sequence = sc >> 4;
             e.peer = peer;
@@ -164,6 +278,7 @@ struct RXDefrag {
             e.since = now;
             e.securityGeneration = s.securityGeneration;
             e.rxKeyEpoch = s.rxKeyEpoch;
+            e.peerGeneration = currentPeerGeneration;
             e.qosControl = qosControl;
             e.moreMask = 0;
             e.header = static_cast<UInt8>(header);
@@ -175,18 +290,18 @@ struct RXDefrag {
             for (UInt32 i = 0; i < 24; ++i)
                 e.identity[i] = p[i];
         } else if (!e.active || e.sequence != (sc >> 4) || e.next != fragment || !identityMatches() || (s.secure && pn != e.pn + 1)) {
-            e.active = false;
+            clearEntry(e);
             return fail();
         } else {
             // DA, transmitter and SA must remain identical across fragments.
             for (UInt32 i = 4; i < 22; ++i)
                 if (p[i] != e.identity[i]) {
-                    e.active = false;
+                    clearEntry(e);
                     return fail();
                 }
         }
         if (body > sizeof(e.bytes) - e.used || (more && fragment == 15)) {
-            e.active = false;
+            clearEntry(e);
             return fail();
         }
         e.offset[fragment] = UInt16(e.used);
@@ -205,7 +320,7 @@ struct RXDefrag {
         e.next = fragment + 1;
         e.active = more;
         if (more) {
-            ++waiting;
+            addWaiting();
             return 0;
         }
         // Canonical native WiFi descriptor, with final PN and cleared fragment bits.
@@ -223,7 +338,7 @@ struct RXDefrag {
             out[i] = e.bytes[i];
         outBytes = e.used;
         if (fragment || more)
-            ++completed;
+            addCompleted();
         return 1;
     }
 };
@@ -261,7 +376,7 @@ inline bool appendRXBatch(ConnectionState &s, RXBatch &b, const UInt8 *d, UInt32
 {
     if (b.failed)
         return false;
-    auto fail = [&](ConnectionState::RxDrop reason) {b.failed=true;rxDrop(s,reason);return false; };
+    auto fail = [&](ConnectionState::RxDrop reason) { b.failed = true; rxBatchDrop(s, b, reason); return false; };
     if (!d || available < 301)
         return fail(ConnectionState::Length);
     // HTT RX_PADDR/RX_FRAG parsing maps FW_RX_DESC_INFO0_DISCARD to
@@ -371,6 +486,7 @@ struct RXReorder {
                 release(*b);
                 ++released;
             }
+            AthSecurity::wipe(b, sizeof(*b));
             destroy(b);
         } else if (q.pending)
             ++holes;
@@ -449,7 +565,7 @@ struct RXReorder {
             rxDrop(s, ConnectionState::Duplicate);
             return;
         }
-        if (held == 128) {
+        if (held >= kReorderMaxHeld) {
             ++overflow;
             rxDrop(s, ConnectionState::Allocation);
             return;
@@ -477,6 +593,7 @@ struct RXReorder {
                 --q.pending;
                 if (!discard)
                     release(*b);
+                AthSecurity::wipe(b, sizeof(*b));
                 destroy(b);
             }
         q.initialized = false;
@@ -488,9 +605,10 @@ struct RXReorder {
             auto &q = sessions[i];
             if (!q.initialized)
                 continue;
-            if (s.ba[i].window && (s.ba[i].generation != q.generation || s.ba[i].peer != q.peer || s.ba[i].tid != q.tid)) {
-                // A fresh ADDBA/reused slot must not release stale MPDUs
-                // from the old session before the next receive initializes it.
+            if (s.ba[i].discardPending ||
+                (s.ba[i].window && (s.ba[i].generation != q.generation || s.ba[i].peer != q.peer || s.ba[i].tid != q.tid))) {
+                // Peer unmap/remap invalidates identity, unlike DELBA. A fresh
+                // ADDBA also invalidates the old generation before any release.
                 clear(q, true, release, destroy);
                 continue;
             }

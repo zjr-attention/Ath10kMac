@@ -13,7 +13,7 @@ static std::vector<UInt8> indication(UInt8 count = 1)
 }
 static void completeBuffer(SetupDriver &d, UInt32 id, bool last = true)
 {
-    auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : static_cast<UInt8 *>(d._httRxPool.virtualAddress()) + 2048 * id;
+    auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
     Ath10k::htcWriteLE32(data + 4, 0x80000000);
     Ath10k::htcWriteLE32(data + 56, last ? 0x8000 : 0);
 }
@@ -79,9 +79,11 @@ int main()
     partial.tick(1300);
     assert(partial._wmiLive.active && !partial._rxSetup.recycled && !partial._rxSetup.readIndex);
     assert(partial._rxSetup.pendingMPDUs == 1 && partial._rxSetup.rxDoneLastBuffer == 1);
+    assert(partial.finishNetworkRXCalls == 0);
     completeBuffer(partial, 1);
     partial.tick(1301);
     assert(partial._wmiLive.active && partial._rxSetup.recycled == 2 && !partial._rxSetup.pendingMPDUs);
+    assert(partial.finishNetworkRXCalls == 1);
     partial.releaseWMIRuntime();
     // Bounded stall: never recycle DMA without DONE, even after many polls.
     SetupDriver stalled;
@@ -101,6 +103,7 @@ int main()
     failure.deliver(1, indication());
     failure.tick(1300);
     assert(failure._dmaQuarantine && failure._httRecycled[0].allocated() && !failure._rxSetup.recycled);
+    assert(failure.finishNetworkRXCalls == 0);
     failure.releaseWMIRuntime();
     // Malformed indications must not commit credits or ownership counters.
     for (unsigned mode = 0; mode < 4; ++mode) {

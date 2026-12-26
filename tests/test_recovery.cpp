@@ -249,12 +249,15 @@ int main()
     s.width = 80;
     s.nss = 2;
     s.signalDbm = -50;
+    s.rxBytes = UINT64_C(0x123456789abcdef0);
     good._wmiScan.generation = 10;
     good.fillControlInfo(response);
-    assert(response.length == 112 && response.data[32] == 3 && !memcmp(response.data + 33, "abc", 3));
+    assert(response.length == 120 && response.data[32] == 3 && !memcmp(response.data + 33, "abc", 3));
     assert(Ath10k::wmiReadLE32(response.data + 4) == 10 && int32_t(Ath10k::wmiReadLE32(response.data + 12)) == -50);
-    assert(!strcmp(reinterpret_cast<char *>(response.data + 68), "1.0.0"));
+    assert(!strcmp(reinterpret_cast<char *>(response.data + 68), "1.0.16"));
     assert(Ath10k::wmiReadLE32(response.data) & 512);
+    assert(Ath10k::wmiReadLE32(response.data + 112) == 0x9abcdef0u);
+    assert(Ath10k::wmiReadLE32(response.data + 116) == 0x12345678u);
     good._wmiScan.completed = true;
     good._wmiScan.failed = true;
     good._wmiScan.cancelRequested = true;

@@ -1,5 +1,7 @@
 #import "../app/Ath10kSSID.h"
+#import "../app/Ath10kPassword.h"
 #include <cassert>
+#include <cstring>
 #include <initializer_list>
 int main() {
     @autoreleasepool {
@@ -40,13 +42,40 @@ int main() {
 						      @"security" : @9} ],
 						 nil, nil);
 	assert(SSIDProfileSecurity(invalid, normal) == 0 && SSIDProfileSecurity(invalid, binary) == 0);
-	NSDictionary *old = SSIDKeychainQuery(normal), *raw = SSIDKeychainQuery(binary), *text = SSIDKeychainQuery(SSIDFromProfile(@"ff0080"));
-	assert([old[(__bridge id)kSecAttrService] isEqual:@"br.com.jonasw8.Ath10kConnectivity"]);
-	assert([old[(__bridge id)kSecAttrAccount] isEqual:@"Test network"]);
+	NSDictionary *current = SSIDKeychainQuery(normal), *raw = SSIDKeychainQuery(binary), *text = SSIDKeychainQuery(SSIDFromProfile(@"ff0080"));
+	assert([current[(__bridge id)kSecAttrService] isEqual:@"com.github.zjr-attention.Ath10kMacApp"]);
+	assert([current[(__bridge id)kSecAttrAccount] isEqual:@"Test network"]);
 	assert([raw[(__bridge id)kSecAttrAccount] isEqual:@"ff0080"]);
+	assert([raw[(__bridge id)kSecAttrService] isEqual:@"com.github.zjr-attention.Ath10kMacApp.BinarySSID"]);
 	assert(![raw isEqualToDictionary:text]);
+	// 只使用本仓库的服务名：不再读取上游 br.com.jonasw8.* 条目。
+	assert([current[(__bridge id)kSecUseDataProtectionKeychain] isEqual:@YES]);
+	NSDictionary* fallback = SSIDKeychainFallbackQuery(normal);
+	assert(fallback[(__bridge id)kSecUseDataProtectionKeychain] == nil);
+	assert([fallback[(__bridge id)kSecAttrService] isEqual:@"com.github.zjr-attention.Ath10kMacApp"]);
+	NSArray* reads = SSIDKeychainReadQueries(normal);
+	assert(reads.count == 2 && [reads[0] isEqualToDictionary:current] && [reads[1] isEqualToDictionary:fallback]);
+	NSArray* migrations = SSIDKeychainMigrationQueries(normal);
+	assert(migrations.count == 1 && [migrations[0] isEqualToDictionary:fallback]);
 	assert(SSIDDeletionSucceeded(errSecSuccess) && SSIDDeletionSucceeded(errSecItemNotFound));
 	assert(!SSIDDeletionSucceeded(errSecAuthFailed) && !SSIDDeletionSucceeded(errSecInteractionNotAllowed));
+	NSMutableData* password = AthAppPasswordDataFromString(@"päss1234");
+	const uint8_t expectedPassword[] = {'p', 0xc3, 0xa4, 's', 's', '1', '2', '3', '4'};
+	assert(password.mutableBytes && password.length == sizeof(expectedPassword));
+	assert(!memcmp(password.bytes, expectedPassword, sizeof(expectedPassword)));
+	assert(AthAppPasswordLengthValid(password));
+	NSMutableData* passwordCopy = AthAppPasswordCopyData(password);
+	assert(passwordCopy != password && [passwordCopy isEqualToData:password]);
+	AthAppPasswordWipeData(password);
+	for (NSUInteger i = 0; i < password.length; ++i)
+	    assert(static_cast<const uint8_t*>(password.bytes)[i] == 0);
+	assert([passwordCopy isEqualToData:[NSData dataWithBytes:expectedPassword length:sizeof(expectedPassword)]]);
+	AthAppPasswordWipeData(passwordCopy);
+	assert(!AthAppPasswordLengthValid([NSMutableData dataWithLength:7]));
+	assert(AthAppPasswordLengthValid([NSMutableData dataWithLength:8]));
+	assert(AthAppPasswordLengthValid([NSMutableData dataWithLength:63]));
+	assert(!AthAppPasswordLengthValid([NSMutableData dataWithLength:64]));
+	assert(AthAppPasswordDataFromString(@"").length == 0);
 	for (OSStatus status : std::initializer_list<OSStatus>{errSecSuccess, errSecItemNotFound, errSecAuthFailed, errSecInteractionNotAllowed}) {
 	    NSArray* remaining = SSIDProfilesAfterDeletion(profiles, ^OSStatus(NSData* ssid) {
 	      return [ssid isEqualToData:binary] ? status : errSecSuccess;

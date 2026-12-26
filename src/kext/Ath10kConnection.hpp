@@ -1,4 +1,5 @@
 #pragma once
+#include "../wireless/Ath10kStationEngine.hpp"
 #include "Ath10kHTC.hpp"
 #include "Ath10kBSS.hpp"
 #include "Ath10kMulticast.hpp"
@@ -6,6 +7,15 @@
 namespace Ath10k {
 // Ethernet MTU excludes headers. Permit at most two in-band VLAN tags, not jumbo payloads.
 static constexpr UInt32 kEthernetMTU = 1500, kEthernetFrameMax = 14 + kEthernetMTU + 8;
+// 提交前的 CE 快照不一致最多重试这么多次，之后才判定链路失效。
+static constexpr UInt32 kDataTxTransientRetries = 8;
+// 已提交事务的 CE 状态/读索引偶尔会滞后一拍。运行时按短窗口重试，
+// 超时才升级为固件复位；不能仅凭一次 MMIO 快照就拆掉整条链路。
+static constexpr UInt64 kRuntimeStateRetryMs = 1000;
+// 同一明文 Deauth/Disassoc 在短窗口内重复到达时不重复拆链；真实 AP 的
+// 新 Deauth 会推进管理帧序列号。
+static constexpr UInt64 kMlmeDuplicateWindowMs = 10000;
+static constexpr UInt64 kStatsMaintenanceHostMs = 15000;
 inline bool ethernetFrameAllowed(const UInt8 *p, UInt32 n)
 {
     if (!p || n < 14 || n > kEthernetFrameMax)
@@ -231,6 +241,9 @@ struct ConnectionState {
         UInt16 startSeq = 0;
         bool startValid = false;
         UInt32 generation = 0;
+        // Peer identity loss is not DELBA: buffered frames must be discarded,
+        // never drained into the network after an unmap/remap.
+        bool discardPending = false;
         UInt32 frames = 0, gaps = 0;
     } ba[64] {};
     UInt16 baSSN[16] {};
@@ -248,6 +261,10 @@ struct ConnectionState {
     DataTxSlot dataTX[kDataTxSlots] {};
     UInt32 dataPending = 0, dataWrite = 0, dataRead = 0, dataHigh = 0, dataStalls = 0;
     UInt32 stallManagement = 0, stallFirmwarePause = 0, stallSlots = 0, stallOther = 0;
+    // 可重试的瞬时提交失败（CE 快照/环同步在描述符发布前判出）。
+    UInt32 stallTransient = 0;
+    UInt32 txTransientRetries = 0;
+    UInt32 dataDoorbellDeferred = 0, dataDoorbellUnconfirmed = 0;
     UInt32 dataCompleted = 0, dataNoAck = 0, dataDiscard = 0;
     UInt64 txBytes = 0, rxBytes = 0, dataLatencyMs = 0, dataLatencyMaxMs = 0;
     DisconnectStage disconnect = DisconnectStage::None;
@@ -266,6 +283,17 @@ struct ConnectionState {
         bool own = false;
         UInt32 mlmeCount = 0, mlmeLogged = 0, mlmeChannel = 0;
         UInt16 mlmeReason = 0;
+        UInt16 mlmeSequence = 0;
+        UInt32 mlmeSnr = 0xffffffffu;
+        UInt32 mlmeOperatingChannel = 0, mlmeScanGeneration = 0;
+        UInt32 mlmeIgnoredOffChannel = 0, mlmeDuplicates = 0;
+        UInt64 mlmeObservedMs = 0;
+        UInt8 mlmeRetry = 0, mlmeDuringScan = 0;
+        bool mlmeSequenceValid = false;
+        UInt8 mlmeBssid[6] {};
+        UInt32 statsTimeouts = 0, statsAbandoned = 0, statsTimeoutCredits = 0;
+        UInt8 statsTimeoutStep = 0;
+        bool statsTimeoutWmiOwned = false;
         UInt8 mlmeSubtype = 0;
         UInt32 commands = 0, lastCommand = 0, lastCommandStage = 0, lastCommandSecurity = 0;
         UInt32 lastCommandDisconnect = 0, lastCommandAP = 0, lastCommandRadio = 0;
@@ -279,6 +307,12 @@ struct ConnectionState {
     bool cancelRequested = false, rekeySkipGroup = false, vdevStarted = false, vdevUp = false, eapolPause = false;
     UInt8 rekeyKind = 0;
     UInt32 securityGeneration = 0, rxKeyEpoch = 0, beaconSerial = 0;
+    // Host-side INSTALL_KEY transaction state. SEC_IND has no matching token;
+    // this binds an indication to an outstanding local phase, but cannot
+    // distinguish a delayed same-peer/same-cipher indication from firmware.
+    UInt32 securityCommandSerial = 0;
+    UInt8 securityCommandPhase = 0;
+    bool securityCommandInFlight = false;
     int32_t signalDbm = INT32_MIN;
     UInt8 installedPair[16] {}, installedGroups[4][32] {};
     bool pairInstalled = false, groupInstalled[4] {};
@@ -291,6 +325,21 @@ struct ConnectionState {
         bool mapped = false, retired = false, ack = false;
         const char *action = "none";
     } securityInd {};
+    // Host-observed INSTALL_KEY / CE3 / SEC_IND timing. These values contain
+    // protocol metadata only; never record key bytes, PN, MIC, or EAPOL data.
+    struct SecurityCommandDiagnostics {
+        UInt32 attempts = 0, submitted = 0, ce3Completed = 0;
+        UInt32 indications = 0, acceptedIndications = 0, ignoredIndications = 0;
+        UInt32 duplicateIndications = 0, serial = 0;
+        UInt16 peer = 0xffff;
+        UInt8 phase = 0;
+        UInt32 cipher = 0, securityGeneration = 0, rxKeyEpoch = 0, peerIdentityGeneration = 0;
+        UInt64 lastAttemptNS = 0, lastSubmitNS = 0, lastCE3CompleteNS = 0;
+        UInt64 lastSECIndicationNS = 0, lastAcceptedSECIndicationNS = 0, lastPhase4EchoNS = 0;
+        UInt64 submitToCE3NS = 0, submitToSECIndNS = 0, ce3ToSECIndNS = 0, phase4EchoLatencyNS = 0;
+        bool lastCE3BeforeSECIndication = false;
+        const char *lastResult = "none";
+    } securityCommandDiagnostics {};
     UInt8 temporalKey[16] {}, groupKey[32] {}, groupIndex = 0, groupCipher = 0, groupRSC[6] {};
     UInt16 pairSeq[17] {}, groupSeq[17] {};
     UInt8 pairAmsduCount[17] {}, groupAmsduCount[17] {};
@@ -300,6 +349,13 @@ struct ConnectionState {
     UInt8 eapolFrames[4][512] {};
     UInt32 eapolRead = 0, eapolWrite = 0, eapolCount = 0;
     bool lastTxEAPOL = false, eapolTxFailed = false;
+    // EAPOL-Key 元数据。RX 侧只记录最近交付给受信任 Supplicant 的 M3 候选；
+    // 只有 InstallKeys/RekeyPair（即 Supplicant 完成 MIC 验证后）才能提交为可信 M3。
+    // 未认证帧绝不能推进可信 Replay Counter 或参与端口授权。
+    UInt64 eapolDeliveredM3Replay = 0, eapolM3Replay = 0, eapolTxReplay = 0;
+    UInt16 eapolTxKeyInfo = 0;
+    bool eapolDeliveredM3 = false, eapolM3Verified = false;
+    UInt32 eapolTypeDrops = 0;
     RegulatoryPolicy regulatory {};
     WMIBSS ap {};
     UInt8 local[6] {}, ssid[32] {}, bssid[6] {}, ssidLength = 0;
@@ -307,6 +363,11 @@ struct ConnectionState {
     UInt32 operatingChannel = 0;
     UInt32 peerIDs[64] {};
     UInt32 peerCount = 0;
+    // Aggregate diagnostic epoch; RX validity uses the per-peer epochs below.
+    UInt32 peerIdentityGeneration = 0;
+    // Identity epochs are scoped to firmware peer IDs. A transition for one
+    // peer must not invalidate queued RX metadata belonging to another peer.
+    UInt32 peerIdentityGenerations[2048] {};
     // A key-disable response can follow PEER_UNMAP on CE1. Keep the identities
     // belonging to this AP until teardown's STOP/ECHO barrier completes.
     UInt32 retiredPeerIDs[64] {};
@@ -319,6 +380,12 @@ struct ConnectionState {
     bool wmiOwned = false, txOwned = false, txComplete = false, txManagement = false;
     UInt32 wmiNext = 0, txNext = 0, txStatus = 0, associationStatus = 0;
     UInt64 sinceMs = 0, txSinceMs = 0, lastBeaconMs = 0;
+    // 抑制窗口（扫描/CSA/rekey/EAPOL 暂停）的起点与最长时限：窗口内不计丢
+    // 信标，但超过时限仍要判定链路失效。扫描最长约 19 s，留到 30 s。
+    UInt64 suppressSinceMs = 0;
+    static constexpr UInt64 kSuppressLimitMs = 30000;
+    // 阶段命令真正提交的时刻（R27）：未提交时用更长的等待上界。
+    UInt64 stageSubmitMs = 0;
     UInt32 txPackets = 0, txErrors = 0, rxPackets = 0, rxDropped = 0;
     UInt32 rxAmsduSubframes = 0, rxChainedBuffers = 0, rxChainDrops = 0;
     enum RxDrop : UInt32 { Status,
@@ -380,6 +447,8 @@ inline void wipeConnectionSecrets(ConnectionState &s)
     // Terminal association cleanup only; keep anti-reinstall caches during a live rekey.
     s.portAuthorized = false;
     s.authorizeRequested = s.securityAck = false;
+    s.securityCommandInFlight = false;
+    s.securityCommandPhase = 0;
     AthSecurity::wipe(s.temporalKey, sizeof(s.temporalKey));
     AthSecurity::wipe(s.groupKey, sizeof(s.groupKey));
     AthSecurity::wipe(s.installedPair, sizeof(s.installedPair));
@@ -391,10 +460,94 @@ inline void wipeConnectionSecrets(ConnectionState &s)
     for (auto &installed : s.groupInstalled)
         installed = false;
     s.eapolRead = s.eapolWrite = s.eapolCount = 0;
+    // 下一次关联必须重新建立 EAPOL-Key 重放基准，不能沿用上一条链路的计数。
+    s.eapolDeliveredM3Replay = s.eapolM3Replay = s.eapolTxReplay = 0;
+    s.eapolTxKeyInfo = 0;
+    s.eapolDeliveredM3 = s.eapolM3Verified = false;
+    s.txTransientRetries = 0;
     s.rekeyKind = 0;
     s.securityPhase = 0;
     ++s.securityGeneration;
     ++s.rxKeyEpoch;
+}
+// EAPOL-Key 头部的固定偏移（已被 802.11 头剥离的以太网视图）：
+// 14 EAPOL 版本、15 EAPOL 类型、16..17 802.1X 长度、18 描述符类型、
+// 19..20 Key Information、23..30 重放计数。只接受 RSN 描述符版本 2；
+// 返回 false 表示这帧不是可处理的 EAPOL-Key，调用方必须丢弃。
+inline bool eapolKeyHeader(const UInt8 *f, UInt32 bytes, UInt16 &keyInfo, UInt64 &replay)
+{
+    if (!f || bytes < 31 || f[12] != 0x88 || f[13] != 0x8e)
+        return false;
+    if (f[14] != 1 && f[14] != 2)
+        return false;
+    if (f[15] != 3 || f[18] != 2)
+        return false;
+    // 802.1X 长度字段（大端）不能超过帧长：截断的帧一律拒绝，尾部填充
+    // 允许存在（部分固件会把 802.11 填充带进上报长度）。
+    if (UInt32(AthSecurity::be16(f + 16)) + 18u > bytes)
+        return false;
+    keyInfo = AthSecurity::be16(f + 19); // Key Information 与重放计数都是大端。
+    if ((keyInfo & 7u) != 2)
+        return false;
+    replay = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        replay = (replay << 8) | f[23 + i];
+    return true;
+}
+// 这些错误都在 CE 描述符发布之前判出，设备没有取得缓冲区所有权，因此可以
+// 安全重试。CE 寄存器快照不一致通常是对端可见性滞后一拍，不应据此拆链路。
+inline bool sameText(const char *a, const char *b)
+{
+    if (!a || !b)
+        return false;
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+inline bool dataTxErrorRetryable(const char *reason)
+{
+    return sameText(reason, "data-tx-ce-state") || sameText(reason, "data-tx-ce-not-idle") || sameText(reason, "data-tx-ce-producer") || sameText(reason, "data-tx-ring-sync") || sameText(reason, "data-tx-buffer-sync") || sameText(reason, "data-tx-ring-publish") || sameText(reason, "data-tx-doorbell-retryable");
+}
+// 这些返回点只观察到 CE 快照/读索引暂时不匹配，没有把缓冲区交给硬件。
+// 逐拍重试由 serviceRuntime/wmiTimerFired 负责；异常持续超过
+// kRuntimeStateRetryMs 仍会走原有 endWMIRuntime 复位路径。
+inline bool runtimeStateErrorRetryable(const char *reason)
+{
+    return sameText(reason, "connection-ce-not-idle") ||
+           sameText(reason, "connection-wmi-state") ||
+           sameText(reason, "packet-ce-state") ||
+           sameText(reason, "cancel-ce-state") ||
+           sameText(reason, "security-ce-state") ||
+           sameText(reason, "ap-maintenance-ce-state") ||
+           sameText(reason, "stats-maintenance-ce-state") ||
+           sameText(reason, "radio-maintenance-ce-state") ||
+           sameText(reason, "channel-switch-ce-state") ||
+           sameText(reason, "disconnect-ce-state") ||
+           sameText(reason, "wmi-echo-ce3-state") ||
+           sameText(reason, "wmi-echo-tx-index") ||
+           sameText(reason, "vdev-create-ce3-state") ||
+           sameText(reason, "vdev-create-tx-index") ||
+           sameText(reason, "radio-ce3-state") ||
+           sameText(reason, "radio-tx-index") ||
+           sameText(reason, "scan-channels-ce3-state") ||
+           sameText(reason, "scan-channels-tx-index") ||
+           sameText(reason, "scan-ce3-state") ||
+           sameText(reason, "scan-tx-index") ||
+           sameText(reason, "scan-stop-ce3-state") ||
+           sameText(reason, "scan-stop-index") ||
+           sameText(reason, "rx-setup-ce-state") ||
+           sameText(reason, "rx-setup-credit-outstanding");
+}
+// 关联级错误：本机状态机无法构造出下一条命令（参数/阶段不自洽）。这类错误
+// 只说明本次关联失败，不代表固件或运行时损坏；拆掉整个 WMI/HTT 运行时意味
+// 着重载固件、重建环与中断，代价远大于让 App 重新发起一次连接。
+// 注意：WMI 引导链（wmi-echo/vdev-create/rx-setup/radio）的构建失败不在此列，
+// 那些说明运行时无法继续推进，必须拆除。
+inline bool associationLevelError(const char *reason)
+{
+    return sameText(reason, "connection-command-build") || sameText(reason, "management-build") || sameText(reason, "ap-probe-build") || sameText(reason, "ap-maintenance-build") || sameText(reason, "security-command-build") || sameText(reason, "disconnect-command-build") || sameText(reason, "channel-switch-build") || sameText(reason, "stats-maintenance-build") || sameText(reason, "radio-maintenance-build") || sameText(reason, "scan-build") || sameText(reason, "scan-stop-build") || sameText(reason, "scan-channels-build");
 }
 inline int dataTxSlotForID(const ConnectionState &s, UInt16 id)
 {
@@ -489,11 +642,6 @@ inline void resetDisconnected(ConnectionState &s)
     for (unsigned i = 0; i < 6; ++i)
         s.local[i] = mac[i];
 }
-inline bool supportedLegacyRate(UInt8 value, bool five)
-{
-    const UInt8 r = value & 127;
-    return (!five && (r == 2 || r == 4 || r == 11 || r == 22)) || r == 12 || r == 18 || r == 24 || r == 36 || r == 48 || r == 72 || r == 96 || r == 108;
-}
 // QCA6174 local capabilities. Firmware performs PHY/CCMP processing; host
 // supports up to 2SS/80MHz and advertises neither STBC nor beamforming.
 #ifndef ATH10K_HT_VHT
@@ -505,27 +653,22 @@ inline bool supportedLegacyRate(UInt8 value, bool five)
 #ifndef ATH10K_MAX_NSS
 #define ATH10K_MAX_NSS 2
 #endif
+// Some APs advertise a two-stream Basic VHT MCS set but still accept a
+// one-stream VHT association; Linux/mac80211 similarly relaxes this check.
+// Set ATH10K_VHT_RELAX_BASIC_STREAMS=0 for strict 802.11 membership behavior.
+#ifndef ATH10K_VHT_RELAX_BASIC_STREAMS
+#define ATH10K_VHT_RELAX_BASIC_STREAMS 1
+#endif
 static_assert(ATH10K_MAX_WIDTH == 20 || ATH10K_MAX_WIDTH == 40 || ATH10K_MAX_WIDTH == 80, "width must be 20, 40 or 80");
 static_assert(ATH10K_MAX_NSS >= 1 && ATH10K_MAX_NSS <= 2, "QCA6174 supports at most 2SS");
 inline bool homeChannelAllowed(UInt32 c) { return channelCanConnect(c); }
 inline UInt32 vhtBasicRequiredNSS(UInt16 basic)
 {
-    if (!basic)
-        return 1; // Legacy zero-map compatibility baseline.
-    UInt32 required = 0;
-    for (UInt32 n = 0; n < 8; ++n)
-        if (((basic >> (2 * n)) & 3) != 3)
-            required = n + 1;
-    return required;
+    return Ath10kWireless::VHTMCSMapPolicy::requiredNSS(basic);
 }
 inline UInt16 intersectVHTMap(UInt16 a, UInt16 b)
 {
-    UInt16 result = 0;
-    for (UInt32 n = 0; n < 8; ++n) {
-        UInt16 x = (a >> (2 * n)) & 3, y = (b >> (2 * n)) & 3;
-        result = static_cast<UInt16>(result | ((x == 3 || y == 3 ? 3 : (x < y ? x : y)) << (2 * n)));
-    }
-    return result;
+    return static_cast<UInt16>(Ath10kWireless::VHTMCSMapPolicy::intersect(a, b));
 }
 // Interpret both revised (width=1, second center) and original 160/80+80
 // encodings. Return the primary 80 segment; our station never advertises 160.
@@ -557,95 +700,106 @@ inline bool vhtPrimary80(UInt32 primary, UInt8 width, UInt8 first, UInt8 second,
     center = static_cast<UInt8>(c);
     return true;
 }
-template <class State>
-inline void negotiateHighThroughput(State &s)
+// Hardware adapter projection: keep WMIBSS and its cache ownership out of
+// the PHY negotiation routine. The snapshot is bounded and contains no IE
+// pointers, so negotiation cannot outlive or mutate the source cache record.
+inline Ath10kWireless::BSSPHYSnapshot projectBSSPHY(const WMIBSS &entry)
 {
-    s.htEnabled = s.vhtEnabled = false;
-    s.htRateCount = 0;
-    s.vhtMap = 0xffff;
-    s.vhtRxMap = s.vhtTxMap = 0xffff;
-    s.nss = 1;
-    s.width = 20;
-    s.centerChannel = static_cast<UInt8>(s.operatingChannel);
-    s.localHT = s.peerHT = 0;
-    s.localVHT = s.peerVHT = 0;
-    s.shortGI = false;
-    s.phyReason = "ht-vht-disabled";
+    Ath10kWireless::BSSPHYSnapshot snapshot {};
+    snapshot.htPresent = entry.htPresent;
+    snapshot.htOperation = entry.htOperation;
+    snapshot.vhtPresent = entry.vhtPresent;
+    snapshot.vhtOperation = entry.vhtOperation;
+    snapshot.wmmPresent = entry.wmmPresent;
+    for (UInt32 i = 0; i < sizeof(snapshot.ht); ++i)
+        snapshot.ht[i] = entry.ht[i];
+    for (UInt32 i = 0; i < sizeof(snapshot.htOp); ++i)
+        snapshot.htOp[i] = entry.htOp[i];
+    for (UInt32 i = 0; i < sizeof(snapshot.vht); ++i)
+        snapshot.vht[i] = entry.vht[i];
+    for (UInt32 i = 0; i < sizeof(snapshot.vhtOp); ++i)
+        snapshot.vhtOp[i] = entry.vhtOp[i];
+    return snapshot;
+}
+
+template <class State>
+inline Ath10kWireless::BSSPHYNegotiationResult negotiateHighThroughput(
+    const State &s, const Ath10kWireless::BSSPHYSnapshot &a)
+{
+    Ath10kWireless::BSSPHYNegotiationResult result {};
+    result.htRateCount = 0;
+    result.vhtMap = 0xffff;
+    result.vhtRxMap = result.vhtTxMap = 0xffff;
+    result.nss = 1;
+    result.width = 20;
+    result.centerChannel = static_cast<UInt8>(s.operatingChannel);
+    result.localHT = result.peerHT = 0;
+    result.localVHT = result.peerVHT = 0;
+    result.shortGI = false;
+    result.phyReason = "ht-vht-disabled";
     if (!ATH10K_HT_VHT || !(s.firmwareHT & 1))
-        return;
-    const auto &a = s.ap;
-    s.phyReason = "missing-ht-capability-or-operation";
+        return result;
+    result.phyReason = "missing-ht-capability-or-operation";
     if (!a.htPresent || !a.htOperation)
-        return;
-    s.phyReason = "missing-wmm";
+        return result;
+    result.phyReason = "missing-wmm";
     if (!a.wmmPresent)
-        return;
+        return result;
     const UInt16 apHT = htcReadLE16(a.ht);
-    const UInt8 chains = s.rfChains > ATH10K_MAX_NSS ? ATH10K_MAX_NSS : s.rfChains;
     // SMPS is a temporary TX restriction, not the AP's MCS capability ceiling.
     // desiredAPConfig applies it after association, without erasing common maps.
-    UInt8 streams = chains;
-    if (!streams)
-        streams = 1;
-    if ((a.ht[15] & 3) == 3) {
-        const UInt8 txStreams = static_cast<UInt8>(((a.ht[15] >> 2) & 3) + 1);
-        if (txStreams < streams)
-            streams = txStreams;
-    }
-    s.phyReason = "ht-basic-mcs-outside-local-capabilities";
-    for (UInt32 i = 0; i < 16; ++i)
-        if ((i >= streams && a.htOp[6 + i]) || (i < streams && (a.htOp[6 + i] & a.ht[3 + i]) != a.htOp[6 + i]))
-            return;
-    for (UInt32 n = 0; n < streams; ++n)
-        for (UInt32 i = 0; i < 8; ++i)
-            if (a.ht[3 + n] & (1u << i)) {
-                s.htRates[s.htRateCount++] = static_cast<UInt8>(8 * n + i);
-                s.nss = static_cast<UInt8>(n + 1);
-            }
-    s.phyReason = "no-common-ht-mcs";
-    if (!s.htRateCount)
-        return;
-    s.htEnabled = true;
+    const UInt8 streams = static_cast<UInt8>(
+        Ath10kWireless::HTMCSMapPolicy::negotiatedStreams(
+            s.rfChains, ATH10K_MAX_NSS, a.ht[15]));
+    result.phyReason = "ht-basic-mcs-outside-local-capabilities";
+    if (!Ath10kWireless::HTMCSMapPolicy::validateBasic(a.ht + 3, a.htOp + 6, streams))
+        return result;
+    const auto htRates = Ath10kWireless::HTMCSMapPolicy::commonRates(a.ht + 3, streams);
+    result.htRateCount = htRates.count;
+    result.nss = htRates.nss;
+    for (UInt32 i = 0; i < result.htRateCount; ++i)
+        result.htRates[i] = htRates.rates[i];
+    result.phyReason = "no-common-ht-mcs";
+    if (!result.htRateCount)
+        return result;
+    result.htEnabled = true;
     const UInt8 offset = a.htOp[1] & 3;
     const int secondary = static_cast<int>(s.operatingChannel) + (offset == 1 ? 4 : -4);
     if (ATH10K_MAX_WIDTH >= 40 && (apHT & 2) && (a.htOp[1] & 4) && (offset == 1 || offset == 3) && secondary > 0 && channelDefinitionAllowed(s.operatingChannel, static_cast<UInt32>((static_cast<int>(s.operatingChannel) + secondary) / 2), 40, s.regulatory.stationDFS)) {
-        s.width = 40;
-        s.centerChannel = static_cast<UInt8>((static_cast<int>(s.operatingChannel) + secondary) / 2);
+        result.width = 40;
+        result.centerChannel = static_cast<UInt8>((static_cast<int>(s.operatingChannel) + secondary) / 2);
     }
     // Disabled SMPS is essential: zero CapInfo incorrectly advertises static SMPS.
-    s.localHT = 12 | (ATH10K_MAX_WIDTH >= 40 ? 2 : 0);
-    if (s.firmwareHT & 2)
-        s.localHT |= 0x20;
-    if (ATH10K_MAX_WIDTH >= 40 && (s.firmwareHT & 0x800))
-        s.localHT |= 0x40;
+    result.localHT = static_cast<UInt16>(Ath10kWireless::HTCapabilityPolicy::localCapabilities(
+        s.firmwareHT, ATH10K_MAX_WIDTH));
     // SGI is used only when both sides support the selected width.
-    s.shortGI = (apHT & s.localHT & (s.width >= 40 ? 0x40 : 0x20)) != 0;
-    s.peerHT = static_cast<UInt16>(apHT & ~(0x0100u | 0x0300u | 1u));
-    s.phyReason = "ht-common-capabilities";
+    result.shortGI = Ath10kWireless::HTCapabilityPolicy::shortGI(apHT, result.localHT, result.width);
+    result.peerHT = static_cast<UInt16>(Ath10kWireless::HTCapabilityPolicy::peerCapabilities(apHT));
+    result.phyReason = "ht-common-capabilities";
     if (s.operatingChannel <= 14)
-        return;
-    s.phyReason = "ap-missing-vht-capability";
+        return result;
+    result.phyReason = "ap-missing-vht-capability";
     if (!a.vhtPresent)
-        return;
-    s.phyReason = "ap-missing-vht-operation";
+        return result;
+    result.phyReason = "ap-missing-vht-operation";
     if (!a.vhtOperation)
-        return;
+        return result;
     UInt8 primary80 = 0;
-    s.phyReason = "ap-invalid-vht-operation";
+    result.phyReason = "ap-invalid-vht-operation";
     if (!vhtPrimary80(s.operatingChannel, a.vhtOp[0], a.vhtOp[1], a.vhtOp[2], primary80))
-        return;
+        return result;
     const UInt16 rx = htcReadLE16(a.vht + 4), tx = htcReadLE16(a.vht + 8), basic = htcReadLE16(a.vhtOp + 3);
     const UInt8 rxNss0 = rx & 3, txNss0 = tx & 3;
-    s.phyReason = "no-common-vht-stream";
+    result.phyReason = "no-common-vht-stream";
     if (rxNss0 == 3 || txNss0 == 3)
-        return;
+        return result;
     // VHT MCS maps use two bits per spatial stream: 0=MCS 0..7,
     // 1=MCS 0..8, 2=MCS 0..9 and 3=not supported.  Some RM.4.4.1
     // beacons (including the QCA6174 AP seen in the 0.0.66 log) encode the
     // Basic MCS Map as zero even though the AP only has one usable stream.
     // Treat that legacy zero as a one-stream baseline, while still rejecting
     // an explicit basic requirement for a stream the AP advertises as absent.
-    UInt8 vhtWidth = s.width, vhtCenter = s.centerChannel;
+    UInt8 vhtWidth = result.width, vhtCenter = result.centerChannel;
     if (ATH10K_MAX_WIDTH >= 80 && (apHT & 2) && a.vhtOp[0] >= 1 && a.vhtOp[0] <= 3) {
         // 160/80+80 AP operation also contains the primary 80MHz segment.
         // Only explicitly allowed contiguous four-channel segments are used.
@@ -664,58 +818,71 @@ inline void negotiateHighThroughput(State &s)
             vhtCenter = static_cast<UInt8>(c);
         }
     }
-    UInt16 localMap = 0xffff;
-    for (UInt32 n = 0; n < streams; ++n) {
-        // VHT20 MCS9 is invalid at 1/2SS; 40/80MHz support MCS0..9.
-        // Capability covers future allowed widths; applied VHT20 rates are capped separately.
-        const UInt16 mcs = ATH10K_MAX_WIDTH == 20 ? 1 : 2;
-        localMap = static_cast<UInt16>((localMap & ~(3u << (2 * n))) | (static_cast<UInt32>(mcs) << (2 * n)));
-    }
-    s.vhtRxMap = intersectVHTMap(localMap, tx);
-    s.vhtTxMap = intersectVHTMap(localMap, rx);
-    const UInt16 commonMap = intersectVHTMap(s.vhtRxMap, s.vhtTxMap);
-    s.phyReason = "vht-basic-mcs-not-supported";
-    if (basic) {
-        for (UInt32 n = 0; n < 8; ++n) {
-            const UInt8 required = (basic >> (2 * n)) & 3;
-            if (required == 3)
-                continue;
-            const UInt8 apRx = (rx >> (2 * n)) & 3, apTx = (tx >> (2 * n)) & 3;
-            if (n >= streams) {
-                s.phyReason = "vht-basic-requires-more-streams";
-                return;
+    // VHT20 MCS9 is invalid at 1/2SS; 40/80MHz support MCS0..9.
+    // Capability covers future allowed widths; applied VHT20 rates are capped separately.
+    const UInt16 localMap = static_cast<UInt16>(Ath10kWireless::VHTMCSMapPolicy::localMap(
+        streams, ATH10K_MAX_WIDTH == 20 ? 1u : 2u));
+    result.vhtRxMap = intersectVHTMap(localMap, tx);
+    result.vhtTxMap = intersectVHTMap(localMap, rx);
+    const UInt16 commonMap = intersectVHTMap(result.vhtRxMap, result.vhtTxMap);
+    result.phyReason = "vht-basic-mcs-not-supported";
+    const auto basicResult = Ath10kWireless::VHTMCSMapPolicy::validateBasic(
+        basic, rx, tx, commonMap, streams);
+    bool relaxedBasicStreams = false;
+    if (basicResult != Ath10kWireless::VHTMCSMapPolicy::BasicResult::Supported) {
+        using BasicResult = Ath10kWireless::VHTMCSMapPolicy::BasicResult;
+#if ATH10K_VHT_RELAX_BASIC_STREAMS
+        relaxedBasicStreams = basicResult == BasicResult::RequiresMoreStreams;
+        if (!relaxedBasicStreams)
+#endif
+        {
+            switch (basicResult) {
+                case BasicResult::RequiresMoreStreams: result.phyReason = "vht-basic-requires-more-streams"; break;
+                case BasicResult::InvalidAPMap: result.phyReason = "vht-basic-ap-map-invalid"; break;
+                case BasicResult::APInsufficient: result.phyReason = "vht-basic-ap-mcs-insufficient"; break;
+                case BasicResult::LocalInsufficient: result.phyReason = "vht-basic-local-mcs-insufficient"; break;
+                case BasicResult::Supported: break;
             }
-            if (apRx == 3 || apTx == 3) {
-                s.phyReason = "vht-basic-ap-map-invalid";
-                return;
-            }
-            const UInt8 available = apRx < apTx ? apRx : apTx;
-            const UInt8 local = (commonMap >> (2 * n)) & 3;
-            if (required > available) {
-                s.phyReason = "vht-basic-ap-mcs-insufficient";
-                return;
-            }
-            if (local == 3 || required > local) {
-                s.phyReason = "vht-basic-local-mcs-insufficient";
-                return;
-            }
+            return result;
         }
     }
-    s.width = vhtWidth;
-    s.centerChannel = vhtCenter;
-    s.vhtMap = commonMap;
-    s.vhtEnabled = true;
-    s.nss = 1;
-    for (UInt32 n = 0; n < streams; ++n)
-        if (((commonMap >> (2 * n)) & 3) != 3)
-            s.nss = static_cast<UInt8>(n + 1);
+    result.width = vhtWidth;
+    result.centerChannel = vhtCenter;
+    result.vhtMap = commonMap;
+    result.vhtEnabled = true;
+    result.nss = static_cast<UInt8>(
+        Ath10kWireless::VHTMCSMapPolicy::negotiatedNSS(commonMap, streams));
     // Bound RX MPDU to 3895 and A-MPDU to 64KiB. No beamforming/STBC claims.
-    s.localVHT = (3u << 23) | (s.firmwareVHT & (1u << 5));
-    s.peerVHT = connLE32(a.vht) & ~((1u << 4) | (1u << 7) | (7u << 8) | (0xfffu << 11));
-    if (s.width == 80)
-        s.shortGI = (s.localVHT & connLE32(a.vht) & (1u << 5)) != 0;
-    s.phyReason = "vht-common-capabilities";
+    result.localVHT = (3u << 23) | (s.firmwareVHT & (1u << 5));
+    result.peerVHT = connLE32(a.vht) & ~((1u << 4) | (1u << 7) | (7u << 8) | (0xfffu << 11));
+    if (result.width == 80)
+        result.shortGI = Ath10kWireless::PHYCapabilityPolicy::shortGIVHT(result.localVHT, connLE32(a.vht));
+    result.phyReason = relaxedBasicStreams ? "vht-basic-streams-relaxed" : "vht-common-capabilities";
+    return result;
 }
+template <class State>
+inline void applyPHYNegotiationResult(
+    State &s, const Ath10kWireless::BSSPHYNegotiationResult &r)
+{
+    s.htEnabled = r.htEnabled;
+    s.vhtEnabled = r.vhtEnabled;
+    s.htRateCount = r.htRateCount;
+    s.vhtMap = r.vhtMap;
+    s.vhtRxMap = r.vhtRxMap;
+    s.vhtTxMap = r.vhtTxMap;
+    s.nss = r.nss;
+    s.width = r.width;
+    s.centerChannel = r.centerChannel;
+    s.localHT = r.localHT;
+    s.peerHT = r.peerHT;
+    s.localVHT = r.localVHT;
+    s.peerVHT = r.peerVHT;
+    s.shortGI = r.shortGI;
+    s.phyReason = r.phyReason;
+    for (UInt32 i = 0; i < sizeof(s.htRates); ++i)
+        s.htRates[i] = r.htRates[i];
+}
+
 inline UInt32 peerPhyMode(const ConnectionState &s, UInt8 width) { return s.vhtEnabled ? (width == 80 ? 10 : (width == 40 ? 9 : 8)) : (s.htEnabled ? (s.operatingChannel > 14 ? (width == 40 ? 6 : 4) : (width == 40 ? 7 : 5)) : (s.operatingChannel > 14 ? 0 : 1)); }
 inline UInt32 connectionPhyMode(const ConnectionState &s) { return peerPhyMode(s, s.width); }
 inline UInt8 peerBandwidth(const ConnectionState &s)
@@ -729,10 +896,10 @@ template <class State>
 inline void rememberNegotiatedRates(State &s)
 {
     s.negotiatedNSS = s.nss;
-    s.negotiatedWidth = 20;
+    s.negotiatedWidth = static_cast<UInt8>(Ath10kWireless::PHYCapabilityPolicy::negotiatedWidth(
+        s.htEnabled, (s.localHT & s.peerHT & 2) != 0,
+        s.vhtEnabled, ATH10K_MAX_WIDTH));
     s.negotiatedHTMask = 0;
-    if (s.htEnabled && (s.localHT & htcReadLE16(s.ap.ht) & 2))
-        s.negotiatedWidth = s.vhtEnabled && ATH10K_MAX_WIDTH >= 80 ? 80 : 40;
     for (UInt32 i = 0; i < s.htRateCount; ++i)
         if (s.htRates[i] < 16)
             s.negotiatedHTMask |= UInt16(1u << s.htRates[i]);
@@ -769,7 +936,9 @@ inline PeerRateSet peerRateSet(const ConnectionState &s, UInt8 nss, UInt8 width)
         r.rx = intersectVHTMap(local, s.ratesRemembered ? s.negotiatedVHTRx : s.vhtRxMap);
         r.tx = intersectVHTMap(local, s.ratesRemembered ? s.negotiatedVHTTx : s.vhtTxMap);
     }
-    r.shortGI = s.vhtEnabled && width == 80 ? (s.localVHT & s.peerVHT & (1u << 5)) != 0 : (s.localHT & s.peerHT & (width >= 40 ? 0x40 : 0x20)) != 0;
+    r.shortGI = s.vhtEnabled && width == 80
+        ? Ath10kWireless::PHYCapabilityPolicy::shortGIVHT(s.localVHT, s.peerVHT)
+        : Ath10kWireless::PHYCapabilityPolicy::shortGIHT(s.localHT, s.peerHT, width);
     return r;
 }
 inline void applyPeerRates(ConnectionState &s, UInt8 nss, UInt8 width)
@@ -800,12 +969,8 @@ inline UInt8 stationPowerLimitFor(const State &s, UInt32 primary, UInt32 center,
         if (ap >= 0 && (apMaximum < 0 || ap < apMaximum))
             apMaximum = ap;
     }
-    const UInt32 reduction = 2u * s.powerConstraintDb;
-    const UInt32 base = apMaximum >= 0 ? UInt32(apMaximum) : maximum;
-    UInt8 constrained = static_cast<UInt8>(base > reduction ? base - reduction : 0);
-    if (constrained > maximum)
-        constrained = maximum;
-    return constrained < s.regulatory.ceilingHalfDbm ? constrained : s.regulatory.ceilingHalfDbm;
+    return Ath10kWireless::BSSPowerPolicy::limit(
+        maximum, apMaximum, s.powerConstraintDb, s.regulatory.ceilingHalfDbm);
 }
 template <class State>
 inline UInt8 stationPowerLimit(const State &s)
@@ -820,14 +985,31 @@ inline UInt8 stationOperationalPowerLimit(const ConnectionState &s)
 inline bool stationWatchdog(ConnectionState &s, UInt64 nowMs, bool scanActive)
 {
     if (s.stage != LinkStage::Connected || !s.portAuthorized || s.csa.phase != ChannelSwitchPhase::Idle || scanActive || s.rekeyKind || s.eapolPause) {
-        s.lastBeaconMs = nowMs;
+        // 窗口内不计丢信标，但基准只在窗口开始时固定一次：扫描最长约 19 s，
+        // 这里给到 30 s 仍能发现"AP 已经消失"，而不是把基准一直往后推、
+        // 永远检测不到断链。
+        if (!s.suppressSinceMs)
+            s.suppressSinceMs = nowMs ? nowMs : 1;
+        if (!s.lastBeaconMs)
+            s.lastBeaconMs = nowMs;
         if (s.beaconWarning)
             s.beaconWarningSinceMs = nowMs;
         if (s.probe.active)
             s.txWakePending = true;
         s.probe = {};
+        if (nowMs >= s.suppressSinceMs && nowMs - s.suppressSinceMs >= ConnectionState::kSuppressLimitMs) {
+            ++s.beaconMisses;
+            ATH10K_LOG_WARN("conn", "suppress-timeout elapsed-ms=%llu channel=%u stage=%u scan=%u rekey=%u eapol=%u",
+                            static_cast<unsigned long long>(nowMs - s.suppressSinceMs), s.operatingChannel,
+                            static_cast<UInt32>(s.stage), scanActive, s.rekeyKind, s.eapolPause);
+            s.suppressSinceMs = 0;
+            s.probe.active = true;
+            s.probe.deadlineMs = nowMs;
+            return true;
+        }
         return false;
     }
+    s.suppressSinceMs = 0;
     if (s.radio.blocked) {
         if (!s.probe.active)
             s.lastBeaconMs = nowMs;
@@ -1027,72 +1209,115 @@ inline void commitBSSSelection(ConnectionState &s, const BSSSelection &c)
     for (unsigned i = 0; i < 16; ++i)
         s.htRates[i] = c.htRates[i];
 }
-inline const char *validateBSSSelection(BSSSelection &s, const WMIBSSCache &cache)
+inline Ath10kWireless::BSSSelectionResult validateBSSSelection(BSSSelection &s, const WMIBSSCache &cache)
 {
-    for (UInt32 i = 0; i < cache.count; ++i) {
-        const auto &ap = cache.entries[i];
-        if (!sameMAC(ap.bssid, s.bssid) || (!(s.hiddenSSID && ap.hidden) && ap.ssidLength != s.ssidLength))
-            continue;
-        bool equal = true;
-        for (UInt32 j = 0; j < s.ssidLength; ++j)
-            if (ap.ssid[j] != s.ssid[j])
-                equal = false;
-        if (!equal && !(s.hiddenSSID && ap.hidden))
-            continue;
+    const Ath10kWireless::BSSCandidateQuery query {
+        s.bssid, s.ssid, s.ssidLength, s.hiddenSSID
+    };
+    const unsigned candidateIndex = Ath10kWireless::BSSSelectionEngine::findCandidateIndex(
+        query, cache.entries, cache.count, [](const WMIBSS &entry) {
+            Ath10kWireless::BSSCandidateSnapshot snapshot {};
+            for (unsigned i = 0; i < 6; ++i)
+                snapshot.bssid[i] = entry.bssid[i];
+            for (unsigned i = 0; i < 32; ++i)
+                snapshot.ssid[i] = entry.ssid[i];
+            snapshot.ssidLength = entry.ssidLength;
+            snapshot.hidden = entry.hidden;
+            return snapshot;
+        });
+    if (candidateIndex == Ath10kWireless::BSSSelectionEngine::NotFound)
+        return Ath10kWireless::BSSSelectionResult::failure(
+            Ath10kWireless::BSSSelectionResult::Error::ConfiguredBSSNotFound,
+            "configured-bss-not-found");
+    const auto &ap = cache.entries[candidateIndex];
+    const Ath10kWireless::BSSBasicSnapshot basic {
+        ap.capabilities, ap.beaconInterval, ap.advertisedChannel,
+        ap.rxChannel, ap.rateCount, ap.ratesValid
+    };
         if (s.secure) {
-            if (!ap.privacy || !AthSecurity::supportsWPA2(ap.rsn, ap.rsnLength))
-                return "wpa2-psk-ccmp-pairwise-required";
+            const auto parsedRSN = AthSecurity::inspectWPA2(ap.rsn, ap.rsnLength);
+            const Ath10kWireless::BSSSecuritySnapshot security {
+                parsedRSN.valid, parsedRSN.ccmpPairwise, parsedRSN.pskAKM,
+                parsedRSN.managementFrameProtectionRequired, parsedRSN.peerKeyEnabled,
+                parsedRSN.extendedKeyID, parsedRSN.groupCipher
+            };
+            if (!ap.privacy || !Ath10kWireless::RSNCompatibilityPolicy::supportsWPA2PSKCCMP(security))
+                return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::WPA2ProfileRequired, "wpa2-psk-ccmp-pairwise-required");
         } else if (ap.privacy || ap.rsnPresent || ap.wpaPresent)
-            return "protected-network-not-supported";
-        if (!(ap.capabilities & 1) || (ap.capabilities & 2))
-            return "not-infrastructure-bss";
-        if (!ap.beaconInterval || !ap.rateCount || !ap.ratesValid)
-            return "bss-missing-valid-rates";
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::ProtectedNetworkUnsupported, "protected-network-not-supported");
+        const auto basicResult = Ath10kWireless::BSSBasicPolicy::classify(basic);
+        if (basicResult == Ath10kWireless::BSSBasicPolicy::Result::NotInfrastructure)
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::InfrastructureBSSRequired, "not-infrastructure-bss");
+        if (basicResult == Ath10kWireless::BSSBasicPolicy::Result::MissingValidRates)
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::MissingValidRates, "bss-missing-valid-rates");
         // RX metadata describes where a beacon was heard, not necessarily
         // the AP's primary channel. Preserve it and resolve the home channel
         // independently from the DS/HT fields validated by recordWMIBSS.
-        const UInt32 channel = ap.advertisedChannel ? ap.advertisedChannel : ap.rxChannel;
-        if (!wmiScanChannelAllowed(channel) || !wmiScanChannelAllowed(ap.rxChannel))
-            return "bss-channel-unsupported";
-        if ((channel > 14) != (ap.rxChannel > 14))
-            return "bss-channel-band-mismatch";
-        if (channelNeedsDFS(channel) && !s.regulatory.stationDFS)
-            return "dfs-connection-not-supported";
+        const UInt32 channel = basic.advertisedChannel ? basic.advertisedChannel : basic.receiveChannel;
+        const auto channelResult = Ath10kWireless::BSSChannelPolicy::classify(
+            wmiScanChannelAllowed(channel), wmiScanChannelAllowed(basic.receiveChannel),
+            (channel > 14) == (basic.receiveChannel > 14), channelNeedsDFS(channel),
+            s.regulatory.stationDFS);
+        if (channelResult == Ath10kWireless::BSSChannelPolicy::Result::UnsupportedChannel)
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::UnsupportedChannel, "bss-channel-unsupported");
+        if (channelResult == Ath10kWireless::BSSChannelPolicy::Result::BandMismatch)
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::ChannelBandMismatch, "bss-channel-band-mismatch");
+        if (channelResult == Ath10kWireless::BSSChannelPolicy::Result::DFSUnsupported)
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::DFSUnsupported, "dfs-connection-not-supported");
         s.operatingChannel = channel;
         s.ap = ap;
         s.ap.rateCount = 0;
         s.groupCipher = s.secure ? AthSecurity::wpa2GroupCipher(ap.rsn, ap.rsnLength) : 0;
         for (UInt32 j = 0; j < ap.rateCount; ++j) {
-            if (!supportedLegacyRate(ap.rates[j], channel > 14)) {
-                if (ap.rates[j] & 128)
-                    return "unsupported-basic-rate";
+            const auto rateResult = Ath10kWireless::LegacyRatePolicy::classify(ap.rates[j], channel > 14);
+            if (rateResult == Ath10kWireless::LegacyRatePolicy::Result::UnsupportedBasic)
+                return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::UnsupportedBasicRate, "unsupported-basic-rate");
+            if (rateResult == Ath10kWireless::LegacyRatePolicy::Result::UnsupportedOptional)
                 continue;
-            }
             s.ap.rates[s.ap.rateCount++] = ap.rates[j];
         }
         if (!s.ap.rateCount)
-            return "no-common-rate";
-        negotiateHighThroughput(s);
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::NoCommonRate, "no-common-rate");
+        const auto phyResult = negotiateHighThroughput(s, projectBSSPHY(s.ap));
+        applyPHYNegotiationResult(s, phyResult);
         rememberNegotiatedRates(s);
         s.powerConstraintDb = ap.powerConstraintDb;
         const UInt8 limit = stationPowerLimit(s);
         if (!limit)
-            return "invalid-channel-definition";
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::InvalidChannelDefinition, "invalid-channel-definition");
         if (!s.configuredPowerHalfDbm)
-            return "invalid-tx-power";
+            return Ath10kWireless::BSSSelectionResult::failure(
+                    Ath10kWireless::BSSSelectionResult::Error::InvalidTransmitPower, "invalid-tx-power");
         s.txPowerHalfDbm = s.configuredPowerHalfDbm < limit ? s.configuredPowerHalfDbm : limit;
-        return nullptr;
-    }
-    return "configured-bss-not-found";
+    return Ath10kWireless::BSSSelectionResult::success();
 }
-inline const char *selectOpenBSS(ConnectionState &s, const WMIBSSCache &cache)
+inline Ath10kWireless::BSSSelectionResult selectOpenBSSResult(ConnectionState &s, const WMIBSSCache &cache)
 {
     BSSSelection candidate {};
     initBSSSelection(candidate, s);
-    const char *error = validateBSSSelection(candidate, cache);
-    if (!error)
-        commitBSSSelection(s, candidate);
-    return error;
+    return Ath10kWireless::BSSSelectionTransaction::validateAndCommitResult(
+        candidate,
+        [&cache](BSSSelection &staged) {
+            return validateBSSSelection(staged, cache);
+        },
+        [&s](const BSSSelection &staged) {
+            commitBSSSelection(s, staged);
+        });
+}
+// Preserve the legacy string-returning API for existing Ethernet callers.
+inline const char *selectOpenBSS(ConnectionState &s, const WMIBSSCache &cache)
+{
+    return selectOpenBSSResult(s, cache).legacyReason;
 }
 inline void connTLV(UInt8 *p, UInt16 tag, UInt16 bytes)
 {
@@ -1285,15 +1510,20 @@ inline bool sameAPConfig(const APConfig &a, const APConfig &b)
             return false;
     return true;
 }
-inline void recordAPOperatingMode(ConnectionState &s, UInt8 mode)
+inline void recordAPOperatingMode(
+    ConnectionState &s, const Ath10kWireless::AssociationOperatingModePolicy::Result &result)
 {
-    if (!s.vhtEnabled || (mode & 0x88))
+    if (!result.accepted || !result.applicable)
         return;
-    const UInt8 nss = UInt8(((mode >> 4) & 7) + 1);
-    s.peerOperatingNSS = nss < s.negotiatedNSS ? nss : s.negotiatedNSS;
-    s.peerOperatingWidth = (mode & 3) == 0 ? 20 : ((mode & 3) == 1 ? 40 : 80);
+    s.peerOperatingNSS = result.peerNSS;
+    s.peerOperatingWidth = result.peerWidth;
     if (!s.maintenance.valid || !sameAPConfig(desiredAPConfig(s), s.maintenance.applied))
         s.maintenance.blocked = true;
+}
+inline void recordAPOperatingMode(ConnectionState &s, UInt8 mode)
+{
+    recordAPOperatingMode(s, Ath10kWireless::AssociationOperatingModePolicy::evaluate(
+        mode, s.vhtEnabled, s.negotiatedNSS));
 }
 inline UInt32 apMaintenanceCookie(const ConnectionState &s) { return 0xa7840000u | (s.maintenance.generation & 0xffff); }
 inline UInt32 statsCookie(const ConnectionState &s) { return 0xa7850000u | (s.stats.generation & 0xffffu); }
@@ -2173,7 +2403,10 @@ inline UInt32 buildChannelSwitchWMI(UInt8 *f, UInt32 capacity, UInt8 endpoint, C
     htcWriteLE32(f + 8, cmd);
     return n;
 }
-inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 bytes, UInt32 status, UInt32 rxChannel = 0)
+inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 bytes, UInt32 status,
+                                     UInt32 rxChannel = 0, UInt32 mgmtSnr = 0xffffffffu,
+                                     bool scanActive = false, UInt32 scanGeneration = 0,
+                                     UInt64 observedMs = 0)
 {
     if (s.disconnect != DisconnectStage::None || s.stage < LinkStage::Auth || s.stage == LinkStage::Failed || status & 0x39u || bytes < 24)
         return;
@@ -2187,15 +2420,41 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
     if (!sameMAC(f + 4, s.local) && !broadcast)
         return;
     const UInt32 subtype = fc & 0xf0u;
+    const bool onOperatingChannel = !rxChannel || !s.operatingChannel || rxChannel == s.operatingChannel;
     if ((subtype == 0xc0 || subtype == 0xa0) && bytes >= 26) {
-        ++s.diagnostics.mlmeCount;
-        s.diagnostics.mlmeSubtype = static_cast<UInt8>(subtype);
-        s.diagnostics.mlmeReason = htcReadLE16(f + 24);
-        s.diagnostics.mlmeChannel = rxChannel;
+        auto &d = s.diagnostics;
+        const UInt16 seqctl = htcReadLE16(f + 22);
+        const UInt16 sequence = static_cast<UInt16>((seqctl >> 4) & 0xfffu);
+        const UInt16 reason = htcReadLE16(f + 24);
+        const bool duplicate = d.mlmeSequenceValid && sameMAC(d.mlmeBssid, s.bssid) && d.mlmeSequence == sequence &&
+                               d.mlmeSubtype == static_cast<UInt8>(subtype) && d.mlmeReason == reason &&
+                               observedMs >= d.mlmeObservedMs && observedMs - d.mlmeObservedMs <= kMlmeDuplicateWindowMs;
+        d.mlmeSubtype = static_cast<UInt8>(subtype);
+        d.mlmeReason = reason;
+        d.mlmeChannel = rxChannel;
+        d.mlmeSequence = sequence;
+        d.mlmeSnr = mgmtSnr;
+        d.mlmeOperatingChannel = s.operatingChannel;
+        d.mlmeScanGeneration = scanGeneration;
+        d.mlmeObservedMs = observedMs;
+        d.mlmeRetry = (fc & 0x0800u) ? 1 : 0;
+        d.mlmeDuringScan = scanActive ? 1 : 0;
+        if (!onOperatingChannel) {
+            ++d.mlmeIgnoredOffChannel;
+            return;
+        }
+        if (duplicate) {
+            ++d.mlmeDuplicates;
+            return;
+        }
+        ++d.mlmeCount;
+        d.mlmeSequenceValid = true;
+        for (UInt32 i = 0; i < 6; ++i)
+            d.mlmeBssid[i] = s.bssid[i];
         // Reason 15 (4-way handshake timeout) is the AP's wrong-password
         // fingerprint: the handshake MIC failed, so this is not a generic AP
         // kick — the app must open the password panel for the network.
-        connectionFailure(s, s.diagnostics.mlmeReason == 15 ? "handshake-rejected" : "ap-disconnected");
+        connectionFailure(s, reason == 15 ? "handshake-rejected" : "ap-disconnected");
         s.portAuthorized = false;
         s.cancelRequested = true;
         return;
@@ -2214,7 +2473,10 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
             }
         }
     }
-    if (subtype == 0xd0 && bytes >= 26 && f[24] == 0 && f[25] == 4) {
+    // CSA/ECSA Action 帧必须来自当前工作信道：连接态快速扫描会临时离开工作
+    // 信道，期间在被扫信道上伪造一个源地址等于 BSSID 的 Action 帧就能触发
+    // 信道切换流程（重启 vdev、重建 peer、重协商速率）。
+    if (subtype == 0xd0 && bytes >= 26 && f[24] == 0 && f[25] == 4 && onOperatingChannel) {
         channelSwitchIEs(s, f + 26, bytes - 26, true);
         return;
     }
@@ -2234,10 +2496,12 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
         }
     }
     // Extended Channel Switch Announcement action (Public category, action 4).
-    if (subtype == 0xd0 && bytes >= 30 && f[24] == 4 && f[25] == 4) {
-        if (bytes > 280)
-            return;
+    if (subtype == 0xd0 && bytes >= 30 && f[24] == 4 && f[25] == 4 && onOperatingChannel) {
         UInt8 ecsa[256] = { 60, 4, f[26], f[27], f[28], f[29] };
+        // 6 字节合成头 + 剩下 (bytes - 30) 字节 IE 必须落在缓冲内。用 sizeof
+        // 推导上限，改缓冲尺寸时不会静默变成栈溢出。
+        if (bytes > 30 + (sizeof(ecsa) - 6))
+            return;
         for (UInt32 i = 30; i < bytes; ++i)
             ecsa[6 + i - 30] = f[i];
         channelSwitchIEs(s, ecsa, 6 + bytes - 30, true);
@@ -2276,8 +2540,10 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
     }
     if (subtype == 0x10 && s.stage == LinkStage::Assoc && s.submitted && bytes >= 30) {
         s.associationStatus = htcReadLE16(f + 26);
-        UInt16 aid = htcReadLE16(f + 28) & 0x3fff;
-        if (s.associationStatus || aid == 0 || aid > 2007) {
+        const auto admission = Ath10kWireless::AssociationAdmissionPolicy::evaluate(
+            static_cast<UInt16>(s.associationStatus), htcReadLE16(f + 28));
+        const UInt16 aid = admission.aid;
+        if (!admission.accepted()) {
             s.error = "association-rejected";
             s.stage = LinkStage::Failed;
             ATH10K_LOG_ERROR("conn", "assoc-rejected status=%u aid=%u channel=%u",
@@ -2291,6 +2557,7 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
             p += 2 + f[p + 1];
         }
         bool ratesSeen = false, extendedSeen = false, rsnSeen = false, responseEDCA = false, responseWMM = false, responseOM = false;
+        Ath10kWireless::BSSSecuritySnapshot responseSecurity {};
         UInt8 operatingMode = 0;
         UInt8 responseRates[32] {}, responseAC[16] {}, responseCount = 0;
         UInt32 rateCount = 0;
@@ -2304,24 +2571,20 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
                     ratesSeen = true;
                 else
                     extendedSeen = true;
-                for (UInt32 i = 0; i < len; ++i) {
-                    if (!supportedLegacyRate(v[i], s.operatingChannel > 14)) {
-                        if (v[i] & 128) {
-                            s.error = "association-unsupported-basic-rate";
-                            s.stage = LinkStage::Failed;
-                            ATH10K_LOG_ERROR("conn", "assoc-basic-rate-unsupported rate=0x%02x channel=%u",
-                                             v[i], s.operatingChannel);
-                            return;
-                        }
-                        continue;
-                    }
+                for (UInt32 i = 0; i < len; ++i)
                     responseRates[rateCount++] = v[i];
-                }
             }
             if (id == 48) {
-                if (rsnSeen || (s.secure && !AthSecurity::supportsWPA2(f + p, len + 2)))
+                const auto parsedRSN = AthSecurity::inspectWPA2(f + p, len + 2);
+                const Ath10kWireless::BSSSecuritySnapshot security {
+                    parsedRSN.valid, parsedRSN.ccmpPairwise, parsedRSN.pskAKM,
+                    parsedRSN.managementFrameProtectionRequired, parsedRSN.peerKeyEnabled,
+                    parsedRSN.extendedKeyID, parsedRSN.groupCipher
+                };
+                if (rsnSeen)
                     return;
                 rsnSeen = true;
+                responseSecurity = security;
             }
             if (id == 199) {
                 if (responseOM || len != 1)
@@ -2346,12 +2609,36 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
                 responseWMM = true;
             }
         }
+        // Validate the combined rate set in the platform-neutral Station
+        // Engine. IE framing and duplicate detection remain adapter concerns.
+        bool legacyRatesAccepted = true;
         if (ratesSeen || extendedSeen) {
             if (!rateCount)
                 return;
-            s.ap.rateCount = static_cast<UInt8>(rateCount);
+            const auto filteredRates = Ath10kWireless::LegacyRatePolicy::filter(
+                responseRates, rateCount, s.operatingChannel > 14);
+            legacyRatesAccepted = filteredRates.accepted();
+            if (!legacyRatesAccepted) {
+                s.error = "association-unsupported-basic-rate";
+                s.stage = LinkStage::Failed;
+                ATH10K_LOG_ERROR("conn", "assoc-basic-rate-unsupported channel=%u", s.operatingChannel);
+                return;
+            }
+            rateCount = filteredRates.count;
             for (UInt32 i = 0; i < rateCount; ++i)
-                s.ap.rates[i] = responseRates[i];
+                responseRates[i] = filteredRates.rates[i];
+            if (!rateCount)
+                return;
+        }
+
+        // Stage AP capabilities locally. A rejected Association Response must
+        // not partially overwrite the selected BSS snapshot.
+        WMIBSS responseAP = s.ap;
+        Ath10kWireless::AssociationOperatingModePolicy::Result associationOperatingMode {};
+        if (ratesSeen || extendedSeen) {
+            responseAP.rateCount = static_cast<UInt8>(rateCount);
+            for (UInt32 i = 0; i < rateCount; ++i)
+                responseAP.rates[i] = responseRates[i];
         }
         if (s.htEnabled) {
             const bool wantedVHT = s.vhtEnabled;
@@ -2389,78 +2676,119 @@ inline void receiveStationManagement(ConnectionState &s, const UInt8 *f, UInt32 
                     vhtOp = true;
                 }
             }
-            if (!ht || !(responseWMM || responseEDCA) || (s.vhtEnabled && !vht)) {
-                ATH10K_LOG_ERROR("conn", "assoc-ht-vht-unconfirmed ht=%u wmm=%u vht=%u wanted-vht=%u",
-                                 ht, responseWMM || responseEDCA, vht, s.vhtEnabled);
-                s.error = "association-ht-vht-not-confirmed";
-                s.stage = LinkStage::Failed;
-                return;
-            }
+            const auto responseRequirements = Ath10kWireless::AssociationResponsePolicy::validate(
+                ht, responseWMM || responseEDCA, vht, s.vhtEnabled);
             // Response can change AP EDCA/rate capabilities. Commit only after validation.
             for (UInt32 p = 30; p < bytes; p += 2 + f[p + 1]) {
                 const UInt32 id = f[p];
                 const UInt8 *v = f + p + 2;
                 if (id == 45)
                     for (UInt32 i = 0; i < 26; ++i)
-                        s.ap.ht[i] = v[i];
+                        responseAP.ht[i] = v[i];
                 if (id == 191)
                     for (UInt32 i = 0; i < 12; ++i)
-                        s.ap.vht[i] = v[i];
+                        responseAP.vht[i] = v[i];
                 if (id == 61)
                     for (UInt32 i = 0; i < 22; ++i)
-                        s.ap.htOp[i] = v[i];
+                        responseAP.htOp[i] = v[i];
                 if (id == 192)
                     for (UInt32 i = 0; i < 5; ++i)
-                        s.ap.vhtOp[i] = v[i];
+                        responseAP.vhtOp[i] = v[i];
             }
-            negotiateHighThroughput(s);
-            if (!wantedVHT) {
-                s.vhtEnabled = false;
-                s.vhtMap = 0xffff;
-                s.phyReason = offeredReason;
-            } else if (s.vhtEnabled) {
-                s.vhtRxMap = intersectVHTMap(s.vhtRxMap, offeredRx);
-                s.vhtTxMap = intersectVHTMap(s.vhtTxMap, offeredTx);
-                s.vhtMap = intersectVHTMap(intersectVHTMap(s.vhtRxMap, s.vhtTxMap), offeredVHT);
-                s.vhtRxMap = intersectVHTMap(s.vhtRxMap, s.vhtMap);
-                s.vhtTxMap = intersectVHTMap(s.vhtTxMap, s.vhtMap);
-            }
-            UInt8 count = 0;
-            s.nss = 1;
-            for (UInt32 i = 0; i < s.htRateCount; ++i)
-                if (s.htRates[i] < 16 && (offeredHTMask & (1u << s.htRates[i])))
-                    s.htRates[count++] = s.htRates[i];
-            s.htRateCount = count;
-            if (s.vhtEnabled) {
-                for (UInt32 i = 0; i < offeredNSS; ++i)
-                    if (((s.vhtMap >> (2 * i)) & 3) != 3)
-                        s.nss = UInt8(i + 1);
-            } else
-                for (UInt32 i = 0; i < count; ++i)
-                    if (s.htRates[i] / 8 + 1 > s.nss)
-                        s.nss = UInt8(s.htRates[i] / 8 + 1);
-            // VDEV_START already selected this channel definition. A changed
-            // response requires a new association, never silently retune here.
-            if (s.width != offeredWidth || s.centerChannel != offeredCenter || s.nss > offeredNSS) {
-                s.error = "association-channel-capability-changed";
+            const auto phyResult = negotiateHighThroughput(s, projectBSSPHY(responseAP));
+            Ath10kWireless::AssociationPHYInput associationInput {};
+            associationInput.htEnabled = phyResult.htEnabled;
+            associationInput.vhtEnabled = phyResult.vhtEnabled;
+            associationInput.wantedVHT = wantedVHT;
+            associationInput.width = phyResult.width;
+            associationInput.centerChannel = phyResult.centerChannel;
+            associationInput.offeredWidth = offeredWidth;
+            associationInput.offeredCenterChannel = offeredCenter;
+            associationInput.offeredNSS = offeredNSS;
+            associationInput.htRateCount = phyResult.htRateCount;
+            for (UInt32 i = 0; i < 16; ++i)
+                associationInput.htRates[i] = phyResult.htRates[i];
+            associationInput.vhtMap = phyResult.vhtMap;
+            associationInput.vhtRxMap = phyResult.vhtRxMap;
+            associationInput.vhtTxMap = phyResult.vhtTxMap;
+            associationInput.offeredVHTMap = offeredVHT;
+            associationInput.offeredVHTRxMap = offeredRx;
+            associationInput.offeredVHTTxMap = offeredTx;
+            associationInput.offeredHTMask = offeredHTMask;
+            const auto associationPHY = Ath10kWireless::AssociationPHYPolicy::constrain(associationInput);
+            Ath10kWireless::AssociationResponseSnapshot responseSnapshot {};
+            responseSnapshot.requirements = responseRequirements;
+            responseSnapshot.phy = associationPHY;
+            // Rate, RSN, QoS/EDCA, and operating-mode IE parsing above has
+            // already rejected malformed or unsupported response elements.
+            responseSnapshot.legacyRatesAccepted = legacyRatesAccepted;
+            responseSnapshot.securityRequired = s.secure;
+            responseSnapshot.rsnPresent = rsnSeen;
+            responseSnapshot.security = responseSecurity;
+            responseSnapshot.qos.present = responseWMM || responseEDCA;
+            responseSnapshot.qos.vendor = responseWMM;
+            responseSnapshot.qos.parameterSetCount = responseCount;
+            for (UInt32 i = 0; i < 16; ++i)
+                responseSnapshot.qos.accessCategories[i] = responseAC[i];
+            responseSnapshot.operatingModePresent = responseOM;
+            responseSnapshot.operatingMode = operatingMode;
+            const auto transaction = Ath10kWireless::AssociationTransaction::validate(responseSnapshot);
+            associationOperatingMode = transaction.operatingMode;
+            if (!transaction.succeeded()) {
                 s.stage = LinkStage::Failed;
-                ATH10K_LOG_ERROR("conn", "assoc-channel-changed width=%u/%u center=%u/%u nss=%u/%u",
-                                 s.width, offeredWidth, s.centerChannel, offeredCenter, s.nss, offeredNSS);
-                return;
+                switch (transaction.error) {
+                case Ath10kWireless::AssociationTransaction::Error::HTNotConfirmed:
+                case Ath10kWireless::AssociationTransaction::Error::QoSNotConfirmed:
+                case Ath10kWireless::AssociationTransaction::Error::VHTNotConfirmed:
+                    ATH10K_LOG_ERROR("conn", "assoc-ht-vht-unconfirmed ht=%u wmm=%u vht=%u wanted-vht=%u",
+                                     ht, responseWMM || responseEDCA, vht, s.vhtEnabled);
+                    s.error = "association-ht-vht-not-confirmed";
+                    return;
+                case Ath10kWireless::AssociationTransaction::Error::SecurityRejected:
+                    s.error = "association-security-incompatible";
+                    ATH10K_LOG_ERROR("conn", "assoc-security-incompatible rsn-present=%u", rsnSeen);
+                    return;
+                case Ath10kWireless::AssociationTransaction::Error::QoSParametersRejected:
+                    s.error = "association-qos-incompatible";
+                    ATH10K_LOG_ERROR("conn", "assoc-qos-incompatible wmm=%u edca=%u",
+                                     responseWMM, responseEDCA);
+                    return;
+                case Ath10kWireless::AssociationTransaction::Error::ChannelCapabilityChanged:
+                    s.error = "association-channel-capability-changed";
+                    ATH10K_LOG_ERROR("conn", "assoc-channel-changed width=%u/%u center=%u/%u nss=%u/%u",
+                                     phyResult.width, offeredWidth, phyResult.centerChannel, offeredCenter,
+                                     associationPHY.nss, offeredNSS);
+                    return;
+                case Ath10kWireless::AssociationTransaction::Error::CapabilityChanged:
+                    s.error = "association-capability-changed";
+                    ATH10K_LOG_ERROR("conn", "assoc-capability-changed ht=%u rates=%u vht=%u wanted-vht=%u",
+                                     phyResult.htEnabled, associationPHY.htRateCount,
+                                     associationPHY.vhtEnabled, wantedVHT);
+                    return;
+                case Ath10kWireless::AssociationTransaction::Error::None:
+                    break;
+                }
             }
+            auto constrainedPHY = phyResult;
+            constrainedPHY.vhtEnabled = associationPHY.vhtEnabled;
+            constrainedPHY.nss = associationPHY.nss;
+            constrainedPHY.htRateCount = associationPHY.htRateCount;
+            constrainedPHY.vhtMap = associationPHY.vhtMap;
+            constrainedPHY.vhtRxMap = associationPHY.vhtRxMap;
+            constrainedPHY.vhtTxMap = associationPHY.vhtTxMap;
+            for (UInt32 i = 0; i < 16; ++i)
+                constrainedPHY.htRates[i] = associationPHY.htRates[i];
+            if (!wantedVHT)
+                constrainedPHY.phyReason = offeredReason;
+            applyPHYNegotiationResult(s, constrainedPHY);
             s.localHT = offeredHT;
             s.localVHT = offeredLocalVHT;
-            if (!s.htEnabled || !s.htRateCount || (wantedVHT && (!s.vhtEnabled || (s.vhtMap & 3) == 3))) {
-                s.error = "association-capability-changed";
-                s.stage = LinkStage::Failed;
-                ATH10K_LOG_ERROR("conn", "assoc-capability-changed ht=%u rates=%u vht=%u wanted-vht=%u",
-                                 s.htEnabled, s.htRateCount, s.vhtEnabled, wantedVHT);
-                return;
-            }
         }
+        // Commit the staged BSS update only after all PHY validation succeeds.
+        s.ap = responseAP;
         rememberNegotiatedRates(s);
         if (responseOM)
-            recordAPOperatingMode(s, operatingMode);
+            recordAPOperatingMode(s, associationOperatingMode);
         const auto initial = desiredAPConfig(s);
         applyPeerRates(s, initial.nss, initial.width);
         if (s.ap.wmmPresent && (responseWMM || responseEDCA)) {
@@ -2485,6 +2813,22 @@ inline bool mappedPeer(const ConnectionState &s, UInt16 id)
 inline bool retiredPeer(const ConnectionState &s, UInt16 id)
 {
     return id < 2048 && (s.retiredPeerIDs[id / 32] & (1u << (id % 32)));
+}
+inline UInt32 peerIdentityGeneration(const ConnectionState &s, UInt16 id)
+{
+    return id < 2048 ? s.peerIdentityGenerations[id] : 0;
+}
+inline void advancePeerIdentityGeneration(ConnectionState &s, UInt16 id)
+{
+    if (id < 2048) {
+        ++s.peerIdentityGenerations[id];
+        // Reserve zero for metadata without a valid peer identity.
+        if (!s.peerIdentityGenerations[id])
+            ++s.peerIdentityGenerations[id];
+    }
+    ++s.peerIdentityGeneration;
+    if (!s.peerIdentityGeneration)
+        ++s.peerIdentityGeneration;
 }
 inline UInt8 expectedSecurityIndication(const ConnectionState &s)
 {
@@ -2529,7 +2873,7 @@ inline const char *validateConnectionHTT(const ConnectionState &s, const UInt8 *
         // an unrelated/late NONE must neither stop the runtime nor install a key.
         if (!(f[9] & 0x7f))
             break;
-        if (s.disconnect != DisconnectStage::None || !s.secure || s.securityPhase < 1 || s.securityPhase > 2 || !s.submitted || !mappedPeer(s, htcReadLE16(f + 10)) || f[9] != expectedSecurityIndication(s))
+        if (s.disconnect != DisconnectStage::None || !s.secure || s.securityPhase < 1 || s.securityPhase > 2 || !s.submitted || !s.securityCommandInFlight || s.securityCommandPhase != s.securityPhase || !mappedPeer(s, htcReadLE16(f + 10)) || f[9] != expectedSecurityIndication(s))
             return "security-indication-unexpected";
         break;
     case 7: {
@@ -2574,17 +2918,41 @@ inline void clearPeerBA(ConnectionState &s, UInt16 peer)
         if (ba.window && ba.peer == peer) {
             ba.window = 0;
             ba.sequenceValid = false;
+            ba.discardPending = true;
+            ++ba.generation;
             s.baSSNValid[ba.tid] = false;
         }
     if (peer == s.peerId)
         for (auto &valid : s.baSSNValid)
             valid = false;
 }
-inline void commitConnectionHTT(ConnectionState &s, const UInt8 *f)
+inline void recordSecurityCommandCE3Completion(ConnectionState &s, UInt64 observedNS)
+{
+    auto &trace = s.securityCommandDiagnostics;
+    ++trace.ce3Completed;
+    trace.lastCE3CompleteNS = observedNS;
+    trace.submitToCE3NS = trace.lastSubmitNS && observedNS >= trace.lastSubmitNS ? observedNS - trace.lastSubmitNS : 0;
+    // SEC_IND and CE3 ownership completion arrive on independent CE paths.
+    // Reconcile the ordering whichever event is observed second; never infer
+    // a firmware barrier from host polling order.
+    if (trace.lastAcceptedSECIndicationNS && observedNS) {
+        trace.lastCE3BeforeSECIndication = observedNS <= trace.lastAcceptedSECIndicationNS;
+        trace.ce3ToSECIndNS = trace.lastCE3BeforeSECIndication ? trace.lastAcceptedSECIndicationNS - observedNS : 0;
+    } else {
+        trace.lastCE3BeforeSECIndication = false;
+        trace.ce3ToSECIndNS = 0;
+    }
+    trace.lastResult = "ce3-complete";
+}
+
+inline void commitConnectionHTT(ConnectionState &s, const UInt8 *f, UInt64 observedNS = 0)
 {
     if (f[8] == 0xb) {
         auto &d = s.securityInd;
+        auto &trace = s.securityCommandDiagnostics;
         ++d.received;
+        ++trace.indications;
+        trace.lastSECIndicationNS = observedNS;
         d.peer = htcReadLE16(f + 10);
         d.flags = f[9];
         d.disconnect = static_cast<UInt32>(s.disconnect);
@@ -2593,14 +2961,27 @@ inline void commitConnectionHTT(ConnectionState &s, const UInt8 *f)
         d.ack = false;
         if (f[9] & 0x7f) {
             // The validator matched the expected cipher, cast, peer, and install phase.
+            const bool duplicate = s.securityAck;
+            if (duplicate)
+                ++trace.duplicateIndications;
             s.securityAck = d.ack = true;
+            ++trace.acceptedIndications;
+            trace.lastAcceptedSECIndicationNS = observedNS;
+            if (trace.lastSubmitNS && observedNS >= trace.lastSubmitNS)
+                trace.submitToSECIndNS = observedNS - trace.lastSubmitNS;
+            trace.lastCE3BeforeSECIndication = trace.lastCE3CompleteNS && observedNS && trace.lastCE3CompleteNS <= observedNS;
+            trace.ce3ToSECIndNS = trace.lastCE3BeforeSECIndication ? observedNS - trace.lastCE3CompleteNS : 0;
+            trace.lastResult = duplicate ? "duplicate-install-ack" : "install-ack";
             d.action = "install-ack";
             return;
         }
+        ++trace.ignoredIndications;
+        trace.lastResult = "indication-not-install-ack";
         const bool clearing = s.disconnect == DisconnectStage::ClearPair || s.disconnect == DisconnectStage::ClearGroup;
         if (clearing && s.secure && s.submitted && (d.mapped || d.retired) && f[9] == (s.disconnect == DisconnectStage::ClearPair ? 0x80 : 0)) {
             s.securityAck = d.ack = true;
             d.action = d.mapped ? "clear-ack" : "late-clear-ack";
+            trace.lastResult = d.mapped ? "clear-ack" : "late-clear-ack";
             if (!d.mapped)
                 ++d.lateClears;
         } else {
@@ -2651,6 +3032,7 @@ inline void commitConnectionHTT(ConnectionState &s, const UInt8 *f)
         match->tid = tid;
         match->window = f[9];
         match->sequenceValid = false;
+        match->discardPending = false;
         ++match->generation;
         match->startValid = s.baSSNValid[tid];
         match->startSeq = s.baSSN[tid];
@@ -2723,8 +3105,12 @@ inline void commitConnectionHTT(ConnectionState &s, const UInt8 *f)
             }
         }
     }
-    if (f[8] == 3 || f[8] == 4)
+    if (f[8] == 3 || f[8] == 4) {
         s.diagnostics.peerAfter = s.peerCount;
+        // Advance only the identity epoch named by this firmware event. This
+        // also covers untracked/group peers without invalidating other peers.
+        advancePeerIdentityGeneration(s, htcReadLE16(f + 10));
+    }
     if (f[8] == 7)
         for (UInt32 i = 0; i < f[10]; ++i) {
             const int slot = dataTxSlotForID(s, htcReadLE16(f + 12 + 2 * i));
@@ -2953,10 +3339,15 @@ inline UInt32 decodeEthernetRX(const ConnectionState &s, const UInt8 *d, UInt32 
         return 0;
     const UInt16 fc = htcReadLE16(p);
     const bool qos = (fc & 0x80) != 0;
-    // RM.4.4.1 normally keeps QoS control in rx_hdr_status, but older
-    // QCA6174 builds strip those two bytes before the native payload.  The
-    // LLC signature disambiguates both layouts and preserves compatibility.
-    const UInt32 headerLength = qos && !(p[24] == 0xaa && p[25] == 0xaa && p[26] == 3) ? 26 : 24;
+    // RM.4.4.1 normally keeps QoS control in rx_hdr_status, but older QCA6174
+    // builds strip those two bytes before the native payload. The LLC signature
+    // disambiguates the two layouts. When an LLC prefix appears at both offsets
+    // the unstripped 26-byte header wins: taking 24 there would treat QoS
+    // Control as an LLC prefix and shift the whole payload by two bytes.
+    const bool llcAt24 = p[24] == 0xaa && p[25] == 0xaa && p[26] == 3;
+    const bool llcAt26 = p[26] == 0xaa && p[27] == 0xaa && p[28] == 3;
+    const bool strippedQoS = qos && llcAt24 && !llcAt26;
+    const UInt32 headerLength = qos && !strippedQoS ? 26 : 24;
     if ((fc & (s.secure ? 0x037cu : 0x437cu)) != 0x0208 || length < headerLength + 8 || (htcReadLE16(p + 22) & 15) || !sameMAC(p + 10, s.bssid))
         return 0;
     if (!(p[4] & 1) && !sameMAC(p + 4, s.local))

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class KernelStackTests(unittest.TestCase):
     def test_control_and_resets_have_bounded_frames(self):
-        source = (ROOT / "src/kext/Ath10kUserClient.cpp").read_text()
+        source = (ROOT / "src/control/Ath10kUserClient.cpp").read_text()
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             (folder / "IOKit").mkdir()
@@ -22,7 +22,7 @@ class KernelStackTests(unittest.TestCase):
             (folder / "control_method.inc").write_text(
                 source[source.index("IOReturn Ath10kPCIDevice::controlAction(") :]
             )
-            network = (ROOT / "src/kext/Ath10kNetwork.cpp").read_text()
+            network = (ROOT / "src/network/ethernet/Ath10kNetwork.cpp").read_text()
             (folder / "network_enable_method.inc").write_text(
                 network[
                     network.index("void Ath10kPCIDevice::setNetworkEnabled(") : network.index(

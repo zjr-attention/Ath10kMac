@@ -42,11 +42,15 @@ end = s.index("void Ath10kPCIDevice::stop(", start)
 Path(sys.argv[1]).with_name("release_method.inc").write_text(s[start:end])
 start = s.index("bool Ath10kPCIDevice::htcRepostRuntimeReceive(")
 end = s.index("bool Ath10kPCIDevice::preparePCIeBringupParity(", start)
-network = Path("src/kext/Ath10kNetwork.cpp").read_text()
+network = Path("src/network/ethernet/Ath10kNetwork.cpp").read_text()
 Path(sys.argv[1]).with_name("network_enable_method.inc").write_text(
     network[
         network.index("void Ath10kPCIDevice::setNetworkEnabled(") : network.index("void Ath10kPCIDevice::networkLink(")
     ]
+)
+Path(sys.argv[1]).with_name("network_output_method.inc").write_text(
+    network[network.index("UInt32 Ath10kPCIDevice::outputPacket(") : network.index("void Ath10kPCIDevice::deliverNetworkRX(")]
+    .replace("Ath10kPCIDevice::outputPacket(", "WatchdogDriver::outputPacket(")
 )
 Path(sys.argv[1]).with_name("network_rx_methods.inc").write_text(
     network[network.index("void Ath10kPCIDevice::deliverNetworkRX(") : network.index("// All methods below run under")]
@@ -55,7 +59,7 @@ network = network[network.index("const char *Ath10kPCIDevice::submitNetworkCE(")
 Path(sys.argv[1]).with_name("htc_methods.inc").write_text(s[start:end] + network)
 start = s.index("bool Ath10kPCIDevice::prepareWMIRuntime(")
 end = s.index("bool Ath10kPCIDevice::htcRepostRuntimeReceive(", start)
-power = Path("src/kext/Ath10kPower.cpp").read_text()
+power = Path("src/runtime/Ath10kPower.cpp").read_text()
 power_methods = power[
     power.index("bool Ath10kPCIDevice::powerIOBlocked(") : power.index("IOReturn Ath10kPCIDevice::powerNotification(")
 ]
@@ -72,7 +76,7 @@ Path(sys.argv[1]).with_name("pm_observer_method.inc").write_text(
 )
 dma = Path("src/kext/Ath10kDMA.hpp").read_text()
 Path(sys.argv[1]).with_name("dma_methods.inc").write_text(dma[dma.index("class Ath10kDMABuffer") :])
-runtime = Path("src/kext/Ath10kRuntime.cpp").read_text()
+runtime = Path("src/runtime/Ath10kRuntime.cpp").read_text()
 Path(sys.argv[1]).with_name("runtime_power_methods.inc").write_text(
     runtime[runtime.index("bool Ath10kPCIDevice::prepareRuntimePower(") : runtime.index("// MSI/INTx top half")]
 )
@@ -82,7 +86,7 @@ Path(sys.argv[1]).with_name("runtime_irq_methods.inc").write_text(
 Path(sys.argv[1]).with_name("rx_reserve_methods.inc").write_text(
     runtime[runtime.index("bool Ath10kPCIDevice::prepareRXReserve(") :]
 )
-control = Path("src/kext/Ath10kUserClient.cpp").read_text()
+control = Path("src/control/Ath10kUserClient.cpp").read_text()
 Path(sys.argv[1]).with_name("control_method.inc").write_text(
     control[control.index("IOReturn Ath10kPCIDevice::controlAction(") :]
 )

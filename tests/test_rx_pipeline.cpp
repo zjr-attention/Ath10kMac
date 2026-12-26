@@ -41,12 +41,12 @@ static void ethernet(UInt8 *d, const ConnectionState &s, UInt16 seq = 1, UInt64 
         htcWriteLE16(d + 20, static_cast<UInt16>(pn >> 32));
     }
 }
-static RXBatch batch(ConnectionState &s, UInt16 seq, UInt64 pn = 0)
+static RXBatch batch(ConnectionState &s, UInt16 seq, UInt64 pn = 0, UInt16 peer = 7)
 {
     UInt8 d[2048];
     ethernet(d, s, seq, pn);
     RXBatch b;
-    assert(appendRXBatch(s, b, d, sizeof(d), 1, 7));
+    assert(appendRXBatch(s, b, d, sizeof(d), 1, peer));
     return b;
 }
 static void firmwareDiscard()
@@ -142,7 +142,12 @@ static void reorder()
     std::vector<UInt16> received;
     unsigned allocations = 0;
     auto clone = [&](const RXBatch &b) {++allocations;return new RXBatch(b); };
-    auto destroy = [&](RXBatch *p) {--allocations;delete p; };
+    auto destroy = [&](RXBatch *p) {
+        const auto *raw = reinterpret_cast<const UInt8 *>(p);
+        for (UInt32 i = 0; i < sizeof(*p); ++i) assert(raw[i] == 0);
+        --allocations;
+        delete p;
+    };
     auto release = [&](RXBatch &b) {assert(acceptSecureRX(s,b.descriptor,b.data,b.lengths[0]));received.push_back(b.sequence); };
     auto send = [&](UInt16 seq, UInt64 pn, UInt64 now) {auto b=batch(s,seq,pn);q.receive(s,b,now,clone,release,destroy); };
     send(10, 10, 0);
@@ -200,7 +205,81 @@ static void reorder()
     assert(!q.held && received.size() == delivered && !allocations);
     q.reset(destroy);
     assert(!allocations);
+
+    // Peer unmap/remap is not DELBA: old queued plaintext must be discarded,
+    // not drained by the next maintenance poll.
+    s = connected();
+    s.ba[0].peer = 7;
+    s.ba[0].tid = 0;
+    s.ba[0].window = 8;
+    received.clear();
+    b = batch(s, 100);
+    q.receive(s, b, 0, clone, openRelease, destroy);
+    b = batch(s, 102);
+    q.receive(s, b, 1, clone, openRelease, destroy);
+    assert(q.held == 1 && allocations == 1 && received.size() == 1);
+    clearPeerBA(s, 7);
+    assert(!s.ba[0].window && s.ba[0].discardPending);
+    q.poll(s, 2, openRelease, destroy);
+    assert(!q.held && !allocations && received.size() == 1);
+
+    // Reuse of the same BA slot for a new peer/TID generation must also
+    // invalidate the old queue even if ADDBA arrives before the next poll.
+    s.peerIDs[0] |= (1u << 8) | (1u << 9);
+    s.ba[0].peer = 8;
+    s.ba[0].tid = 0;
+    s.ba[0].window = 8;
+    s.ba[0].discardPending = false; // commitConnectionHTT(ADDBA) behavior
+    ++s.ba[0].generation;
+    b = batch(s, 200, 0, 8);
+    q.receive(s, b, 3, clone, openRelease, destroy);
+    b = batch(s, 202, 0, 8);
+    q.receive(s, b, 4, clone, openRelease, destroy);
+    assert(q.held == 1 && allocations == 1);
+    clearPeerBA(s, 8);
+    s.ba[0].peer = 9;
+    s.ba[0].window = 8;
+    s.ba[0].discardPending = false; // replacement ADDBA committed
+    ++s.ba[0].generation;
+    q.poll(s, 5, openRelease, destroy);
+    assert(!q.held && !allocations && received.size() == 2);
+    q.reset(destroy);
 }
+static void peerIdentityInvalidatesOnlyMatchingDefragEntry()
+{
+    auto s = connected();
+    RXDefrag defrag;
+    advancePeerIdentityGeneration(s, 7);
+    advancePeerIdentityGeneration(s, 8);
+    defrag.entries[3].active = true;
+    defrag.entries[3].peer = 7;
+    defrag.entries[3].peerGeneration = peerIdentityGeneration(s, 7);
+    defrag.entries[3].used = 333;
+    defrag.entries[2].active = true;
+    defrag.entries[2].peer = 8;
+    defrag.entries[2].peerGeneration = peerIdentityGeneration(s, 8);
+    defrag.entries[2].used = 222;
+
+    const UInt32 otherPeerBefore = peerIdentityGeneration(s, 8);
+    advancePeerIdentityGeneration(s, 7);
+    assert(peerIdentityGeneration(s, 7) != defrag.entries[3].peerGeneration);
+    assert(peerIdentityGeneration(s, 8) == otherPeerBefore);
+
+    // A speculative transaction for the changed peer is invalidated locally;
+    // committed entries for other TIDs/peers remain untouched.
+    defrag.transactionActive = true;
+    defrag.pendingEntryValid = true;
+    defrag.pendingEntry.active = true;
+    defrag.pendingEntry.peer = 7;
+    defrag.pendingEntry.peerGeneration = 1;
+    defrag.pendingEntry.used = 321;
+    defrag.syncPeerIdentityGenerations(s);
+    assert(!defrag.entries[3].active && defrag.entries[3].used == 0);
+    assert(!defrag.pendingEntry.active && defrag.pendingEntry.used == 0);
+    assert(defrag.entries[2].active && defrag.entries[2].used == 222);
+    defrag.cancelTransaction();
+}
+
 static void fragments()
 {
     auto s = connected();
@@ -232,6 +311,8 @@ static void fragments()
     RXBatch b;
     assert(appendRXBatch(s, b, out, bytes, 1, 7) && b.lengths[0] == 15);
     assert(acceptSecureRX(s, b.descriptor, b.data, 15) && s.pairPN[16] == 7);
+    b.wipe();
+    assert(!b.used && !b.count && !b.data[0] && !b.descriptor[0]);
     input(0, true, 8, first, 6);
     assert(f.receive(s, d, 2048, 7, 0, 10, out, bytes) == 0);
     input(1, false, 10, last, 3);
@@ -258,6 +339,53 @@ static void fragments()
     input(1, false, 13, last, 3);
     htcWriteLE32(d + 4, 0x80010000);
     assert(f.receive(s, d, 2048, 7, 0, 21, out, bytes) == -1 && !f.entries[16].active);
+    // Defrag state and counters are speculative until the corresponding HTT
+    // RX refill/ring/index transaction commits. A cancelled final fragment
+    // must remain retryable against the previously committed first fragment.
+    const UInt32 waitingBefore = f.waiting, completedBefore = f.completed;
+    input(0, true, 20, first, 6);
+    f.beginTransaction();
+    assert(f.receive(s, d, 2048, 7, 0, 30, out, bytes) == 0);
+    assert(!f.entries[16].active && f.waiting == waitingBefore);
+    f.cancelTransaction();
+    assert(!f.entries[16].active && f.waiting == waitingBefore);
+    for (UInt32 i = 0; i < sizeof(f.pendingEntry); ++i)
+        assert(reinterpret_cast<const UInt8 *>(&f.pendingEntry)[i] == 0);
+    f.beginTransaction();
+    assert(f.receive(s, d, 2048, 7, 0, 31, out, bytes) == 0);
+    f.commitTransaction(s);
+    assert(f.entries[16].active && f.waiting == waitingBefore + 1);
+    for (UInt32 i = 0; i < sizeof(f.pendingEntry); ++i)
+        assert(reinterpret_cast<const UInt8 *>(&f.pendingEntry)[i] == 0);
+    input(1, false, 21, last, 3);
+    f.beginTransaction();
+    assert(f.receive(s, d, 2048, 7, 0, 32, out, bytes) == 1);
+    assert(f.entries[16].active && f.completed == completedBefore);
+    f.cancelTransaction();
+    assert(f.entries[16].active && f.completed == completedBefore);
+    f.beginTransaction();
+    assert(f.receive(s, d, 2048, 7, 0, 33, out, bytes) == 1);
+    f.commitTransaction(s);
+    assert(!f.entries[16].active && f.completed == completedBefore + 1);
+    b.reset();
+    assert(appendRXBatch(s, b, out, bytes, 1, 7) && b.lengths[0] == 15);
+    // A rejected fragment's counters/drop are also speculative until commit.
+    input(1, false, 22, last, 3);
+    htcWriteLE32(d + 4, 0x80010000);
+    const UInt32 rejectedBefore = f.rejected, dropsBefore = s.rxDropped;
+    f.beginTransaction();
+    assert(f.receive(s, d, 2048, 7, 0, 34, out, bytes) == -1);
+    assert(f.rejected == rejectedBefore && s.rxDropped == dropsBefore);
+    f.cancelTransaction();
+    assert(f.rejected == rejectedBefore && s.rxDropped == dropsBefore);
+    f.beginTransaction();
+    assert(f.receive(s, d, 2048, 7, 0, 35, out, bytes) == -1);
+    f.commitTransaction(s);
+    assert(f.rejected == rejectedBefore + 1 && s.rxDropped == dropsBefore + 1);
+    f.entries[16].bytes[300] = 0xa5;
+    f.pendingEntry.bytes[300] = 0x5a;
+    f.reset();
+    assert(!f.entries[16].active && !f.entries[16].bytes[300] && !f.pendingEntry.bytes[300]);
     // Raw QoS+HT Control: strip four control bytes before joining fragments,
     // but retain the original descriptor layout for CCMP key/PN validation.
     auto rawControl = [&](UInt8 number, bool more, UInt32 pn, const UInt8 *body, UInt32 n) {
@@ -293,6 +421,10 @@ static void negotiation()
     s.firmwareHT = 1 | 2 | 0x800;
     s.firmwareVHT = 1 << 5;
     auto &a = s.ap;
+    auto negotiate = [&]() {
+        const auto result = negotiateHighThroughput(s, projectBSSPHY(s.ap));
+        applyPHYNegotiationResult(s, result);
+    };
     a.htPresent = a.htOperation = a.wmmPresent = a.vhtPresent = a.vhtOperation = true;
     htcWriteLE16(a.ht, 0x6e);
     a.ht[3] = a.ht[4] = 255;
@@ -304,7 +436,7 @@ static void negotiation()
     a.vhtOp[0] = 1;
     a.vhtOp[1] = 42;
     htcWriteLE16(a.vhtOp + 3, 0xfffc);
-    negotiateHighThroughput(s);
+    negotiate();
     assert(s.vhtEnabled && s.width == 80 && s.nss == 2 && s.centerChannel == 42 && s.shortGI);
     assert(s.vhtMap == 0xfffa && s.htRateCount == 16 && (s.localHT & 12) == 12);
     UInt8 wire[256];
@@ -316,34 +448,38 @@ static void negotiation()
     assert(buildConnectionWMI(wire, 256, 2, s));
     assert(connLE32(wire + 64) == 2 && (connLE32(wire + 36) & 0x04002000) == 0x04002000);
     a.vhtOp[1] = 58;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(s.width == 40 && s.centerChannel == 38); // DFS segment rejected
     a.vhtOp[0] = 0;
     a.htOp[1] = 0;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(s.width == 20 && s.vhtMap == 0xfffa && peerRateSet(s, 2, 20).rx == 0xfff5);
     s.rfChains = 1;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(s.nss == 1 && s.vhtMap == 0xfffe && peerRateSet(s, 1, 20).rx == 0xfffd);
     htcWriteLE16(a.vhtOp + 3, 0xfffa);
-    negotiateHighThroughput(s);
+    negotiate();
+#if ATH10K_VHT_RELAX_BASIC_STREAMS
+    assert(s.vhtEnabled && s.nss == 1 && !strcmp(s.phyReason, "vht-basic-streams-relaxed"));
+#else
     assert(!s.vhtEnabled && !strcmp(s.phyReason, "vht-basic-requires-more-streams"));
+#endif
     htcWriteLE16(a.vhtOp + 3, 0xfffc);
-    negotiateHighThroughput(s);
+    negotiate();
     s.firmwareHT = 1;
     s.firmwareVHT = 0;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(!s.shortGI);
     // HT40 follows a valid AP secondary channel in the same allowed band.
     s.operatingChannel = 6;
     a.htOp[1] = 5;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(s.htEnabled && !s.vhtEnabled && s.width == 40 && s.centerChannel == 8);
     s.operatingChannel = 13;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(s.width == 20);
     a.htOp[8] = 1;
-    negotiateHighThroughput(s);
+    negotiate();
     assert(!s.htEnabled);
 }
 static void fragmentIndication()
@@ -392,6 +528,7 @@ int main()
     aggregate();
     reorder();
     fragments();
+    peerIdentityInvalidatesOnlyMatchingDefragEntry();
     negotiation();
     fragmentIndication();
 }

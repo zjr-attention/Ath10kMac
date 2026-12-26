@@ -11,10 +11,18 @@ int main()
     ATH10K_LOG_ERROR("test", "tagged error");
     ATH10K_LOG_INFO("test", "tagged info");
     ATH10K_LOG_VERBOSE("test", "tagged verbose");
+    ATH10K_LOG_LIFECYCLE("test", "tagged lifecycle");
+    ATH10K_LOG_RAW_LIFECYCLE("raw lifecycle\n");
 #if ATH10K_DEBUG_LOG
     const unsigned expected = (ATH10K_DEBUG_LEVEL >= 0 ? 2u : 0u) + (ATH10K_DEBUG_LEVEL >= 1 ? 1u : 0u) + (ATH10K_DEBUG_LEVEL >= 2 ? 2u : 0u) + (ATH10K_DEBUG_LEVEL >= 3 ? 2u : 0u);
 #else
-    const unsigned expected = 0;
+    const unsigned expected = 0u;
 #endif
-    return ath10kMockIOLogCalls == expected ? 0 : 1;
+#if ATH10K_DEBUG_LOG && ATH10K_LIFECYCLE_LOG
+    const unsigned lifecycleExpected = 2u;
+#else
+    const unsigned lifecycleExpected = 0u;
+#endif
+    const unsigned expectedTotal = expected + lifecycleExpected;
+    return ath10kMockIOLogCalls == expectedTotal ? 0 : 1;
 }

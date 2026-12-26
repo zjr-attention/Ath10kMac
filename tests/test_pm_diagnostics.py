@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-P = (ROOT / "src/kext/Ath10kPower.cpp").read_text()
+P = (ROOT / "src/runtime/Ath10kPower.cpp").read_text()
 D = (ROOT / "src/kext/Ath10kPCIDevice.cpp").read_text()
 
 
@@ -57,7 +57,7 @@ class PMDiagnostics(unittest.TestCase):
         self.assertNotIn("changePowerStateTo(", body)
 
     def test_interface_published_only_after_runtime_arming(self):
-        network = (ROOT / "src/kext/Ath10kNetwork.cpp").read_text()
+        network = (ROOT / "src/network/ethernet/Ath10kNetwork.cpp").read_text()
         self.assertIn("attachInterface(&_networkInterface, false)", network)
         body = D.split("void Ath10kPCIDevice::runDeferredProbe()", 1)[1].split(
             "void Ath10kPCIDevice::cancelDeferredProbe()", 1

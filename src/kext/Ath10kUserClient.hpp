@@ -6,8 +6,10 @@ class Ath10kUserClient : public IOUserClient {
         Ath10kPCIDevice *device
         = nullptr;
     task_t openingTask = nullptr;
+    bool requireAdministrator = false;
 
 public:
+    void setRequireAdministrator(bool required) { requireAdministrator = required; }
     bool initWithTask(task_t, void *, UInt32, OSDictionary *) override;
     void free() override;
     bool start(IOService *) override;

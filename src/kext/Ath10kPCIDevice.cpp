@@ -69,7 +69,7 @@ IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
     const UInt16 vendor = pci->configRead16(kIOPCIConfigVendorID);
     const UInt16 device = pci->configRead16(kIOPCIConfigDeviceID);
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: probe vendor=%04x device=%04x\n", vendor, device);
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: probe vendor=%04x device=%04x\n", vendor, device);
 
     if (!Ath10k::isSupportedDevice(vendor, device))
         return nullptr;
@@ -98,16 +98,26 @@ bool Ath10kPCIDevice::start(IOService *provider)
         const UInt32 value = timeout->unsigned32BitValue();
         _connection.beaconTimeoutMs = value >= 10000 && value <= 120000 ? value : 30000;
     }
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.0 (deferred device initialization)\n");
+    // 控制端口的权限策略：默认本地会话用户（配套 App 无特权 helper），
+    // 可由 Info.plist 收窄为只接受管理员。
+    if (auto *adminOnly = OSDynamicCast(OSBoolean, getProperty("Ath10kControlAdminOnly")))
+        _controlAdminOnly = adminOnly->isTrue();
+    // 邻近 AP 明细默认不发布（隐私）；现场调试时可在本地 Info.plist 打开。
+    if (auto *bssDetails = OSDynamicCast(OSBoolean, getProperty("Ath10kPublishBSSDetails")))
+        _publishBSSDetails = bssDetails->isTrue();
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.16 (deferred device initialization)\n");
     setProperty("Ath10kPMInitialOnConfirmed", false);
     setProperty("Ath10kPowerDriverRegistered", false);
     setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
     setProperty("Ath10kPowerInitialRequestResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
     setProperty("Ath10kRuntimeArmingResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: super::start begin\n");
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: start: super::start begin\n");
 
     _pmTraceLock = IOLockAlloc();
     setProperty("Ath10kPMTraceAvailable", _pmTraceLock != nullptr);
+    // 端口占用锁必须早于服务发布，newUserClient 依赖它做单客户端互斥。
+    _controlPortLock = IOSimpleLockAlloc();
+    setProperty("Ath10kControlAdminOnly", _controlAdminOnly);
     setProperty("Ath10kPMDriverGeneration", getRegistryEntryID(), 64);
     pmTraceSnapshot(Ath10k::PMTraceEvent::BeforeSuperStart, provider);
     if (!super::start(provider)) {
@@ -115,7 +125,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
         return false;
     }
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: super::start complete\n");
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: start: super::start complete\n");
     _powerManaged = true; // The network superclass owns PMinit/joinPMtree.
     setProperty("Ath10kPMInitReturned", true);
     pmTraceSnapshot(Ath10k::PMTraceEvent::AfterSuperStart, provider);
@@ -156,7 +166,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     dumpPCIConfig();
     dumpPCICapabilities();
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: BAR0 map begin\n");
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: start: BAR0 map begin\n");
     if (!mapBAR0()) {
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: BAR0 mapping failed\n");
         cancelDeferredProbe();
@@ -166,7 +176,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
         return false;
     }
 
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: start: BAR0 map complete\n");
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: start: BAR0 map complete\n");
     _regs.attach(_bar0, _bar0Map->getLength());
     validateRegisterLayer();
     dumpHardwareCandidates();
@@ -293,12 +303,12 @@ void Ath10kPCIDevice::runDeferredProbe()
         ath10kSetRecoveryStatus(_pci, "probe-failed", detail);
     }
     if (armingResult == kIOReturnSuccess && _wmiLive.active && !_dmaQuarantine && !powerIOBlocked()) {
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: READY %s pci-rev=%02x BAR0=%p len=0x%llx\n",
-                          chipName(), _revisionId, _bar0,
-                          (unsigned long long)_bar0Map->getLength());
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: READY %s pci-rev=%02x BAR0=%p len=0x%llx\n",
+                                 chipName(), _revisionId, _bar0,
+                                 (unsigned long long)_bar0Map->getLength());
         if (_selectedHw) {
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: target profile=%s firmware=%s (post-reset chip-id)\n",
-                              _selectedHw->targetRevision, _selectedHw->firmwareDirectory);
+            ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: target profile=%s firmware=%s (post-reset chip-id)\n",
+                                     _selectedHw->targetRevision, _selectedHw->firmwareDirectory);
         } else {
             ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: target profile unresolved after cold-reset diagnostic\n");
         }
@@ -357,7 +367,7 @@ void Ath10kPCIDevice::stop(IOService *provider)
         rematch->retain();
     if (_reprobeRequested)
         ath10kSetRecoveryStatus(provider, "stop-started", "Driver stop began for a requested recovery rematch");
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: stop %s\n", chipName());
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: stop %s\n", chipName());
     releasePMObservers();
     releasePowerNotifications();
     // Quiesce while the PM relationship and hardware gate still exist.
@@ -373,8 +383,13 @@ void Ath10kPCIDevice::stop(IOService *provider)
         pmTracePublish(_pci, true);
         IOLockUnlock(_pmTraceLock);
     }
+    // releaseWMIRuntime() drains the WMI WorkLoop, the sole RX consumer of
+    // takeRXPacket(). Keep it ahead of releaseRXReserve() so the reserve lock
+    // cannot be freed while a data-path consumer is still entering it.
     releaseWMIRuntime();
+    _ethernetAdapter.interfaceWillDetach();
     Ath10k::wipeConnectionSecrets(_connection);
+    wipeSecurityCommand();
     releaseRXReserve();
 
     if (_reprobeRequested) {
@@ -397,7 +412,8 @@ void Ath10kPCIDevice::stop(IOService *provider)
         _httTxBuffer.release();
         _httRxIndex.release();
         _httRxRing.release();
-        _httRxPool.release();
+        for (auto &chunk : _httRxPool)
+            chunk.release();
         _connectionCommand.release();
         _packetBuffer.release();
         _packetCommand.release();
@@ -456,8 +472,13 @@ void Ath10kPCIDevice::free()
         pmTracePublish(_pci, true);
         IOLockUnlock(_pmTraceLock);
     }
+    // releaseWMIRuntime() drains the WMI WorkLoop, the sole RX consumer of
+    // takeRXPacket(). Keep it ahead of releaseRXReserve() so the reserve lock
+    // cannot be freed while a data-path consumer is still entering it.
     releaseWMIRuntime();
+    _ethernetAdapter.interfaceWillDetach();
     Ath10k::wipeConnectionSecrets(_connection);
+    wipeSecurityCommand();
     releaseRXReserve();
     if (releaseDMA) {
         _ceDiagBounce.release();
@@ -474,7 +495,8 @@ void Ath10kPCIDevice::free()
         _httTxBuffer.release();
         _httRxIndex.release();
         _httRxRing.release();
-        _httRxPool.release();
+        for (auto &chunk : _httRxPool)
+            chunk.release();
         _connectionCommand.release();
         _packetBuffer.release();
         _packetCommand.release();
@@ -498,7 +520,21 @@ void Ath10kPCIDevice::free()
         IOLockFree(_pmTraceLock);
         _pmTraceLock = nullptr;
     }
+    if (_controlPortLock) {
+        IOSimpleLockFree(_controlPortLock);
+        _controlPortLock = nullptr;
+    }
+    _controlPortOwner = nullptr;
     super::free();
+}
+
+// 密钥命令缓冲必须在该事务的所有出口清零。只写"命令成功完成"路径会让
+// TK/GTK 在失败、超时、取消或运行时重置之后继续驻留已映射的 DMA 内存。
+void Ath10kPCIDevice::wipeSecurityCommand()
+{
+    if (!_connectionCommand.allocated())
+        return;
+    AthSecurity::wipe(_connectionCommand.virtualAddress(), static_cast<size_t>(_connectionCommand.length()));
 }
 
 bool Ath10kPCIDevice::prepareDeviceDMAMapper()
@@ -590,6 +626,13 @@ void Ath10kPCIDevice::unmapBAR0()
     }
 }
 
+// PCI 能力结构必须完整落在 256 字节配置空间内（能力区从 0x40 开始）。
+// 设备/固件给出异常链表时，宁可直接失败也不要读写无关寄存器。
+static bool pciCapabilityWindowValid(UInt32 offset, UInt32 length)
+{
+    return offset >= 0x40 && length && offset + length <= 0x100;
+}
+
 void Ath10kPCIDevice::dumpPCIConfig()
 {
     const UInt16 command = _pci->configRead16(kIOPCIConfigCommand);
@@ -659,6 +702,16 @@ void Ath10kPCIDevice::dumpPCICapabilities()
             break;
         ptr = next;
     }
+    // 链表可能指向异常偏移：只有整段结构能落进 256 字节配置空间时才算可用，
+    // 否则后续所有读写都会落到无关寄存器上（此处一次性关掉，下游只看到 0）。
+    if (_hasMSI && !pciCapabilityWindowValid(_msiCapOffset, 16))
+        _hasMSI = false, _msiCapOffset = 0;
+    if (_hasMSIX && !pciCapabilityWindowValid(_msixCapOffset, 12))
+        _hasMSIX = false, _msixCapOffset = 0;
+    if (_hasPCIe && !pciCapabilityWindowValid(_pcieCapOffset + kPCIeLinkControlOffset, 2))
+        _hasPCIe = false, _pcieCapOffset = 0;
+    if (_hasPM && !pciCapabilityWindowValid(_pmCapOffset, 8))
+        _hasPM = false, _pmCapOffset = 0;
 
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: capabilities PM=%s MSI=%s MSI-X=%s PCIe=%s offsets pm=%02x msi=%02x msix=%02x pcie=%02x\n",
                       _hasPM ? "yes" : "no",
@@ -682,7 +735,11 @@ bool Ath10kPCIDevice::disableASPMForBringup()
         return false;
     }
 
-    const UInt8 offset = static_cast<UInt8>(_pcieCapOffset + kPCIeLinkControlOffset);
+    const UInt32 offset = _pcieCapOffset + kPCIeLinkControlOffset;
+    if (!pciCapabilityWindowValid(offset, 2)) {
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: PCIe bring-up ERROR link control offset out of config space offset=%u\n", offset);
+        return false;
+    }
     _pcieLinkControlBefore = _pci->configRead16(offset);
     const UInt16 aspmBefore = _pcieLinkControlBefore & kPCIeLinkControlASPMMask;
     const UInt16 desired = static_cast<UInt16>(_pcieLinkControlBefore & ~kPCIeLinkControlASPMMask);
@@ -706,7 +763,9 @@ void Ath10kPCIDevice::restoreASPM()
     if (!_aspmDisableAttempted || !_pci || !_hasPCIe || _pcieCapOffset == 0)
         return;
 
-    const UInt8 offset = static_cast<UInt8>(_pcieCapOffset + kPCIeLinkControlOffset);
+    const UInt32 offset = _pcieCapOffset + kPCIeLinkControlOffset;
+    if (!pciCapabilityWindowValid(offset, 2))
+        return;
     const UInt16 current = _pci->configRead16(offset);
     const UInt16 restored = static_cast<UInt16>((current & ~kPCIeLinkControlASPMMask) | (_pcieLinkControlBefore & kPCIeLinkControlASPMMask));
     _pci->configWrite16(offset, restored);
@@ -726,6 +785,9 @@ void Ath10kPCIDevice::logMSIState(const char *stage)
         return;
     }
 
+    // 64 位 MSI 能力结构约 24 字节：整段必须落在配置空间内。
+    if (!pciCapabilityWindowValid(_msiCapOffset, 16))
+        return;
     const UInt16 control = _pci->configRead16(_msiCapOffset + kMSIMessageControlOffset);
     const bool is64 = (control & kMSIControl64Bit) != 0;
     const bool pvm = (control & kMSIControlPerVectorMask) != 0;
@@ -755,7 +817,8 @@ void Ath10kPCIDevice::interruptHandler(OSObject *target, void *refCon,
     (void)source;
     auto *self = OSDynamicCast(Ath10kPCIDevice, target);
     if (self) {
-        ++self->_irqObservedCount;
+        // 多 CPU 上可能并发进入：用原子自增，避免诊断计数丢失。
+        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_irqObservedCount));
         // Keep the interrupt path bounded: a later work-loop/HTC step will
         // synchronize and consume the descriptor.  This MMIO read is enough
         // to prove that the CE1 read pointer moved without doing DMA mapping
@@ -921,6 +984,13 @@ bool Ath10kPCIDevice::startRuntimeCEIRQ()
     _runtimeLastMiscIE = 0xffffffffu;
     _runtimeLastPCIeIntrEnable = 0xffffffffu;
     _runtimeLastCoreCtrl = 0xffffffffu;
+    _wmiLive.stateRetryReason = nullptr;
+    _wmiLive.stateRetries = 0;
+    _wmiLive.stateRetrySinceMs = 0;
+    _wmiLive.mmioDeferred = false;
+    _wmiLive.ce1RepostPending = _wmiLive.ce2RepostPending = false;
+    _wmiLive.ce1RepostRetryable = _wmiLive.ce2RepostRetryable = false;
+    _wmiLive.ce1RepostSinceMs = _wmiLive.ce2RepostSinceMs = 0;
     _runtimeStatus = "runtime-prerequisite-mismatch";
 
     if (!_boot.doneSent || !_boot.readyValidated || !_boot.bmiClosed || !_boot.rxOwned || !_htcReadyBuffer.allocated() || !_cePipesProgrammed || !_ceDstRings[Ath10k::kBMICENumToHost].allocated() || !_pci || !_irqRegistered || !_irqPrepared || _dmaQuarantine || _bmiTransferUncertain || _ceDiagTransferUncertain)
@@ -1134,13 +1204,15 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
     if (self->powerIOBlocked() || !self->pmReadyForRuntime())
         return kIOReturnNotReady;
     self->_wmiLive.active = true;
+    self->_rxSetup.allocationAttempts = 0;
+    self->_rxSetup.allocationRetryMs = 0;
     self->_wmiLive.status = self->_runtimeIRQArmed ? (self->_irqMessaged ? "active-msi-worker" : "active-intx-worker") : "active-polling";
     self->publishDiagnosticProperties();
     if (self->_pci) {
         self->_pci->setProperty("Ath10kRecoveryPhase", "ready");
         self->_pci->setProperty("Ath10kRecoveryDetail", "Firmware runtime is active; waiting for app scan/connect");
     }
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: WMI RUNTIME ACTIVE mode=%s watchdog=10ms CE1+CE2 budget=32 HTT budget=64\n", self->_wmiLive.status);
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: WMI RUNTIME ACTIVE mode=%s\n", self->_wmiLive.status);
     return kIOReturnSuccess;
 }
 
@@ -1153,7 +1225,7 @@ const char *Ath10kPCIDevice::serviceRuntime()
     pmTraceRuntimeSample(tickMs);
     const bool maintenance = tickMs - _wmiLive.lastMaintenanceMs >= 1000;
     const UInt64 started = Ath10k::uptimeNS();
-    _rxDeliveryBatch = ATH10K_RX_BATCH;
+    _ethernetAdapter.setRXBatchEnabled(ATH10K_RX_BATCH);
     const char *error = drainWMIRuntime();
     if (!error) {
         uint64_t now = 0, ns = 0;
@@ -1210,7 +1282,7 @@ const char *Ath10kPCIDevice::serviceRuntime()
         _lastMaintenanceTxPackets = _connection.txPackets;
     }
     flushNetworkRX();
-    _rxDeliveryBatch = false;
+    _ethernetAdapter.setRXBatchEnabled(false);
     if (_connection.fwStats.observedSerial != _connection.fwStats.serial) {
         _connection.fwStats.observedSerial = _connection.fwStats.serial;
         _connection.fwStats.observedMs = tickMs;
@@ -1227,6 +1299,18 @@ const char *Ath10kPCIDevice::serviceRuntime()
     if (maintenance) {
         _wmiLive.lastMaintenanceMs = tickMs;
         publishWMIRuntimeProperties();
+    }
+    // 关联级错误只结束本次关联：保留运行时，让 App 重新发起连接。
+    if (error && Ath10k::associationLevelError(error)) {
+        ATH10K_LOG_WARN("conn", "association-aborted reason=%s stage=%u security=%u peers=%u",
+                        error, static_cast<UInt32>(_connection.stage), _connection.securityPhase, _connection.peerCount);
+        Ath10k::connectionFailure(_connection, error);
+        _connection.cancelRequested = true;
+        _connection.portAuthorized = false;
+        if (networkLinkUp())
+            networkLink(false);
+        publishConnection();
+        error = nullptr;
     }
     return error;
 }
@@ -1249,17 +1333,34 @@ void Ath10kPCIDevice::wmiTimerFired(OSObject *owner, IOTimerEventSource *timer)
     }
     const char *error = self->serviceRuntime();
     if (error) {
+        if (Ath10k::deferRetryableRuntimeState(self->_wmiLive, error, Ath10k::uptimeNS() / 1000000u)) {
+            if (timer->setTimeoutMS(1) != kIOReturnSuccess)
+                self->endWMIRuntime("runtime-timer-failed");
+            return;
+        }
         self->endWMIRuntime(error);
         return;
     }
-    bool pending = self->_rxSetup.pendingMPDUs != 0;
+    Ath10k::clearRetryableRuntimeState(self->_wmiLive);
+    bool pending = self->_rxSetup.pendingMPDUs != 0 || self->_wmiLive.mmioDeferred ||
+                   self->_wmiLive.ce1RepostPending || self->_wmiLive.ce2RepostPending;
+    self->_wmiLive.mmioDeferred = false;
     if (self->_runtimeIRQArmed) {
         UInt32 summary = 0;
-        if (!self->_regs.read32(Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress, summary)) {
-            self->endWMIRuntime("runtime-irq-summary");
+        const auto summaryResult = self->_regs.read32Result(
+            Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress, summary);
+        if (summaryResult == Ath10kRegisterIO::AccessResult::Deferred) {
+            // Preserve the masked state and retry on the next short poll. A
+            // transient wake-lock contention is not grounds to reset firmware.
+            pending = true;
+        } else if (summaryResult != Ath10kRegisterIO::AccessResult::Granted) {
+            self->endWMIRuntime(summaryResult == Ath10kRegisterIO::AccessResult::Denied
+                                    ? "runtime-irq-summary-denied"
+                                    : "runtime-irq-summary-fault");
             return;
+        } else {
+            pending |= ((summary >> 8) & 0x0e) != 0;
         }
-        pending |= ((summary >> 8) & 0x0e) != 0;
         self->_runtimeIRQDeferred = pending;
         if (!pending && !self->unmaskRuntimeWorkerIRQ()) {
             self->endWMIRuntime("runtime-irq-unmask");
@@ -1283,9 +1384,11 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     if (!_wmiLive.prepared && !_wmiLive.active)
         return;
     g_wmiRuntimeLastStopReason = reason;
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: RUNTIME STOP context reason=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u first-error=%s\n",
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: RUNTIME STOP context reason=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u tx-pending=%u tx-watchdog-timeouts=%u tx-retries=%u doorbell-deferred=%u doorbell-unconfirmed=%u first-error=%s\n",
                       reason, static_cast<UInt32>(_connection.stage), _connection.securityPhase, static_cast<UInt32>(_connection.disconnect),
-                      _connection.peerCount, _connection.diagnostics.lastCommand, _connection.wmiOwned, _wmi.credits.outstanding, _connection.txOwned, _connection.error);
+                      _connection.peerCount, _connection.diagnostics.lastCommand, _connection.wmiOwned, _wmi.credits.outstanding, _connection.txOwned,
+                      _connection.dataPending, _connection.dataTimeouts, _connection.txTransientRetries, _connection.dataDoorbellDeferred,
+                      _connection.dataDoorbellUnconfirmed, _connection.error);
     ATH10K_LOG_ERROR("runtime", "stop reason=%s stage=%u error=%s wmi=%s init=%s rx-setup=%s scan=%s fw-crash=%u credits=%u rx=%u tx=%u rejected=%u quarantine=%u",
                      reason, static_cast<UInt32>(_connection.stage), _connection.error, _wmiLive.status, _wmiInit.status,
                      _rxSetup.status, _wmiScan.status, _boot.firmwareCrash, _wmi.credits.outstanding,
@@ -1301,6 +1404,11 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     _wmiLive.active = false;
     _wmiLive.prepared = false;
     _wmiLive.status = reason;
+    Ath10k::clearRetryableRuntimeState(_wmiLive);
+    _wmiLive.mmioDeferred = false;
+    _wmiLive.ce1RepostPending = _wmiLive.ce2RepostPending = false;
+    _wmiLive.ce1RepostRetryable = _wmiLive.ce2RepostRetryable = false;
+    _wmiLive.ce1RepostSinceMs = _wmiLive.ce2RepostSinceMs = 0;
     if (_rxSetup.attempted)
         _rxSetup.status = reason;
     if (_wmiVdevCreate.attempted && !_wmiVdevCreate.completed)
@@ -1323,6 +1431,7 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     // has the independent bus-master-disable verification as a fallback.
     const bool resetOK = quiesceTargetAfterBMI();
     Ath10k::wipeConnectionSecrets(_connection);
+    wipeSecurityCommand();
     if (resetOK)
         releaseTargetWake(_runtimeWakeAsserted);
     if (!wakeOK || !irqOK || !resetOK)
@@ -1392,6 +1501,54 @@ void Ath10kPCIDevice::systemWillShutdown(IOOptionBits specifier)
 
 void Ath10kPCIDevice::publishWMIRuntimeProperties()
 {
+    // Capture all INTx counters under the same lock used by runtimeIRQFilter.
+    // The lock is absent only during pre-IRQ startup, before the filter can
+    // run. Release it before IORegistry calls: property publication is not part
+    // of the interrupt critical section and remains a sequence of independent
+    // registry updates (not an atomic multi-property transaction).
+    UInt32 intxCauseReadFailureCount = 0;
+    UInt32 intxCauseDeferredCount = 0;
+    UInt32 intxCauseDeniedCount = 0;
+    UInt32 intxCauseFaultCount = 0;
+    UInt32 intxCauseAllOnesCount = 0;
+    UInt32 intxNotOursCount = 0;
+    UInt32 intxOwnedCount = 0;
+    UInt32 intxMaskFailureCount = 0;
+    if (_runtimeIRQLock) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_runtimeIRQLock);
+        intxCauseReadFailureCount = _runtimeIRQIntxCauseReadFailureCount;
+        intxCauseDeferredCount = _runtimeIRQIntxCauseDeferredCount;
+        intxCauseDeniedCount = _runtimeIRQIntxCauseDeniedCount;
+        intxCauseFaultCount = _runtimeIRQIntxCauseFaultCount;
+        intxCauseAllOnesCount = _runtimeIRQIntxCauseAllOnesCount;
+        intxNotOursCount = _runtimeIRQIntxNotOursCount;
+        intxOwnedCount = _runtimeIRQIntxOwnedCount;
+        intxMaskFailureCount = _runtimeIRQIntxMaskFailureCount;
+        IOSimpleLockUnlockEnableInterrupt(_runtimeIRQLock, state);
+    } else {
+        // Before IRQ-lock allocation the event source is not armed, so no
+        // runtimeIRQFilter writer can race these initialization-time reads.
+        intxCauseReadFailureCount = _runtimeIRQIntxCauseReadFailureCount;
+        intxCauseDeferredCount = _runtimeIRQIntxCauseDeferredCount;
+        intxCauseDeniedCount = _runtimeIRQIntxCauseDeniedCount;
+        intxCauseFaultCount = _runtimeIRQIntxCauseFaultCount;
+        intxCauseAllOnesCount = _runtimeIRQIntxCauseAllOnesCount;
+        intxNotOursCount = _runtimeIRQIntxNotOursCount;
+        intxOwnedCount = _runtimeIRQIntxOwnedCount;
+        intxMaskFailureCount = _runtimeIRQIntxMaskFailureCount;
+    }
+    setProperty("Ath10kINTxCauseReadFailureCount", static_cast<UInt64>(intxCauseReadFailureCount), 32);
+    setProperty("Ath10kINTxCauseDeferredCount", static_cast<UInt64>(intxCauseDeferredCount), 32);
+    setProperty("Ath10kINTxCauseDeniedCount", static_cast<UInt64>(intxCauseDeniedCount), 32);
+    setProperty("Ath10kINTxCauseFaultCount", static_cast<UInt64>(intxCauseFaultCount), 32);
+    setProperty("Ath10kINTxCauseAllOnesCount", static_cast<UInt64>(intxCauseAllOnesCount), 32);
+    setProperty("Ath10kINTxNotOursCount", static_cast<UInt64>(intxNotOursCount), 32);
+    setProperty("Ath10kINTxOwnedCount", static_cast<UInt64>(intxOwnedCount), 32);
+    setProperty("Ath10kINTxMaskFailureCount", static_cast<UInt64>(intxMaskFailureCount), 32);
+    setProperty("Ath10kRuntimeIRQMetadataValid", _runtimeIRQMetadataValid);
+    setProperty("Ath10kRuntimeIRQAutoDisable", _runtimeIRQAutoDisable);
+    setProperty("Ath10kRuntimeIRQProviderType", (UInt64)(_runtimeIRQProviderType < 0 ? 0xffffffffu : (UInt32)_runtimeIRQProviderType), 32);
+    setProperty("Ath10kRuntimeIRQProviderTypeName", _runtimeIRQProviderType == kIOInterruptTypeLevel ? "level" : (_runtimeIRQProviderType == kIOInterruptTypeEdge ? "edge" : ((_runtimeIRQProviderType & kIOInterruptTypePCIMessaged) ? "pci-messaged" : "unknown")));
     Ath10k::RegulatoryPolicy scanPolicy = _regulatory;
     if (_wmiScan.scanCountryValid) {
         const auto *requested = Ath10k::regulatoryCountry(_wmiScan.scanCountry);
@@ -1426,6 +1583,12 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIVdevCreateElapsedMs", _wmiVdevCreate.elapsedMs, 64);
     setProperty("Ath10kRxSetupStage", _rxSetup.stage, 32);
     setProperty("Ath10kRxSetupStatus", _rxSetup.status);
+    setProperty("Ath10kRxSetupTxIndexReadAttempts", _rxSetup.txIndexReadAttempts, 32);
+    setProperty("Ath10kRxSetupTxIndexReadFailures", _rxSetup.txIndexReadFailures, 32);
+    setProperty("Ath10kRxSetupTxIndexUnexpectedReads", _rxSetup.txIndexUnexpectedReads, 32);
+    setProperty("Ath10kRxSetupTxIndexLastCE", _rxSetup.txIndexLastCE, 32);
+    setProperty("Ath10kRxSetupTxIndexLastValue", _rxSetup.txIndexLastValue, 32);
+    setProperty("Ath10kRxSetupTxIndexLastReadSucceeded", _rxSetup.txIndexLastReadSucceeded);
     setProperty("Ath10kRxSetupTransportSucceeded", _rxSetup.completed);
     setProperty("Ath10kRxFilterBarrierReplied", _filterEcho.replyReceived);
     setProperty("Ath10kHTTVersionMajor", _rxSetup.major, 32);
@@ -1435,6 +1598,20 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kHTTRxPoolDone", _rxSetup.rxDone, 32);
     setProperty("Ath10kHTTRxPoolPosted", Ath10k::kHTTRxPosted, 32);
     setProperty("Ath10kHTTRxRingDMAOwned", _rxSetup.ringOwned);
+    UInt32 httRxChunksAllocated = 0;
+    for (const auto &chunk : _httRxPool)
+        if (chunk.allocated())
+            ++httRxChunksAllocated;
+    setProperty("Ath10kHTTRxPoolChunks", Ath10k::kHTTRxChunks, 32);
+    setProperty("Ath10kHTTRxPoolChunkBytes", Ath10k::kHTTRxChunkBytes, 32);
+    setProperty("Ath10kHTTRxPoolChunksAllocated", httRxChunksAllocated, 32);
+    setProperty("Ath10kHTTRxAllocationAttempts", _rxSetup.allocationAttempts, 32);
+    setProperty("Ath10kHTTRxAllocationBuffer", _rxSetup.allocationBuffer);
+    setProperty("Ath10kHTTRxAllocationChunk", _rxSetup.allocationChunk, 32);
+    setProperty("Ath10kHTTRxAllocationFailure", _rxSetup.allocationFailure);
+    setProperty("Ath10kHTTRxAllocationStatus", _rxSetup.allocationStatus, 32);
+    setProperty("Ath10kHTTRxAllocationBytes", _rxSetup.allocationBytes, 64);
+    setProperty("Ath10kHTTRxAllocationPhysical", _rxSetup.allocationPhysical, 64);
     setProperty("Ath10kRegulatoryCountry", _regulatory.country ? _regulatory.country->alpha2 : "invalid");
     setProperty("Ath10kRegulatoryStatus", _regulatory.status);
     setProperty("Ath10kRegulatoryIndoor", _regulatory.indoor);
@@ -1461,6 +1638,22 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIRuntimeRawCount", _wmiLive.rawCount, 32);
     setProperty("Ath10kWMIRuntimeRawCE1", _wmiLive.rawCE1, 32);
     setProperty("Ath10kWMIRuntimeRawCE2", _wmiLive.rawCE2, 32);
+    setProperty("Ath10kWMIRuntimeLastEndpointCE1", _wmiLive.lastEndpointCE1, 8);
+    setProperty("Ath10kWMIRuntimeLastEndpointCE2", _wmiLive.lastEndpointCE2, 8);
+    setProperty("Ath10kWMIRuntimeLastPayloadByteCE1", _wmiLive.lastPayloadByteCE1, 8);
+    setProperty("Ath10kWMIRuntimeLastPayloadByteCE2", _wmiLive.lastPayloadByteCE2, 8);
+    setProperty("Ath10kHTTRuntimeLastType", _wmiLive.lastHTTType, 8);
+    setProperty("Ath10kHTTRuntimeFrames", _wmiLive.httFrames, 32);
+    setProperty("Ath10kHTTRuntimeRejected", _wmiLive.httRejected, 32);
+    setProperty("Ath10kHTTRuntimeFramesCE1", _wmiLive.httFramesCE1, 32);
+    setProperty("Ath10kHTTRuntimeFramesCE2", _wmiLive.httFramesCE2, 32);
+    setProperty("Ath10kHTTRuntimeRejectedCE1", _wmiLive.httRejectedCE1, 32);
+    setProperty("Ath10kHTTRuntimeRejectedCE2", _wmiLive.httRejectedCE2, 32);
+    setProperty("Ath10kHTTRuntimeLastCE", _wmiLive.lastHTTCE, 8);
+    setProperty("Ath10kHTTRuntimeLastEndpoint", _wmiLive.lastHTTEndpoint, 8);
+    setProperty("Ath10kHTTRuntimeLastBytes", _wmiLive.lastHTTBytes, 32);
+    setProperty("Ath10kHTTRuntimeLastPayloadBytes", _wmiLive.lastHTTPayloadBytes, 32);
+    setProperty("Ath10kHTTRuntimeLastReject", _wmiLive.lastHTTReject);
     setProperty("Ath10kWMIRuntimeRawMgmt", _wmiLive.rawMgmt, 32);
     setProperty("Ath10kWMIRuntimeRejected", _wmiLive.rejected, 32);
     setProperty("Ath10kWMIScanChannelsAttempted", _wmiScanChannels.attempted);
@@ -1568,6 +1761,15 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kHTTRxDoneTimeouts", _rxSetup.rxDoneTimeouts, 32);
     setProperty("Ath10kHTTRxDoneLastBuffer", _rxSetup.rxDoneLastBuffer, 32);
     setProperty("Ath10kHTTRxDoneLastAttention", _rxSetup.rxDoneLastAttention, 32);
+    setProperty("Ath10kHTTRxDoneFirstBuffer", _rxSetup.rxDoneFirstBuffer, 32);
+    setProperty("Ath10kHTTRxDoneFirstAttention", _rxSetup.rxDoneFirstAttention, 32);
+    setProperty("Ath10kHTTRxDoneFirstInfo", _rxSetup.rxDoneFirstInfo, 32);
+    setProperty("Ath10kHTTRxDoneLastInfo", _rxSetup.rxDoneLastInfo, 32);
+    setProperty("Ath10kHTTRxDoneScanLastBuffer", _rxSetup.rxDoneScanLastBuffer, 32);
+    setProperty("Ath10kHTTRxDoneScanLastAttention", _rxSetup.rxDoneScanLastAttention, 32);
+    setProperty("Ath10kHTTRxRingHostWriteIndex", _rxSetup.ringHostWriteIndex, 32);
+    setProperty("Ath10kHTTRxRingFirstAddress", _rxSetup.ringFirstAddress, 32);
+    setProperty("Ath10kHTTRxRingLastAddress", _rxSetup.ringLastAddress, 32);
     setProperty("Ath10kBSSCapacity", Ath10k::kWMIBSSMax, 32);
     setProperty("Ath10kBSSCount", _wmiBSS.count, 32);
     setProperty("Ath10kBSSAccepted", _wmiBSS.accepted, 32);
@@ -1582,7 +1784,12 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kBSSLastStatus", _wmiBSS.lastStatus, 32);
     setProperty("Ath10kBSSLastChannel", _wmiBSS.lastChannel, 32);
     setProperty("Ath10kBSSLastBytes", _wmiBSS.lastBytes, 32);
-    for (UInt32 i = 0; i < _wmiBSS.count && i < Ath10k::kWMIBSSMax; ++i) {
+    // 邻近 AP 的 SSID/BSSID 是隐私数据，IORegistry 默认对所有本地用户可读，
+    // 因此明细默认不发布，只留统计计数；需要现场调试时用 Info.plist 的
+    // Ath10kPublishBSSDetails=true 显式打开。配套 App 走 UserClient 的 BSS
+    // 请求拿列表，不依赖这些属性。
+    setProperty("Ath10kPublishBSSDetails", _publishBSSDetails);
+    for (UInt32 i = 0; _publishBSSDetails && i < _wmiBSS.count && i < Ath10k::kWMIBSSMax; ++i) {
         const auto &entry = _wmiBSS.entries[i];
         char ssid[129] {};
         Ath10k::formatWMISSID(entry, ssid);
@@ -1611,6 +1818,9 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIRuntimeActive", _wmiLive.active);
     setProperty("Ath10kWMIRuntimeStatus", _wmiLive.status);
     setProperty("Ath10kWMIRuntimeLastStopReason", g_wmiRuntimeLastStopReason);
+    setProperty("Ath10kWMIRuntimeStateRetries", (UInt64)_wmiLive.stateRetries, 32);
+    setProperty("Ath10kWMIRuntimeStateRetryReason", _wmiLive.stateRetryReason ? _wmiLive.stateRetryReason : "none");
+    setProperty("Ath10kWMIRuntimeRepostPending", _wmiLive.ce1RepostPending || _wmiLive.ce2RepostPending);
     setProperty("Ath10kWMIRuntimeMode", _wmiLive.active ? (_runtimeIRQArmed ? (_irqMessaged ? "msi-worker-with-timer" : "intx-worker-with-timer") : "polling") : "inactive");
     setProperty("Ath10kRuntimeStatus", _runtimeStatus);
     setProperty("Ath10kRuntimeActive", _runtimeActive);
@@ -1621,6 +1831,10 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     // while the runtime MSI/INTx worker is active.
     setProperty("Ath10kBootstrapIRQEnabled", _irqEnabled);
     setProperty("Ath10kRuntimeIRQEventSourcePresent", _runtimeIRQ != nullptr);
+    setProperty("Ath10kRuntimeIRQMetadataValid", _runtimeIRQMetadataValid);
+    setProperty("Ath10kRuntimeIRQAutoDisable", _runtimeIRQAutoDisable);
+    setProperty("Ath10kRuntimeIRQProviderType", (UInt64)(_runtimeIRQProviderType < 0 ? 0xffffffffu : (UInt32)_runtimeIRQProviderType), 32);
+    setProperty("Ath10kRuntimeIRQProviderTypeName", _runtimeIRQProviderType == kIOInterruptTypeLevel ? "level" : (_runtimeIRQProviderType == kIOInterruptTypeEdge ? "edge" : ((_runtimeIRQProviderType & kIOInterruptTypePCIMessaged) ? "pci-messaged" : "unknown")));
     setProperty("Ath10kRuntimeIRQArmed", _runtimeIRQArmed);
     setProperty("Ath10kRuntimeIRQMaskFailed", _runtimeIRQLock && runtimeIRQMaskFailure());
     setProperty("Ath10kRuntimeInterruptsEnabled", _runtimeInterruptsEnabled);
@@ -1645,6 +1859,7 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
 {
     const UInt32 ce = Ath10k::kBMICENumToHost;
     const UInt32 entries = Ath10k::kCEHostConfig[ce].dstEntries;
+    _wmiLive.ce1RepostRetryable = false;
     if (!_runtimeActive || !_runtimeCE1Armed || !_htcReadyBuffer.allocated() || !_ceDstRings[ce].allocated() || entries == 0 || _runtimeRxSlot >= entries || _runtimeRxNext >= entries) {
         ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-repost-prerequisite active=%u armed=%u slot=%u next=%u entries=%u",
                             _runtimeActive, _runtimeCE1Armed, _runtimeRxSlot, _runtimeRxNext, entries);
@@ -1653,6 +1868,7 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
 
     Ath10k::CESnapshot snapshot {};
     if (!Ath10k::readCESnapshot(_regs, ce, snapshot) || !validateBMIPipeStructure(ce, snapshot) || snapshot.dstWriteIndex >= entries || snapshot.currentDstRead >= entries || snapshot.dstWriteIndex != _runtimeRxNext) {
+        _wmiLive.ce1RepostRetryable = true;
         ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-repost-state ce=%u write=%u expected-next=%u read=%u entries=%u",
                             ce, snapshot.dstWriteIndex, _runtimeRxNext, snapshot.currentDstRead, entries);
         return false;
@@ -1661,6 +1877,7 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
     auto *ring = reinterpret_cast<Ath10k::CEDescriptor32 *>(
         _ceDstRings[ce].virtualAddress());
     if (!_ceDstRings[ce].syncFromDevice() || ring[_runtimeRxSlot].nbytes == 0 || ring[_runtimeRxSlot].address != static_cast<UInt32>(_htcReadyBuffer.dmaAddress())) {
+        _wmiLive.ce1RepostRetryable = true;
         ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-repost-descriptor slot=%u nbytes=%u address=0x%08x expected=0x%08x",
                             _runtimeRxSlot, ring[_runtimeRxSlot].nbytes, ring[_runtimeRxSlot].address,
                             static_cast<UInt32>(_htcReadyBuffer.dmaAddress()));
@@ -2106,9 +2323,9 @@ bool Ath10kPCIDevice::runWMIBootstrap()
             ++_wmi.rxCount;
             if (_wmi.serviceReady) {
                 _wmi.status = "service-ready-before-reset";
-                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: WMI SERVICE_READY VERIFIED event=%u build=0x%x abi=0x%x chains=%u mem-requests=%u reg-tlv-bytes=%u reg-tlv-count=%u; preparing WMI_INIT\n",
-                                  _wmi.eventId, _wmi.fwBuild, _wmi.abi0, _wmi.rfChains, _wmi.memoryRequests,
-                                  _wmi.regCapsBytes, _wmi.regCapsCount);
+                ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: WMI SERVICE_READY VERIFIED event=%u build=0x%x abi=0x%x chains=%u mem-requests=%u reg-tlv-bytes=%u reg-tlv-count=%u; preparing WMI_INIT\n",
+                                         _wmi.eventId, _wmi.fwBuild, _wmi.abi0, _wmi.rfChains, _wmi.memoryRequests,
+                                         _wmi.regCapsBytes, _wmi.regCapsCount);
                 return true;
             }
             ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: WMI SERVICE_AVAILABLE VERIFIED count=%u bits=%u; awaiting SERVICE_READY\n",
@@ -2143,13 +2360,27 @@ bool Ath10kPCIDevice::repostWMIBuffer()
     const char *priorStatus = _wmi.status;
     const UInt32 ce = 2, entries = Ath10k::kCEHostConfig[ce].dstEntries;
     _wmi.status = "wmi-repost-state-invalid";
+    _wmiLive.ce2RepostRetryable = false;
     Ath10k::CESnapshot snap {};
-    if (!_wmi.rxOwned || _wmi.slot >= entries || _wmi.next >= entries || !Ath10k::readCESnapshot(_regs, ce, snap) || !validateBMIPipeStructure(ce, snap) || snap.dstWriteIndex != _wmi.next || snap.currentDstRead >= entries || !_ceDstRings[ce].syncFromDevice())
+    if (!_wmi.rxOwned || _wmi.slot >= entries || _wmi.next >= entries)
         return false;
+    if (!Ath10k::readCESnapshot(_regs, ce, snap) || !validateBMIPipeStructure(ce, snap) || snap.dstWriteIndex != _wmi.next || snap.currentDstRead >= entries) {
+        _wmiLive.ce2RepostRetryable = true;
+        _wmi.status = priorStatus;
+        return false;
+    }
+    if (!_ceDstRings[ce].syncFromDevice()) {
+        _wmiLive.ce2RepostRetryable = true;
+        _wmi.status = priorStatus;
+        return false;
+    }
     auto *ring = reinterpret_cast<Ath10k::CEDescriptor32 *>(_ceDstRings[ce].virtualAddress());
     auto *old = &ring[_wmi.slot];
-    if (!old->nbytes || old->address != static_cast<UInt32>(_wmiRxBuffer.dmaAddress()))
+    if (!old->nbytes || old->address != static_cast<UInt32>(_wmiRxBuffer.dmaAddress())) {
+        _wmiLive.ce2RepostRetryable = true;
+        _wmi.status = priorStatus;
         return false;
+    }
     const UInt32 slot = _wmi.next, next = Ath10k::ceRingNext(slot, entries);
     bzero(old, sizeof(*old));
     auto *desc = &ring[slot];
@@ -2323,7 +2554,7 @@ bool Ath10kPCIDevice::runWMIInit()
             _wmiInit.completed = true;
             _htcCreditFlowDeferred = false;
             _wmiInit.status = "ready-and-credit-returned";
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: WMI INIT PASS READY status=0 credit-returned=yes waited=%u ms\n", _wmiInit.waitMs);
+            ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: WMI INIT PASS READY status=0 credit-returned=yes waited=%u ms\n", _wmiInit.waitMs);
             return true;
         }
         if (_wmiInit.waitMs >= 5000) {
@@ -2350,8 +2581,10 @@ const char *Ath10kPCIDevice::serviceWMIEcho(UInt64 nowMs)
         Ath10k::CESnapshot snap {};
         const UInt32 entries = Ath10k::kCEHostConfig[3].srcEntries;
         _wmiEcho.status = "wmi-echo-ce3-state";
-        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != _wmiInit.txNext || !_ceSrcRings[3].syncFromDevice())
+        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != _wmiInit.txNext || !_ceSrcRings[3].syncFromDevice()) {
+            _wmiEcho.attempted = false;
             return _wmiEcho.status;
+        }
         // INIT has been consumed and the CE3 ring is idle: its retained DMA
         // buffer can now hold ECHO. The allocation remains retained until reset.
         _wmiEcho.status = "wmi-echo-build";
@@ -2402,10 +2635,52 @@ const char *Ath10kPCIDevice::serviceWMIEcho(UInt64 nowMs)
     if (_wmiEcho.txConsumed && _wmiEcho.replyReceived && _wmiEcho.creditReturned) {
         _wmiEcho.completed = true;
         _wmiEcho.status = "reply-and-credit-returned";
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: WMI ECHO PASS cookie=0x%08x tx-consumed=yes reply=yes credit-returned=yes elapsed=%llu ms\n",
-                          _wmiEcho.cookie, static_cast<unsigned long long>(_wmiEcho.elapsedMs));
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: WMI ECHO PASS cookie=0x%08x tx-consumed=yes reply=yes credit-returned=yes elapsed=%llu ms\n",
+                                 _wmiEcho.cookie, static_cast<unsigned long long>(_wmiEcho.elapsedMs));
     }
     return nullptr;
+}
+
+bool Ath10kPCIDevice::allocateHTTRxPool()
+{
+    auto &s = _rxSetup;
+    auto fail = [&s](const char *buffer, UInt32 chunk, const Ath10kDMABuffer &failed) {
+        s.allocationBuffer = buffer;
+        s.allocationChunk = chunk;
+        s.allocationFailure = failed.allocationFailure();
+        s.allocationStatus = static_cast<UInt32>(failed.allocationFailureStatus());
+        s.allocationBytes = failed.allocationFailureRequestedBytes();
+        s.allocationPhysical = failed.allocationFailurePhysicalAddress();
+    };
+    if (!_httRxIndex.allocated() && !_httRxIndex.allocate(8, 8, _dmaMapper)) {
+        fail("index", 0xffffffffu, _httRxIndex);
+        return false;
+    }
+    if (!_httRxRing.allocated() && !_httRxRing.allocate(Ath10k::kHTTRingEntries * 4, 8, _dmaMapper)) {
+        fail("ring", 0xffffffffu, _httRxRing);
+        return false;
+    }
+    for (UInt32 i = 0; i < Ath10k::kHTTRxChunks; ++i) {
+        auto &chunk = _httRxPool[i];
+        if (chunk.allocated())
+            continue;
+        // The card is 32-bit only and this machine has no IOMapper. Keep every
+        // mapping in the 64 KiB class that CE rings already prove, and fall
+        // back to a physical placement below 4 GiB when the unrestricted
+        // allocation cannot be expressed as one contiguous 32-bit span.
+        if (!chunk.allocate(Ath10k::kHTTRxChunkBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload) &&
+            !chunk.allocate(Ath10k::kHTTRxChunkBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload, 32)) {
+            fail("pool", i, chunk);
+            return false;
+        }
+    }
+    s.allocationBuffer = "none";
+    s.allocationChunk = 0xffffffffu;
+    s.allocationFailure = "none";
+    s.allocationStatus = 0;
+    s.allocationBytes = 0;
+    s.allocationPhysical = 0;
+    return true;
 }
 
 const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
@@ -2433,24 +2708,47 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
     auto &buffer = ce == 3 ? _wmiTxBuffer : _httTxBuffer;
     if (!s.submitted) {
         if (s.stage == 4) {
+            if (s.allocationRetryMs) {
+                if (nowMs < s.allocationRetryMs)
+                    return nullptr;
+                s.allocationRetryMs = 0;
+            }
             // One diagnostic pool, never recycled or rewritten while DMA is live.
-            const UInt64 poolBytes = UInt64(Ath10k::kHTTRxPosted) * Ath10k::kHTTRxBufferBytes;
-            if (!_httRxIndex.allocate(8, 8, _dmaMapper) || !_httRxRing.allocate(Ath10k::kHTTRingEntries * 4, 8, _dmaMapper) || !_httRxPool.allocate(poolBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload))
+            if (!allocateHTTRxPool()) {
+                ++s.allocationAttempts;
+                s.status = "htt-rx-allocation-retry";
+                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: HTT RX allocation retry %u/%u buffer=%s chunk=%u failure=%s status=0x%x bytes=%llu physical=0x%llx\n",
+                                  s.allocationAttempts, Ath10k::kHTTRxAllocationAttempts, s.allocationBuffer, s.allocationChunk,
+                                  s.allocationFailure, s.allocationStatus,
+                                  static_cast<unsigned long long>(s.allocationBytes),
+                                  static_cast<unsigned long long>(s.allocationPhysical));
+                if (s.allocationAttempts < Ath10k::kHTTRxAllocationAttempts) {
+                    s.allocationRetryMs = nowMs + Ath10k::kHTTRxAllocationRetryMs;
+                    return nullptr;
+                }
                 return "htt-rx-allocation";
-            if (!Ath10k::dmaSpan32(_httRxPool.dmaAddress(), poolBytes) || !Ath10k::dmaSpan32(_httRxRing.dmaAddress(), _httRxRing.length()) || !Ath10k::dmaSpan32(_httRxIndex.dmaAddress(), _httRxIndex.length()))
+            }
+            for (const auto &chunk : _httRxPool)
+                if (!Ath10k::dmaSpan32(chunk.dmaAddress(), chunk.length()))
+                    return "htt-rx-address";
+            if (!Ath10k::dmaSpan32(_httRxRing.dmaAddress(), _httRxRing.length()) || !Ath10k::dmaSpan32(_httRxIndex.dmaAddress(), _httRxIndex.length()))
                 return "htt-rx-address";
             auto *ring = static_cast<UInt8 *>(_httRxRing.virtualAddress());
-            auto *pool = static_cast<UInt8 *>(_httRxPool.virtualAddress());
             bzero(ring, static_cast<size_t>(_httRxRing.length()));
-            bzero(pool, static_cast<size_t>(poolBytes));
-            for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
-                s.bufferIds[i] = static_cast<UInt16>(i);
-                s.addresses[i] = static_cast<UInt32>(_httRxPool.dmaAddress() + UInt64(i) * Ath10k::kHTTRxBufferBytes);
+            for (auto &chunk : _httRxPool) {
+                bzero(chunk.virtualAddress(), static_cast<size_t>(chunk.length()));
+                if (!chunk.syncForDevice())
+                    return "htt-rx-sync";
             }
-            for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i)
-                Ath10k::htcWriteLE32(ring + 4 * i, static_cast<UInt32>(_httRxPool.dmaAddress() + UInt64(i) * Ath10k::kHTTRxBufferBytes));
+            for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
+                const auto &chunk = _httRxPool[Ath10k::httRxChunkOf(i)];
+                const UInt64 address = chunk.dmaAddress() + UInt64(Ath10k::httRxChunkOffset(i)) * Ath10k::kHTTRxBufferBytes;
+                s.bufferIds[i] = static_cast<UInt16>(i);
+                s.addresses[i] = static_cast<UInt32>(address);
+                Ath10k::htcWriteLE32(ring + 4 * i, static_cast<UInt32>(address));
+            }
             Ath10k::htcWriteLE32(static_cast<UInt8 *>(_httRxIndex.virtualAddress()), Ath10k::kHTTRxPosted);
-            if (!_httRxPool.syncForDevice() || !_httRxRing.syncForDevice() || !_httRxIndex.syncForDevice())
+            if (!_httRxRing.syncForDevice() || !_httRxIndex.syncForDevice())
                 return "htt-rx-sync";
         }
         Ath10k::CESnapshot snap {};
@@ -2498,8 +2796,38 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: RX SETUP SUBMITTED stage=%u CE%u bytes=%u\n", s.stage, ce, bytes);
     }
     UInt32 read = 0xffffffffu;
-    if (!_regs.read32(Ath10k::ceBaseAddress(ce) + Ath10k::kCECurrentSrcRead, read) || (read != s.txSlot && read != s.txNext))
-        return "rx-setup-tx-index";
+    const bool readOK = _regs.read32(Ath10k::ceBaseAddress(ce) + Ath10k::kCECurrentSrcRead, read);
+    ++s.txIndexReadAttempts;
+    s.txIndexLastCE = ce;
+    s.txIndexLastValue = read;
+    s.txIndexLastReadSucceeded = readOK;
+    const bool indexExpected = readOK && (read == s.txSlot || read == s.txNext);
+    if (!indexExpected) {
+        if (!readOK)
+            ++s.txIndexReadFailures;
+        else
+            ++s.txIndexUnexpectedReads;
+        s.status = "waiting-for-tx-index";
+        const UInt64 elapsedMs = nowMs - s.startedMs;
+        if (elapsedMs >= 5000) {
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error,
+                              "Ath10kMac: RX SETUP TX INDEX TIMEOUT stage=%u CE%u read-ok=%s read=%u slot=%u next=%u attempts=%u read-failures=%u unexpected=%u elapsed=%llu ms DMA ownership retained until runtime quiesce\n",
+                              s.stage, ce, readOK ? "yes" : "no", read, s.txSlot, s.txNext,
+                              s.txIndexReadAttempts, s.txIndexReadFailures, s.txIndexUnexpectedReads,
+                              static_cast<unsigned long long>(elapsedMs));
+            return readOK ? "rx-setup-tx-index-timeout" : "rx-setup-tx-index-read-timeout";
+        }
+        if (s.txIndexReadAttempts == 1 || (s.txIndexReadAttempts % 1000u) == 0) {
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn,
+                              "Ath10kMac: RX SETUP TX INDEX pending stage=%u CE%u read-ok=%s read=%u slot=%u next=%u attempts=%u elapsed=%llu ms\n",
+                              s.stage, ce, readOK ? "yes" : "no", read, s.txSlot, s.txNext,
+                              s.txIndexReadAttempts, static_cast<unsigned long long>(elapsedMs));
+        }
+        // The doorbell may already have transferred descriptor ownership.
+        // Do not rewrite/repost it or advance the stage on an uncertain sample.
+        return nullptr;
+    }
+    s.status = "waiting-for-setup-stage";
     const bool consumed = read == s.txNext;
     const bool creditsOK = ce != 3 || !_wmi.credits.outstanding;
     const bool responseOK = (s.stage != 2 || _filterEcho.replyReceived) && (s.stage != 3 || s.versionReceived);
@@ -2523,9 +2851,10 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
 
 const char *Ath10kPCIDevice::serviceHTTRx()
 {
+    _rxDefrag.syncPeerIdentityGenerations(_connection);
     auto &s = _rxSetup;
     UInt32 processed = 0;
-    bool poolSynced = false;
+    bool poolSynced[Ath10k::kHTTRxChunks] {};
     bool waitingForDone = false;
     if (s.pendingMPDUs > s.pendingHigh)
         s.pendingHigh = s.pendingMPDUs;
@@ -2563,7 +2892,7 @@ const char *Ath10kPCIDevice::serviceHTTRx()
     return nullptr;
 }
 
-const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
+const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxChunks])
 {
     auto &s = _rxSetup;
     if (!s.pendingMPDUs)
@@ -2578,9 +2907,15 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
     // on the IOService. Never place an aggregate-sized array on the kernel
     // stack, even though the ring itself has 1023 posted entries.
     static constexpr UInt32 kServiceBuffers = 256;
-    UInt16 ids[kServiceBuffers] {};
-    UInt16 lengths[kServiceBuffers] {}, peers[kServiceBuffers] {};
-    UInt8 statuses[kServiceBuffers] {}, chainCounts[kServiceBuffers] {};
+    // 5 个 256 元素数组（约 2 KB）挂在 IOService 上：它们在每次调用开头被
+    // 整体重置，没有跨调用状态，但留在栈上会吃掉中断/RX worker 的栈预算。
+    bzero(&_rxServiceScratch, sizeof(_rxServiceScratch));
+    auto &ids = _rxServiceScratch.ids;
+    auto &lengths = _rxServiceScratch.lengths;
+    auto &peers = _rxServiceScratch.peers;
+    auto &peerGenerations = _rxServiceScratch.peerGenerations;
+    auto &statuses = _rxServiceScratch.statuses;
+    auto &chainCounts = _rxServiceScratch.chainCounts;
     UInt32 count = 0, logical = 0, metadataConsumed = 0;
     bool last = false, splitMPDU = false;
     bzero(_rxServiceData, sizeof(_rxServiceData));
@@ -2596,12 +2931,13 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
                 return static_cast<const UInt8 *>(nullptr);
             return static_cast<const UInt8 *>(_httRecycled[id].virtualAddress());
         }
-        if (!poolSynced) {
-            if (!_httRxPool.syncFromDevice())
+        const UInt32 chunkIndex = Ath10k::httRxChunkOf(id);
+        if (!poolSynced[chunkIndex]) {
+            if (!_httRxPool[chunkIndex].syncFromDevice())
                 return static_cast<const UInt8 *>(nullptr);
-            poolSynced = true;
+            poolSynced[chunkIndex] = true;
         }
-        return static_cast<const UInt8 *>(_httRxPool.virtualAddress()) + UInt64(id) * Ath10k::kHTTRxBufferBytes;
+        return static_cast<const UInt8 *>(_httRxPool[chunkIndex].virtualAddress()) + UInt64(Ath10k::httRxChunkOffset(id)) * Ath10k::kHTTRxBufferBytes;
     };
     while (logical < kServiceBuffers && !last) {
         const UInt32 firstSlot = (s.readIndex + count) & (Ath10k::kHTTRingEntries - 1);
@@ -2636,6 +2972,7 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
         const UInt32 fragments = 1u + chain;
         statuses[logical] = s.mpduStatus[metadataSlot];
         peers[logical] = s.mpduPeer[metadataSlot];
+        peerGenerations[logical] = s.mpduPeerGeneration[metadataSlot];
         lengths[logical] = s.rxMode == 2 ? s.completionLengths[metadataSlot] : 0;
         chainCounts[logical] = static_cast<UInt8>(chain);
         for (UInt32 part = 0; part < fragments; ++part) {
@@ -2672,15 +3009,46 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
     // Every MSDU through LAST belongs to this single metadata entry.
     if (s.rxMode != 2)
         metadataConsumed = 1;
+    // Validate the software completion count before opening a defrag
+    // transaction or touching the refill path.
+    if (s.rxMode == 2) {
+        if (s.pendingMPDUs < metadataConsumed)
+            return "htt-paddr-pending-underflow";
+    } else if (!s.pendingMPDUs) {
+        return "htt-rx-pending-underflow";
+    }
     _rxBatch.reset();
     _rxBatch.fragment = s.completionFragment[s.statusRead];
-    for (UInt32 n = 0; n < logical; ++n) {
+    _rxBatch.transactional = true;
+    _rxServiceScratch.firstDescriptorValid = false;
+    _rxDefrag.beginTransaction();
+    // RX indications are queued before their DMA completions are consumed.
+    // If PEER_UNMAP/REMAP was parsed in between, the indication's captured
+    // generation is stale even if firmware has already reused the numeric ID.
+    // Drop the whole transactional batch before defrag or packet delivery; the
+    // DMA buffers are still refilled and ownership is committed below.
+    bool stalePeerIdentity = false;
+    for (UInt32 n = 0; n < logical; ++n)
+        if (peerGenerations[n] != Ath10k::peerIdentityGeneration(_connection, peers[n])) {
+            stalePeerIdentity = true;
+            Ath10k::rxBatchDrop(_connection, _rxBatch, Ath10k::ConnectionState::Peer);
+        }
+    if (stalePeerIdentity)
+        _rxBatch.failed = true;
+    UInt32 assemblyBytesUsed = 0;
+    auto abortRXStage = [&]() {
+        _rxDefrag.cancelTransaction();
+        _rxBatch.wipe();
+        if (assemblyBytesUsed)
+            AthSecurity::wipe(_rxAssembly, assemblyBytesUsed);
+    };
+    for (UInt32 n = 0; !stalePeerIdentity && n < logical; ++n) {
         const UInt32 fragments = 1u + chainCounts[n];
         // Scratch lives on the IOService instance, not the kernel stack.
         if (fragments * Ath10k::kHTTRxBufferBytes > sizeof(_rxAssembly)) {
-            ++_connection.rxChainDrops;
+            ++_rxServiceScratch.rxChainDrops;
             _rxBatch.failed = true;
-            Ath10k::rxDrop(_connection, Ath10k::ConnectionState::Length);
+            Ath10k::rxBatchDrop(_connection, _rxBatch, Ath10k::ConnectionState::Length);
             continue;
         }
         UInt32 base = 0;
@@ -2688,44 +3056,58 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
             base += 1u + chainCounts[prior];
         const UInt8 *assembled = _rxServiceData[base];
         if (fragments == 1)
-            ++_perf.rxDirect;
+            ++_rxServiceScratch.rxDirect;
         else {
-            ++_perf.rxAssembly;
+            ++_rxServiceScratch.rxAssembly;
             assembled = _rxAssembly;
             for (UInt32 part = 0; part < fragments; ++part) {
                 const UInt8 *data = bufferData(ids[base + part]);
-                if (!data)
+                if (!data) {
+                    abortRXStage();
                     return "htt-rx-buffer-sync";
+                }
                 bcopy(data, _rxAssembly + part * Ath10k::kHTTRxBufferBytes, Ath10k::kHTTRxBufferBytes);
+                const UInt32 copied = (part + 1) * Ath10k::kHTTRxBufferBytes;
+                if (copied > assemblyBytesUsed)
+                    assemblyBytesUsed = copied;
             }
         }
         // Peer, sequence and TID in MPDU start belong to the first MSDU;
         // continuations must not contribute fictitious BA sequences/peers.
         if (!n && statuses[n] == 1) {
-            Ath10k::recordRxBlockAck(_connection, assembled);
-            Ath10k::recordRXRate(_perf.rate, assembled, fragments * Ath10k::kHTTRxBufferBytes);
+            bcopy(assembled, _rxServiceScratch.firstDescriptor,
+                  sizeof(_rxServiceScratch.firstDescriptor));
+            _rxServiceScratch.firstDescriptorBytes = fragments * Ath10k::kHTTRxBufferBytes;
+            _rxServiceScratch.firstDescriptorValid = true;
         }
         const UInt32 available = fragments * Ath10k::kHTTRxBufferBytes;
         // Only PADDR and FRAG synthesize status 8 from FW_RX_DESC_INFO0_DISCARD.
         deliverNetworkRX(assembled, statuses[n], peers[n], lengths[n], available,
                          s.rxMode == 2 || _rxBatch.fragment);
-        if (chainCounts[n])
-            _connection.rxChainedBuffers += chainCounts[n];
     }
-    finishNetworkRX();
+    // Do not publish the staged RX batch yet. Refill allocation, DMA sync,
+    // ring writeback and index publication below can still fail; publishing
+    // before those operations commit would deliver the same MPDU again when
+    // the unchanged completion is retried by the runtime worker.
     // Original contiguous pool stays mapped and is never rewritten. Each buffer
     // migrates to a separate DMA mapping after its first explicit completion.
     // This avoids synchronizing CPU zeros over still-device-owned neighbours
     // when IODMACommand uses a bounce buffer for the original pool.
     for (UInt32 n = 0; n < count; ++n) {
         auto &buffer = _httRecycled[ids[n]];
-        if (!buffer.allocated() && !buffer.allocate(Ath10k::kHTTRxBufferBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload))
+        if (!buffer.allocated() && !buffer.allocate(Ath10k::kHTTRxBufferBytes, 128, _dmaMapper, Ath10kDMABuffer::Role::Payload)) {
+            abortRXStage();
             return "htt-refill-allocation";
-        if (!Ath10k::dmaSpan32(buffer.dmaAddress(), Ath10k::kHTTRxBufferBytes))
+        }
+        if (!Ath10k::dmaSpan32(buffer.dmaAddress(), Ath10k::kHTTRxBufferBytes)) {
+            abortRXStage();
             return "htt-refill-address";
+        }
         bzero(buffer.virtualAddress(), Ath10k::kHTTRxBufferBytes);
-        if (!buffer.syncForDevice())
+        if (!buffer.syncForDevice()) {
+            abortRXStage();
             return "htt-refill-buffer-sync";
+        }
     }
     auto *ring = static_cast<UInt8 *>(_httRxRing.virtualAddress());
     for (UInt32 n = 0; n < count; ++n) {
@@ -2733,13 +3115,17 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
         Ath10k::htcWriteLE32(ring + 4 * slot, static_cast<UInt32>(_httRecycled[ids[n]].dmaAddress()));
         s.bufferIds[slot] = ids[n];
     }
-    if (!_httRxRing.syncForDevice())
+    if (!_httRxRing.syncForDevice()) {
+        abortRXStage();
         return "htt-refill-ring-sync";
+    }
     OSSynchronizeIO();
     const UInt32 next = (s.writeIndex + count) & (Ath10k::kHTTRingEntries - 1);
     Ath10k::htcWriteLE32(static_cast<UInt8 *>(_httRxIndex.virtualAddress()), next);
-    if (!_httRxIndex.syncForDevice())
+    if (!_httRxIndex.syncForDevice()) {
+        abortRXStage();
         return "htt-refill-index-sync";
+    }
     s.writeIndex = next;
     s.readIndex = (s.readIndex + count) & (Ath10k::kHTTRingEntries - 1);
     s.statusRead = (s.statusRead + metadataConsumed) & (Ath10k::kHTTRingEntries - 1);
@@ -2748,15 +3134,45 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
         s.addressPending[ids[n]] = false;
     }
     s.recycled += count;
-    if (s.rxMode == 2) {
-        if (s.pendingMPDUs < metadataConsumed)
-            return "htt-paddr-pending-underflow";
+    if (s.rxMode == 2)
         s.pendingMPDUs -= metadataConsumed;
-    } else {
-        if (!s.pendingMPDUs)
-            return "htt-rx-pending-underflow";
+    else
         --s.pendingMPDUs;
+    // The completion is now committed: all refill DMA operations succeeded,
+    // the ring/index were published, and software ownership has advanced.
+    // Defrag state/counters follow the same commit boundary as RX ownership.
+    _rxDefrag.commitTransaction(_connection);
+    _rxBatch.commitDiagnostics(_connection);
+    _perf.rxDirect += _rxServiceScratch.rxDirect;
+    _perf.rxAssembly += _rxServiceScratch.rxAssembly;
+    _connection.rxChainDrops += _rxServiceScratch.rxChainDrops;
+    if (_rxServiceScratch.decodeFailures) {
+        auto &sample = _rxDecodeSample;
+        sample.failures += _rxServiceScratch.decodeFailures;
+        if (!sample.valid || (sample.failures & 0xffu) == 0) {
+            sample.valid = true;
+            setProperty("Ath10kDataRxDecodeFailures", sample.failures, 32);
+            setProperty("Ath10kDataRxLastAttention", _rxServiceScratch.lastAttention, 32);
+            setProperty("Ath10kDataRxLastDecap", _rxServiceScratch.lastDecap, 32);
+            setProperty("Ath10kDataRxLastDescriptorLength", _rxServiceScratch.lastDescriptorLength, 32);
+            setProperty("Ath10kDataRxLastIndicatedLength", _rxServiceScratch.lastIndicatedLength, 32);
+            setProperty("Ath10kDataRxLastPeer", _rxServiceScratch.lastPeer, 32);
+            setProperty("Ath10kDataRxLastStatus", _rxServiceScratch.lastStatus, 32);
+        }
     }
+    // Commit per-MPDU telemetry and network delivery only once ownership moves.
+    if (_rxServiceScratch.firstDescriptorValid) {
+        Ath10k::recordRxBlockAck(_connection, _rxServiceScratch.firstDescriptor);
+        Ath10k::recordRXRate(_perf.rate, _rxServiceScratch.firstDescriptor,
+                             _rxServiceScratch.firstDescriptorBytes);
+    }
+    for (UInt32 n = 0; n < logical; ++n)
+        _connection.rxChainedBuffers += chainCounts[n];
+    // Only now may reorder/network delivery make the staged frames visible.
+    finishNetworkRX();
+    _rxBatch.wipe();
+    if (assemblyBytesUsed)
+        AthSecurity::wipe(_rxAssembly, assemblyBytesUsed);
     if (_connection.stage != Ath10k::LinkStage::Connected)
         ++s.discardedMPDUs;
     return nullptr;
@@ -2766,21 +3182,42 @@ const char *Ath10kPCIDevice::sampleHTTRxPool()
 {
     if (!_rxSetup.ringOwned)
         return nullptr;
-    if (!_httRxPool.allocated() || !_httRxPool.syncFromDevice())
-        return "htt-pool-read-sync";
-    const auto *pool = static_cast<const UInt8 *>(_httRxPool.virtualAddress());
+    for (auto &chunk : _httRxPool) {
+        if (!chunk.allocated() || !chunk.syncFromDevice())
+            return "htt-pool-read-sync";
+    }
     UInt32 done = 0;
+    _rxSetup.rxDoneFirstBuffer = 0xffffffffu;
+    _rxSetup.rxDoneFirstAttention = 0;
+    _rxSetup.rxDoneFirstInfo = 0;
+    _rxSetup.rxDoneLastInfo = 0;
     for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
-        const UInt8 *data = pool + UInt64(i) * Ath10k::kHTTRxBufferBytes;
+        const auto &chunk = _httRxPool[Ath10k::httRxChunkOf(i)];
+        const UInt8 *data = static_cast<const UInt8 *>(chunk.virtualAddress()) + UInt64(Ath10k::httRxChunkOffset(i)) * Ath10k::kHTTRxBufferBytes;
         if (_httRecycled[i].allocated()) {
             if (!_httRecycled[i].syncFromDevice())
                 return "htt-pool-buffer-sync";
             data = static_cast<const UInt8 *>(_httRecycled[i].virtualAddress());
         }
-        if (Ath10k::wmiReadLE32(data + 4) & 0x80000000u)
+        const UInt32 attention = Ath10k::wmiReadLE32(data + 4);
+        if (attention & 0x80000000u) {
+            const UInt32 info = Ath10k::wmiReadLE32(data + 12);
+            if (!done) {
+                _rxSetup.rxDoneFirstBuffer = i;
+                _rxSetup.rxDoneFirstAttention = attention;
+                _rxSetup.rxDoneFirstInfo = info;
+            }
+            _rxSetup.rxDoneScanLastBuffer = i;
+            _rxSetup.rxDoneScanLastAttention = attention;
+            _rxSetup.rxDoneLastInfo = info;
             ++done;
+        }
     }
     _rxSetup.rxDone = done;
+    _rxSetup.ringHostWriteIndex = Ath10k::wmiReadLE32(static_cast<const UInt8 *>(_httRxIndex.virtualAddress()));
+    const auto *ringBytes = static_cast<const UInt8 *>(_httRxRing.virtualAddress());
+    _rxSetup.ringFirstAddress = Ath10k::wmiReadLE32(ringBytes);
+    _rxSetup.ringLastAddress = Ath10k::wmiReadLE32(ringBytes + 4 * (Ath10k::kHTTRxPosted - 1));
     // MSDU_DONE without RX_IND never authorizes reuse. Detect total exhaustion
     // when there is no outstanding completion to process.
     return done == Ath10k::kHTTRxPosted && !_rxSetup.pendingMPDUs ? "htt-diagnostic-pool-exhausted" : nullptr;
@@ -2800,8 +3237,10 @@ const char *Ath10kPCIDevice::serviceWMIVdevCreate(UInt64 nowMs)
         Ath10k::CESnapshot snap {};
         const UInt32 entries = Ath10k::kCEHostConfig[3].srcEntries;
         state.status = "vdev-create-ce3-state";
-        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != _rxSetup.wmiNext || !_ceSrcRings[3].syncFromDevice())
+        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != _rxSetup.wmiNext || !_ceSrcRings[3].syncFromDevice()) {
+            state.attempted = false;
             return state.status;
+        }
         state.status = "vdev-create-build";
         if (!Ath10k::buildWMIVdevCreate(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
                                         static_cast<UInt32>(_wmiTxBuffer.length()), _htcWMIControl.endpoint, _wmiInit.mac))
@@ -2886,8 +3325,10 @@ const char *Ath10kPCIDevice::serviceWMIRadio(UInt64 nowMs, UInt32 index)
         Ath10k::CESnapshot snap {};
         const UInt32 entries = Ath10k::kCEHostConfig[3].srcEntries;
         state.status = "radio-ce3-state";
-        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != previousNext || !_ceSrcRings[3].syncFromDevice())
+        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != previousNext || !_ceSrcRings[3].syncFromDevice()) {
+            state.attempted = false;
             return state.status;
+        }
         state.status = "radio-build";
         UInt8 *frame = static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress());
         const UInt32 param = index < 2 ? index + 1 : index;
@@ -2960,8 +3401,10 @@ const char *Ath10kPCIDevice::serviceWMIScanChannels(UInt64 nowMs)
         Ath10k::CESnapshot snap {};
         const UInt32 entries = Ath10k::kCEHostConfig[3].srcEntries;
         state.status = "scan-channels-ce3-state";
-        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != _wmiRadio[4].txNext || !_ceSrcRings[3].syncFromDevice())
+        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || snap.srcWriteIndex != _wmiRadio[4].txNext || !_ceSrcRings[3].syncFromDevice()) {
+            state.attempted = false;
             return state.status;
+        }
         state.status = "scan-channels-build";
         if (!Ath10k::buildWMIScanChannels(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
                                           static_cast<UInt32>(_wmiTxBuffer.length()), _htcWMIControl.endpoint, &_regulatory))
@@ -3034,7 +3477,7 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
     }
     if (state.completed)
         return nullptr;
-    if (!_wifiEnabled)
+    if (!_ethernetAdapter.wifiEnabled())
         state.cancelRequested = true;
 
     // A client may close or cancel before the first worker tick. There is no
@@ -3082,8 +3525,10 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
         Ath10k::CESnapshot snap {};
         const UInt32 entries = Ath10k::kCEHostConfig[3].srcEntries;
         state.status = "scan-ce3-state";
-        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || (!state.generation && snap.srcWriteIndex != _wmiScanChannels.txNext) || !_ceSrcRings[3].syncFromDevice())
+        if (!Ath10k::readCESnapshot(_regs, 3, snap) || !validateBMIPipeStructure(3, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead != snap.srcWriteIndex || (!state.generation && snap.srcWriteIndex != _wmiScanChannels.txNext) || !_ceSrcRings[3].syncFromDevice()) {
+            state.attempted = false;
             return state.status;
+        }
         state.status = "scan-build";
         if (!Ath10k::buildWMIScan(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
                                   static_cast<UInt32>(_wmiTxBuffer.length()), _htcWMIControl.endpoint, state.id, _connection.stage == Ath10k::LinkStage::Connected, &scanPolicy, fastFilter, band, state.activeProbe))
@@ -3297,13 +3742,37 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
     if (!_wmiLive.active || !_runtimeActive || _dmaQuarantine)
         return "runtime-not-active";
     ++_wmiLive.polls;
-    if (!_regs.read32(Ath10k::kQca6174RegisterLayout.fwIndicatorAddress, _boot.fwIndicator) || _boot.fwIndicator == 0xffffffffu)
+    const auto fwIndicatorResult = _regs.read32Result(Ath10k::kQca6174RegisterLayout.fwIndicatorAddress, _boot.fwIndicator);
+    if (fwIndicatorResult == Ath10kRegisterIO::AccessResult::Deferred) {
+        _wmiLive.mmioDeferred = true;
+        return nullptr;
+    }
+    if (fwIndicatorResult != Ath10kRegisterIO::AccessResult::Granted || _boot.fwIndicator == 0xffffffffu)
         return "runtime-mmio-failed";
     if (_boot.fwIndicator & Ath10k::kFwIndicatorEventPending) {
         _boot.firmwareCrash = true;
         ATH10K_LOG_ERROR("wmi", "firmware-crash stage=runtime indicator=0x%08x polls=%u rx=%u rejected=%u",
                          _boot.fwIndicator, _wmiLive.polls, _wmiLive.rxCount, _wmiLive.rejected);
         return "runtime-firmware-crash";
+    }
+    const UInt64 nowMs = Ath10k::uptimeNS() / 1000000u;
+    if (_wmiLive.ce1RepostPending) {
+        if (!htcRepostRuntimeReceive()) {
+            if (_wmiLive.ce1RepostRetryable && nowMs >= _wmiLive.ce1RepostSinceMs && nowMs - _wmiLive.ce1RepostSinceMs < Ath10k::kRuntimeStateRetryMs)
+                return nullptr;
+            return "runtime-ce1-repost";
+        }
+        _wmiLive.ce1RepostPending = false;
+        _wmiLive.ce1RepostSinceMs = 0;
+    }
+    if (_wmiLive.ce2RepostPending) {
+        if (!repostWMIBuffer()) {
+            if (_wmiLive.ce2RepostRetryable && nowMs >= _wmiLive.ce2RepostSinceMs && nowMs - _wmiLive.ce2RepostSinceMs < Ath10k::kRuntimeStateRetryMs)
+                return nullptr;
+            return "runtime-ce2-repost";
+        }
+        _wmiLive.ce2RepostPending = false;
+        _wmiLive.ce2RepostSinceMs = 0;
     }
     UInt32 consumed = 0;
     // Two CEs, one reusable DMA buffer each. Fair bounded drain under the gate.
@@ -3328,10 +3797,15 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
                 ? Ath10k::wmiReadLE32(raw + 8) & 0xffffffu
                 : 0;
             ++_wmiLive.rawCount;
-            if (ce == 1)
+            if (ce == 1) {
                 ++_wmiLive.rawCE1;
-            else
+                _wmiLive.lastEndpointCE1 = raw[0];
+                _wmiLive.lastPayloadByteCE1 = payload >= trailer + 1 && bytes >= 9 ? raw[8] : 0xffffffffu;
+            } else {
                 ++_wmiLive.rawCE2;
+                _wmiLive.lastEndpointCE2 = raw[0];
+                _wmiLive.lastPayloadByteCE2 = payload >= trailer + 1 && bytes >= 9 ? raw[8] : 0xffffffffu;
+            }
             if (_wmiLive.lastEventId == 0x7001)
                 ++_wmiLive.rawMgmt;
             // Bound diagnostic volume; log headers only, never SSID/packet contents.
@@ -3342,8 +3816,11 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
             if (_wmiLive.lastEventId == 2)
                 return "runtime-unexpected-ready";
             const bool isHTT = _htcHTTData.connected && raw[0] == _htcHTTData.endpoint;
-            const char *error = isHTT ? Ath10k::parseHTTSetup(raw, bytes, _htcHTTData.endpoint, _wmi.credits, _rxSetup, &_connection) : Ath10k::parseWMIInitResponse(raw, bytes, _htcWMIControl.endpoint, _wmi.credits, _wmiEvents, (_connection.stats.step == 2 || _connection.maintenance.step == 8 || _connection.radio.step == 8 || _connection.csa.phase == Ath10k::ChannelSwitchPhase::Barrier || _connection.disconnect == Ath10k::DisconnectStage::Barrier || _connection.stage == Ath10k::LinkStage::Barrier || (_connection.secure && _connection.securityPhase == 4)) ? &_connectionEcho : ((_rxSetup.attempted && _rxSetup.stage == 2) ? &_filterEcho : &_wmiEcho), &_wmiScan, &_wmiScanPending, _rxSetup.attempted && (_rxSetup.stage > 1 || (_rxSetup.stage == 1 && _rxSetup.submitted)), &_connection, &_wmiBSS);
-            const bool httMessage = isHTT && bytes >= 12 && payload >= trailer + 4;
+            const char *error = isHTT ? Ath10k::parseHTTSetup(raw, bytes, _htcHTTData.endpoint, _wmi.credits, _rxSetup, &_connection, Ath10k::uptimeNS()) : Ath10k::parseWMIInitResponse(raw, bytes, _htcWMIControl.endpoint, _wmi.credits, _wmiEvents, (_connection.stats.step == 2 || _connection.maintenance.step == 8 || _connection.radio.step == 8 || _connection.csa.phase == Ath10k::ChannelSwitchPhase::Barrier || _connection.disconnect == Ath10k::DisconnectStage::Barrier || _connection.stage == Ath10k::LinkStage::Barrier || (_connection.secure && _connection.securityPhase == 4)) ? &_connectionEcho : ((_rxSetup.attempted && _rxSetup.stage == 2) ? &_filterEcho : &_wmiEcho), &_wmiScan, &_wmiScanPending, _rxSetup.attempted && (_rxSetup.stage > 1 || (_rxSetup.stage == 1 && _rxSetup.submitted)), &_connection, &_wmiBSS, Ath10k::uptimeNS());
+            const bool httMessage = isHTT && bytes >= 9 && payload >= trailer + 1;
+            if (httMessage)
+                Ath10k::recordHTTRuntimeFrame(_wmiLive, ce, raw[0], bytes,
+                                              payload - trailer, raw[8], error);
             if (httMessage && !error && _rxSetup.messages <= 16)
                 ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: HTT RX type=0x%x bytes=%u version=%u.%u\n", _rxSetup.lastType, bytes, _rxSetup.major, _rxSetup.minor);
             if (httMessage && !error && (raw[8] == 3 || raw[8] == 4) && _connection.diagnostics.maps + _connection.diagnostics.unmaps <= 128) {
@@ -3386,10 +3863,22 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
             if (ce == 1) {
                 ++_runtimeRxCompletedCount;
                 _runtimeLastRxBytes = bytes;
-                if (!htcRepostRuntimeReceive())
+                if (!htcRepostRuntimeReceive()) {
+                    if (_wmiLive.ce1RepostRetryable) {
+                        _wmiLive.ce1RepostPending = true;
+                        _wmiLive.ce1RepostSinceMs = nowMs;
+                        return nullptr;
+                    }
                     return "runtime-ce1-repost";
-            } else if (!repostWMIBuffer())
+                }
+            } else if (!repostWMIBuffer()) {
+                if (_wmiLive.ce2RepostRetryable) {
+                    _wmiLive.ce2RepostPending = true;
+                    _wmiLive.ce2RepostSinceMs = nowMs;
+                    return nullptr;
+                }
                 return "runtime-ce2-repost";
+            }
         }
         if (!progress)
             break;
@@ -3422,8 +3911,8 @@ bool Ath10kPCIDevice::preparePCIeBringupParity()
     }
 
     _pcieParityPrepared = true;
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: PCIe bring-up parity READY ASPM=off IRQ=%s\n",
-                      _irqMessaged ? "MSI-registered-disabled" : "INTx-polled-bootstrap");
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: PCIe bring-up parity READY ASPM=off IRQ=%s\n",
+                             _irqMessaged ? "MSI-registered-disabled" : "INTx-polled-bootstrap");
     return true;
 }
 
@@ -3441,7 +3930,7 @@ void Ath10kPCIDevice::validateRegisterLayer()
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO layer attached=%s length=0x%llx\n",
                       _regs.attached() ? "yes" : "no",
                       (unsigned long long)_regs.length());
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.0\n");
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MMIO policy=QCA6174 Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + Phase 3 HTC services in 1.0.16\n");
 
     if (!_regs.valid32(0))
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: ERROR BAR0 cannot satisfy even a 32-bit MMIO access\n");
@@ -3630,7 +4119,8 @@ void Ath10kPCIDevice::clearTargetProbeState()
     _httTxBuffer.release();
     _httRxIndex.release();
     _httRxRing.release();
-    _httRxPool.release();
+    for (auto &chunk : _httRxPool)
+        chunk.release();
     _boot = Ath10k::BootState {};
     _bmiAttempted = false;
     _bmiSucceeded = false;
@@ -3979,11 +4469,11 @@ bool Ath10kPCIDevice::readPostResetChipId()
                       _chipIdValid ? "yes" : "no");
 
     if (_selectedHw) {
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: selected target profile=%s firmware=%s cpu=%u diag-ce=%s\n",
-                          _selectedHw->targetRevision,
-                          _selectedHw->firmwareDirectory,
-                          _selectedHw->targetCpuFrequencyHz,
-                          _selectedHw->firmwareDiagCeDownload ? "yes" : "no");
+        ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: selected target profile=%s firmware=%s cpu=%u diag-ce=%s\n",
+                                 _selectedHw->targetRevision,
+                                 _selectedHw->firmwareDirectory,
+                                 _selectedHw->targetCpuFrequencyHz,
+                                 _selectedHw->firmwareDiagCeDownload ? "yes" : "no");
     } else {
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: post-reset chip revision is not in supported table for PCI device %04x\n",
                           _deviceId);
@@ -6737,10 +7227,10 @@ bool Ath10kPCIDevice::waitForHTCReady()
     }
     _boot.readyValidated = true;
     _boot.status = "htc-ready-before-reset";
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: HTC READY VERIFIED credits=%u credit-size=%u endpoints=%u extended=%s version=%u bundle-max=%u alt-credit=%u\n",
-                      _boot.ready.credits, _boot.ready.creditSize, _boot.ready.maxEndpoints,
-                      _boot.ready.extended ? "yes" : "no", _boot.ready.version,
-                      _boot.ready.maxBundleMessages, _boot.ready.altDataCreditSize);
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: HTC READY VERIFIED credits=%u credit-size=%u endpoints=%u extended=%s version=%u bundle-max=%u alt-credit=%u\n",
+                             _boot.ready.credits, _boot.ready.creditSize, _boot.ready.maxEndpoints,
+                             _boot.ready.extended ? "yes" : "no", _boot.ready.version,
+                             _boot.ready.maxBundleMessages, _boot.ready.altDataCreditSize);
     // Leave the completed descriptor and mapping untouched until reset.
     return true;
 }
@@ -7625,6 +8115,11 @@ const char *Ath10kPCIDevice::chipName() const
 void Ath10kPCIDevice::publishDiagnosticProperties()
 {
     publishWMIRuntimeProperties();
+    // DMA 隔离态下这些映射只能随重启回收（释放会让仍在 DMA 的设备写已释放
+    // 内存）。该状态必须由用户可见，而不是只留在日志里。
+    setProperty("Ath10kRebootRequired", _dmaQuarantine);
+    if (_dmaQuarantine && _pci)
+        _pci->setProperty("Ath10kRebootRequired", true);
     setProperty("Vendor", "Qualcomm Atheros");
     setProperty("Model", chipName());
     setProperty("Ath10kChip", chipName());
@@ -7734,7 +8229,7 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kPreparedOTPSHA256", payload().kOTPSHA256);
     setProperty("Ath10kOTPMilestoneSucceeded", _otpDownloadSucceeded && _otpExecuteSucceeded && _otpResultAccepted && (_bmiQuiesceSucceeded || _runtimeActive) && !_dmaQuarantine);
     setProperty("Ath10kBMIDoneSent", _boot.doneSent);
-    setProperty("Ath10kDriverVersion", "1.0.0");
+    setProperty("Ath10kDriverVersion", "1.0.16");
     setProperty("Ath10kHTCAttempted", _htcAttempted);
     setProperty("Ath10kWMIInitStatus", _wmiInit.status);
     setProperty("Ath10kWMIInitSubmitted", _wmiInit.submitted);

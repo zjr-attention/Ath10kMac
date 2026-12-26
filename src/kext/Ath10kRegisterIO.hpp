@@ -7,7 +7,8 @@
 // this class so alignment and BAR bounds remain checked in one place.
 class Ath10kRegisterIO {
 public:
-    using AccessHook = bool (*)(void *, UInt32, UInt64 &);
+    enum class AccessResult : UInt8 { Granted, Deferred, Denied, Fault };
+    using AccessHook = AccessResult (*)(void *, UInt32, UInt64 &);
     using AccessEnd = void (*)(void *, UInt32, UInt64);
     // Install/remove only while provider interrupts and the work loop are drained.
     void setAccessHook(AccessHook hook, AccessEnd end, void *context)
@@ -41,15 +42,22 @@ public:
         return static_cast<UInt64>(offset) + sizeof(UInt32) <= _length;
     }
 
-    bool read32(UInt32 offset, UInt32 &value) const
+    AccessResult read32Result(UInt32 offset, UInt32 &value) const
     {
+        if (!valid32(offset))
+            return AccessResult::Fault;
         UInt64 token = 0;
-        if (!valid32(offset) || (_hook && !_hook(_context, offset, token)))
-            return false;
+        const AccessResult access = _hook ? _hook(_context, offset, token) : AccessResult::Granted;
+        if (access != AccessResult::Granted)
+            return access;
         const bool ok = read32Direct(offset, value);
         if (_hook && _end)
             _end(_context, offset, token);
-        return ok;
+        return ok ? AccessResult::Granted : AccessResult::Fault;
+    }
+    bool read32(UInt32 offset, UInt32 &value) const
+    {
+        return read32Result(offset, value) == AccessResult::Granted;
     }
     // Wake/RTC access only: same bounds and ordering without recursive wake.
     bool read32Direct(UInt32 offset, UInt32 &value) const
@@ -62,15 +70,22 @@ public:
         return true;
     }
 
-    bool write32(UInt32 offset, UInt32 value) const
+    AccessResult write32Result(UInt32 offset, UInt32 value) const
     {
+        if (!valid32(offset))
+            return AccessResult::Fault;
         UInt64 token = 0;
-        if (!valid32(offset) || (_hook && !_hook(_context, offset, token)))
-            return false;
+        const AccessResult access = _hook ? _hook(_context, offset, token) : AccessResult::Granted;
+        if (access != AccessResult::Granted)
+            return access;
         const bool ok = write32Direct(offset, value);
         if (_hook && _end)
             _end(_context, offset, token);
-        return ok;
+        return ok ? AccessResult::Granted : AccessResult::Fault;
+    }
+    bool write32(UInt32 offset, UInt32 value) const
+    {
+        return write32Result(offset, value) == AccessResult::Granted;
     }
     bool write32Direct(UInt32 offset, UInt32 value) const
     {

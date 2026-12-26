@@ -302,6 +302,42 @@ static void rxTests(const Ath10k::ConnectionState &s)
     Ath10k::htcWriteLE32(d + 24, 14);
     memcpy(f, s.local, 6);
     assert(Ath10k::decodeEthernetRX(s, d, sizeof(d), 1, s.peerId, out, sizeof(out)) == 14);
+
+    // QoS 头长度判定：固件剥离 QoS Control 时 LLC 紧跟 24 字节头；
+    // 未剥离时 QoS Control 位于 24..25、LLC 位于 26..28。两者都像 LLC
+    // 前缀时必须选 26，否则载荷会整体错位 2 字节。
+    memset(d, 0, sizeof(d));
+    Ath10k::htcWriteLE32(d + 4, 0x80000000);
+    Ath10k::htcWriteLE32(d + 32, 1 << 8);
+    f[0] = 0x88; // QoS data
+    f[1] = 0x02;
+    memcpy(f + 4, s.local, 6);
+    memcpy(f + 10, s.bssid, 6);
+    memcpy(f + 16, source, 6);
+    // 剥离布局：24..26 = aa aa 03
+    f[24] = f[25] = 0xaa;
+    f[26] = 3;
+    f[27] = f[28] = f[29] = 0;
+    f[30] = 8;
+    f[31] = 6;
+    f[32] = 0x5a;
+    Ath10k::htcWriteLE32(d + 24, 33);
+    assert(Ath10k::decodeEthernetRX(s, d, sizeof(d), 1, s.peerId, out, sizeof(out)) == 15);
+    assert(out[12] == 8 && out[13] == 6 && out[14] == 0x5a);
+    // 未剥离布局（QoS Control 在 24..25，LLC 在 26..28，A-MSDU 位为 0）：
+    // 必须按 26 字节头解出 8/7 与载荷。注意 p[24]=0xaa 会置 A-MSDU 位，
+    // 那种帧走 A-MSDU 路径，由 amsduTests 覆盖。
+    f[24] = 0x2a;
+    f[25] = 0x00;
+    f[26] = f[27] = 0xaa;
+    f[28] = 3;
+    f[29] = f[30] = f[31] = 0;
+    f[32] = 8;
+    f[33] = 7;
+    f[34] = 0x6b;
+    Ath10k::htcWriteLE32(d + 24, 35);
+    assert(Ath10k::decodeEthernetRX(s, d, sizeof(d), 1, s.peerId, out, sizeof(out)) == 15);
+    assert(out[12] == 8 && out[13] == 7 && out[14] == 0x6b);
 }
 static void amsduTests(const Ath10k::ConnectionState &source)
 {
@@ -390,7 +426,7 @@ static void chainedRxTests()
     const UInt32 firstAddress = d._rxSetup.addresses[first], secondAddress = d._rxSetup.addresses[second];
     assert(firstAddress && secondAddress && !d._rxSetup.addressPending[first] && !d._rxSetup.addressPending[second]);
     auto dataFor = [&](UInt16 id) -> UInt8 * {
-        return d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : static_cast<UInt8 *>(d._httRxPool.virtualAddress()) + UInt32(id) * Ath10k::kHTTRxBufferBytes;
+        return d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
     };
     UInt8 *data = dataFor(first);
     memset(data, 0, Ath10k::kHTTRxBufferBytes);
@@ -591,6 +627,66 @@ static void paddrTests()
             assert(rx.rxMode == 2 && rx.completionIds[0] == 7 && rx.completionLengths[0] == 370 && rx.mpduPeer[0] == 187);
     };
     check(captured, true);
+    // Capture the peer identity epoch with the indication, not when the DMA
+    // completion is eventually consumed. A later unmap/remap invalidates it.
+    {
+        Ath10k::ConnectionState connection {};
+        connection.stage = Ath10k::LinkStage::Peer;
+        connection.peerId = 187;
+        connection.peerMapped = true;
+        connection.peerCount = 2; // AP peer plus another mapped firmware peer.
+        connection.peerIDs[187 / 32] |= 1u << (187 % 32);
+        connection.peerIDs[188 / 32] |= 1u << (188 % 32);
+        const UInt8 ap[] = { 2, 6, 7, 8, 9, 10 };
+        memcpy(connection.bssid, ap, sizeof(ap));
+        connection.peerIdentityGeneration = 41;
+        connection.peerIdentityGenerations[187] = 41;
+        Ath10k::RxSetupState queued {};
+        queued.ringOwned = true;
+        queued.addresses[7] = 0x254c4800;
+        Ath10k::HTCCreditState queuedCredits {};
+        queuedCredits.initialize(2, 256, 2);
+        assert(!Ath10k::parseHTTSetup(captured.data(), captured.size(), 1,
+                                      queuedCredits, queued, &connection));
+        assert(queued.mpduPeerGeneration[0] == 41);
+        // An unrelated peer transition must not stale the AP's queued RX.
+        UInt8 unrelatedUnmap[12] {};
+        unrelatedUnmap[8] = 4;
+        Ath10k::htcWriteLE16(unrelatedUnmap + 10, 188);
+        Ath10k::commitConnectionHTT(connection, unrelatedUnmap);
+        assert(Ath10k::peerIdentityGeneration(connection, 187) == 41);
+        assert(Ath10k::peerIdentityGeneration(connection, 188) == 1);
+        assert(queued.mpduPeerGeneration[0] == Ath10k::peerIdentityGeneration(connection, 187));
+        // The same numeric peer ID is unmapped and then reused for the AP.
+        UInt8 unmap[12] {};
+        unmap[8] = 4;
+        Ath10k::htcWriteLE16(unmap + 10, 187);
+        Ath10k::commitConnectionHTT(connection, unmap);
+        assert(!Ath10k::mappedPeer(connection, 187) && Ath10k::retiredPeer(connection, 187));
+        UInt8 remap[20] {};
+        remap[8] = 3;
+        remap[9] = 0;
+        Ath10k::htcWriteLE16(remap + 10, 187);
+        memcpy(remap + 12, ap, sizeof(ap));
+        Ath10k::commitConnectionHTT(connection, remap);
+        assert(Ath10k::mappedPeer(connection, 187) && !Ath10k::retiredPeer(connection, 187));
+        assert(connection.peerIdentityGeneration == 43);
+        assert(Ath10k::peerIdentityGeneration(connection, 187) == 43);
+        assert(queued.mpduPeerGeneration[0] != Ath10k::peerIdentityGeneration(connection, 187));
+        assert(Ath10k::peerIdentityGeneration(connection, 188) == 0);
+    }
+    // Firmware may use a separate, not-host-mapped peer for multicast PADDR
+    // traffic. Even an unknown peer unmap must invalidate queued RX metadata.
+    {
+        Ath10k::ConnectionState groupPeer {};
+        groupPeer.peerIdentityGeneration = 9;
+        UInt8 unmap[12] {};
+        unmap[8] = 4;
+        Ath10k::htcWriteLE16(unmap + 10, 188);
+        Ath10k::commitConnectionHTT(groupPeer, unmap);
+        assert(groupPeer.peerIdentityGeneration == 10);
+        assert(Ath10k::peerIdentityGeneration(groupPeer, 188) == 1);
+    }
     for (UInt8 info : { 0x80, 0x90, 0x92 }) {
         auto high = captured;
         high[9] = info;
@@ -646,7 +742,7 @@ static void paddrTests()
     assert(d.networkUp);
     for (unsigned i = 0; i < 2200; ++i) {
         unsigned id = (i * 17) % 1023;
-        auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : static_cast<UInt8 *>(d._httRxPool.virtualAddress()) + 2048 * id;
+        auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
         memset(data, 0, 2048);
         Ath10k::htcWriteLE32(data + 4, 0x80000000);
         Ath10k::htcWriteLE32(data + 32, 2 << 8); // Ethernet II; notification owns length.
@@ -684,7 +780,7 @@ static void paddrTests()
     premature.deliver(1, prematureEvent);
     premature.tick(1800);
     assert(premature._wmiLive.active && !premature._rxSetup.recycled && premature._rxSetup.pendingMPDUs == 1 && premature._rxSetup.rxCompletionNotDone == 1);
-    auto *prematureData = static_cast<UInt8 *>(premature._httRxPool.virtualAddress()) + prematureID * 2048;
+    auto *prematureData = httRxPoolBuffer(premature._httRxPool, prematureID);
     Ath10k::htcWriteLE32(prematureData + 4, 0x80000000);
     Ath10k::htcWriteLE32(prematureData + 32, 2 << 8);
     memset(prematureData + 300, 0xff, 6);
@@ -698,7 +794,7 @@ static void paddrTests()
     // DONE and stall. Repeat the same buffer to cover multiple reuse cycles.
     ConnectionDriver bounce;
     bounce.connect();
-    auto *initial = static_cast<UInt8 *>(bounce._httRxPool.virtualAddress()) + 17 * 2048;
+    auto *initial = httRxPoolBuffer(bounce._httRxPool, 17);
     Ath10k::htcWriteLE32(initial + 4, 0x80000000);
     Ath10k::htcWriteLE32(initial + 32, 2 << 8);
     memset(initial + 300, 0xff, 6);
@@ -730,7 +826,7 @@ static void paddrTests()
     bounce.releaseWMIRuntime();
     ConnectionDriver failure;
     failure.connect();
-    auto *data = static_cast<UInt8 *>(failure._httRxPool.virtualAddress()) + 17 * 2048;
+    auto *data = httRxPoolBuffer(failure._httRxPool, 17);
     Ath10k::htcWriteLE32(data + 4, 0x80000000);
     failure._httRxIndex.syncOK = false;
     failure.resetOK = false;
@@ -873,6 +969,77 @@ static void peerMapTests()
     Ath10k::commitConnectionHTT(s, p);
     assert(!s.peerCount && s.stage == LinkStage::Failed);
 }
+static void securityCommandTraceTests()
+{
+    Ath10k::ConnectionState state {};
+    state.secure = true;
+    state.securityPhase = 1;
+    state.submitted = true;
+    state.securityCommandPhase = 1;
+    state.securityCommandInFlight = true;
+    state.peerCount = 1;
+    state.peerIDs[0] = 1u << 7;
+    auto &trace = state.securityCommandDiagnostics;
+    trace.serial = 9;
+    trace.phase = 1;
+    trace.peer = 7;
+    trace.lastSubmitNS = 1000;
+    Ath10k::recordSecurityCommandCE3Completion(state, 1200);
+    assert(trace.lastCE3CompleteNS == 1200 && trace.submitToCE3NS == 200);
+    UInt8 event[36] {};
+    event[8] = 11;
+    event[9] = 0x86;
+    event[10] = 7;
+    assert(!Ath10k::validateConnectionHTT(state, event, sizeof(event)));
+    Ath10k::commitConnectionHTT(state, event, 1500);
+    assert(state.securityAck);
+    assert(trace.indications == 1 && trace.acceptedIndications == 1);
+    assert(trace.submitToSECIndNS == 500);
+    assert(trace.ce3ToSECIndNS == 300);
+    assert(trace.lastCE3BeforeSECIndication);
+    assert(trace.lastSECIndicationNS == 1500 && !strcmp(trace.lastResult, "install-ack"));
+    // Duplicate SEC_IND is counted but remains metadata-only and does not
+    // advance a second command or alter the captured timing of the first.
+    Ath10k::commitConnectionHTT(state, event, 1600);
+    assert(trace.indications == 2 && trace.acceptedIndications == 2);
+    assert(trace.duplicateIndications == 1 && !strcmp(trace.lastResult, "duplicate-install-ack"));
+    assert(trace.lastSECIndicationNS == 1600 && trace.lastAcceptedSECIndicationNS == 1600);
+    assert(trace.ce3ToSECIndNS == 400);
+
+    Ath10k::ConnectionState reversed {};
+    reversed.secure = true;
+    reversed.securityPhase = 1;
+    reversed.submitted = true;
+    reversed.securityCommandPhase = 1;
+    reversed.securityCommandInFlight = true;
+    reversed.peerCount = 1;
+    reversed.peerIDs[0] = 1u << 7;
+    reversed.securityCommandDiagnostics.lastSubmitNS = 2000;
+    assert(!Ath10k::validateConnectionHTT(reversed, event, sizeof(event)));
+    Ath10k::commitConnectionHTT(reversed, event, 2100);
+    assert(reversed.securityAck && !reversed.securityCommandDiagnostics.lastCE3BeforeSECIndication);
+    Ath10k::recordSecurityCommandCE3Completion(reversed, 2300);
+    assert(reversed.securityCommandDiagnostics.lastCE3CompleteNS > reversed.securityCommandDiagnostics.lastSECIndicationNS);
+    assert(!reversed.securityCommandDiagnostics.lastCE3BeforeSECIndication);
+    assert(reversed.securityCommandDiagnostics.ce3ToSECIndNS == 0);
+
+    Ath10k::ConnectionState clearing {};
+    clearing.secure = true;
+    clearing.disconnect = Ath10k::DisconnectStage::ClearPair;
+    clearing.submitted = true;
+    clearing.peerCount = 1;
+    clearing.peerIDs[0] = 1u << 7;
+    UInt8 clearEvent[36] {};
+    clearEvent[8] = 11;
+    clearEvent[9] = 0x80;
+    clearEvent[10] = 7;
+    Ath10k::commitConnectionHTT(clearing, clearEvent, 3000);
+    assert(clearing.securityCommandDiagnostics.lastSECIndicationNS == 3000);
+    assert(clearing.securityCommandDiagnostics.lastAcceptedSECIndicationNS == 0);
+    Ath10k::recordSecurityCommandCE3Completion(clearing, 3200);
+    assert(!clearing.securityCommandDiagnostics.lastCE3BeforeSECIndication);
+}
+
 static void secureConnectionTests()
 {
     {
@@ -909,6 +1076,8 @@ static void secureConnectionTests()
     memcpy(b.rsn, AthSecurity::stationRSN, b.rsnLength);
     auto original = d._regs.tx3Consume;
     unsigned installs = 0;
+    bool deferSecurityAck = false;
+    std::vector<UInt8> deferredSecurityAck;
     d._regs.tx3Consume = [&]() {
         if (s.stage != LinkStage::Connected || s.maintenance.step) {
             original();
@@ -929,7 +1098,13 @@ static void secureConnectionTests()
             event[8] = 11;
             event[9] = s.securityPhase == 1 ? 0x86 : 6;
             event[10] = 7;
-            d.deliver(1, event);
+            assert(s.securityCommandInFlight && s.securityCommandPhase == s.securityPhase);
+            if (deferSecurityAck) {
+                deferredSecurityAck = event;
+                assert(!s.securityAck && s.securityCommandInFlight);
+            } else {
+                d.deliver(1, event);
+            }
         }
         if (s.securityPhase == 4) {
             d.deliver(2, echoPacket(0xa7100057));
@@ -949,7 +1124,7 @@ static void secureConnectionTests()
     }
     for (unsigned t = 1800; t < 1900; t += 10)
         d.tick(t);
-    assert(installs == 2 && s.securityPhase == 3 && !d.networkUp);
+    assert(installs == 2 && s.securityCommandSerial == 2 && s.securityPhase == 3 && !d.networkUp);
     for (auto c : s.temporalKey)
         assert(!c);
     for (auto c : s.groupKey)
@@ -972,6 +1147,8 @@ static void secureConnectionTests()
     for (unsigned i = 0; i < 16; ++i)
         s.groupKey[i] = UInt8(100 + i);
     s.groupRSC[0] = 5;
+    deferSecurityAck = true; // exercise CE3 completion before the independent CE1 SEC_IND
+    deferredSecurityAck.clear();
     auto &oldRX = d._rxReorder.sessions[0];
     oldRX.initialized = true;
     oldRX.peer = 7;
@@ -992,10 +1169,19 @@ static void secureConnectionTests()
     d._rxSetup.pendingMPDUs = 1;
     for (unsigned t = 2000; t < 2100; t += 10)
         d.tick(t);
-    assert(installs == 3 && s.securityPhase == 4 && !s.portAuthorized && d.networkUp && s.groupPN[0] == 41);
+    assert(installs == 3 && s.securityCommandSerial == 3 && s.securityPhase == 2 && !s.securityAck && !s.wmiOwned);
+    assert(s.securityCommandInFlight && s.securityCommandPhase == 2 && !s.portAuthorized && s.groupPN[0] == 41);
+    assert(!deferredSecurityAck.empty());
     assert(oldRX.pending == 2 && d._rxReorder.held == 2 && d._rxDefrag.entries[0].active);
+    // The CE3 descriptor and WMI credit are already complete; only now deliver
+    // the independent CE1 SEC_IND. The phase may advance only after both facts.
+    d.deliver(1, deferredSecurityAck);
+    deferSecurityAck = false;
+    d.tick(2100);
+    assert(s.securityPhase == 4 && !s.securityCommandInFlight && !s.securityCommandPhase);
     d._rxSetup.pendingMPDUs = 0;
-    d.tick(2110);
+    d.tick(2110); // submits the phase-4 barrier after the delayed CE1 ACK
+    d.tick(2120); // consumes the phase-4 CE3 command and its CE2 Echo
     assert(s.portAuthorized && s.securityPhase == 5 && s.securityGeneration == 2 && s.pairPN[0] == 42 && s.groupPN[0] == 5);
     assert(s.groupInstalled[2] && s.installedGroups[2][0] == 100);
     assert(oldRX.initialized && oldRX.head == 2 && oldRX.peer == 7 && oldRX.tid == 3 && oldRX.generation == 9);
@@ -1018,7 +1204,7 @@ static void secureConnectionTests()
     }
     for (unsigned t = 2200; t < 2300; t += 10)
         d.tick(t);
-    assert(installs == 4 && s.securityGeneration == 3 && s.portAuthorized && !s.rekeyKind);
+    assert(installs == 4 && s.securityCommandSerial == 4 && s.securityGeneration == 3 && s.portAuthorized && !s.rekeyKind);
     assert(s.pairPN[0] == 0 && s.groupPN[0] == 30 && s.installedPair[0] == 150);
     UInt8 packet[64] {}, cmd[256] {};
     packet[12] = 8;
@@ -1033,6 +1219,8 @@ static void secureConnectionTests()
     state.secure = true;
     state.securityPhase = 1;
     state.submitted = true;
+    state.securityCommandPhase = 1;
+    state.securityCommandInFlight = true;
     state.peerCount = 1;
     state.peerIDs[0] = 1u << 7;
     UInt8 event[36] {};
@@ -1048,6 +1236,7 @@ static void secureConnectionTests()
     event[9] = 6;
     assert(Ath10k::validateConnectionHTT(state, event, 36));
     state.securityPhase = 2;
+    state.securityCommandPhase = 2;
     state.groupCipher = AthSecurity::cipherTKIP;
     event[9] = 4;
     assert(!Ath10k::validateConnectionHTT(state, event, 36));
@@ -1325,6 +1514,46 @@ static void disconnectTests()
 }
 static void pipelineTests()
 {
+    // 只有"描述符发布前"的错误可以重试；doorbell/所有权不确定的错误必须致命。
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ce-state"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ce-not-idle"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ce-producer"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ring-sync"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-buffer-sync"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-ring-publish"));
+    assert(Ath10k::dataTxErrorRetryable("data-tx-doorbell-retryable"));
+    assert(!Ath10k::dataTxErrorRetryable("data-tx-doorbell"));
+    assert(!Ath10k::dataTxErrorRetryable(nullptr));
+    assert(Ath10k::runtimeStateErrorRetryable("connection-wmi-state"));
+    assert(Ath10k::runtimeStateErrorRetryable("ap-maintenance-ce-state"));
+    assert(Ath10k::runtimeStateErrorRetryable("scan-tx-index"));
+    assert(Ath10k::runtimeStateErrorRetryable("wmi-echo-ce3-state"));
+    assert(!Ath10k::runtimeStateErrorRetryable("data-tx-doorbell"));
+    assert(!Ath10k::runtimeStateErrorRetryable("wmi-echo-submit-failed"));
+    assert(!Ath10k::runtimeStateErrorRetryable("runtime-mmio-failed"));
+    assert(!Ath10k::runtimeStateErrorRetryable(nullptr));
+    Ath10k::WMIRuntimeState retry {};
+    assert(Ath10k::deferRetryableRuntimeState(retry, "connection-wmi-state", 1000));
+    assert(Ath10k::deferRetryableRuntimeState(retry, "connection-wmi-state", 1999));
+    assert(retry.stateRetries == 2);
+    assert(!Ath10k::deferRetryableRuntimeState(retry, "connection-wmi-state", 2000));
+    Ath10k::clearRetryableRuntimeState(retry);
+    assert(!retry.stateRetryReason && !retry.stateRetrySinceMs);
+    assert(!Ath10k::deferRetryableRuntimeState(retry, "wmi-echo-submit-failed", 2000));
+    // 关联级错误只结束本次关联；WMI 引导链的构建失败必须仍拆运行时。
+    assert(Ath10k::associationLevelError("connection-command-build"));
+    assert(Ath10k::associationLevelError("management-build"));
+    assert(Ath10k::associationLevelError("security-command-build"));
+    assert(Ath10k::associationLevelError("disconnect-command-build"));
+    assert(Ath10k::associationLevelError("channel-switch-build"));
+    assert(Ath10k::associationLevelError("stats-maintenance-build"));
+    assert(Ath10k::associationLevelError("scan-build"));
+    assert(!Ath10k::associationLevelError("wmi-echo-build"));
+    assert(!Ath10k::associationLevelError("vdev-create-build"));
+    assert(!Ath10k::associationLevelError("rx-setup-build"));
+    assert(!Ath10k::associationLevelError("radio-build"));
+    assert(!Ath10k::associationLevelError("data-tx-completion-timeout"));
+    assert(!Ath10k::associationLevelError(nullptr));
     ConnectionDriver d;
     d.connect();
     assert(d.networkUp);
@@ -1404,10 +1633,55 @@ static void pipelineTests()
     assert(d._connection.dataPending == 1);
     d._connection.disconnect = Ath10k::DisconnectStage::None;
     d._connection.portAuthorized = true;
-    d._regs.tx4Fail = true;
-    assert(d.submitDataPacket(frame, sizeof(frame), 1870));
-    assert(d._connection.dataPending == 2); // ambiguous doorbell must retain ownership
+    d._regs.tx4DeferWrite = true;
+    const char *deferredDoorbell = d.submitDataPacket(frame, sizeof(frame), 1870);
+    assert(deferredDoorbell && !strcmp(deferredDoorbell, "data-tx-doorbell-retryable"));
+    assert(d._connection.dataPending == 1 && d._connection.dataDoorbellDeferred == 1);
+    d._regs.tx4DeferWrite = false;
+    d._regs.tx4ReadbackOverrideCount = 1;
+    d._regs.tx4ReadbackOverrideValue = d._regs.tx4Written;
+    assert(!d.submitDataPacket(frame, sizeof(frame), 1871));
+    assert(d._connection.dataPending == 2 && d._connection.dataDoorbellUnconfirmed == 1);
     d.releaseWMIRuntime();
+}
+static std::vector<UInt8> deauthFrame(const Ath10k::ConnectionState &s, UInt8 subtype, UInt16 sequence, bool retry)
+{
+    std::vector<UInt8> f(26);
+    Ath10k::htcWriteLE16(f.data(), static_cast<UInt16>(subtype | (retry ? 0x0800u : 0)));
+    memcpy(f.data() + 4, s.local, 6);
+    memcpy(f.data() + 10, s.bssid, 6);
+    memcpy(f.data() + 16, s.bssid, 6);
+    Ath10k::htcWriteLE16(f.data() + 22, static_cast<UInt16>((sequence & 0xfffu) << 4));
+    Ath10k::htcWriteLE16(f.data() + 24, 3);
+    return f;
+}
+static void deauthAdmissionTests()
+{
+    Ath10k::ConnectionState s {};
+    s.stage = LinkStage::Connected;
+    s.portAuthorized = true;
+    s.operatingChannel = 48;
+    const UInt8 local[6] = { 2, 1, 2, 3, 4, 5 }, ap[6] = { 2, 6, 7, 8, 9, 10 };
+    memcpy(s.local, local, 6);
+    memcpy(s.bssid, ap, 6);
+    auto frame = deauthFrame(s, 0xc0, 0x123, true);
+
+    auto offChannel = s;
+    Ath10k::receiveStationManagement(offChannel, frame.data(), frame.size(), 0, 40, 55, true, 7, 1000);
+    assert(offChannel.stage == LinkStage::Connected && !Ath10k::connectionHasError(offChannel));
+    assert(offChannel.diagnostics.mlmeCount == 0 && offChannel.diagnostics.mlmeIgnoredOffChannel == 1);
+    assert(offChannel.diagnostics.mlmeSequence == 0x123 && offChannel.diagnostics.mlmeSnr == 55);
+    assert(offChannel.diagnostics.mlmeOperatingChannel == 48 && offChannel.diagnostics.mlmeDuringScan == 1);
+    assert(offChannel.diagnostics.mlmeScanGeneration == 7 && offChannel.diagnostics.mlmeRetry == 1);
+
+    auto onChannel = s;
+    Ath10k::receiveStationManagement(onChannel, frame.data(), frame.size(), 0, 48, 55, true, 7, 1000);
+    assert(onChannel.cancelRequested && !onChannel.portAuthorized);
+    assert(Ath10k::connectionHasError(onChannel) && !strcmp(onChannel.error, "ap-disconnected"));
+    assert(onChannel.diagnostics.mlmeCount == 1 && onChannel.diagnostics.mlmeChannel == 48);
+    assert(onChannel.diagnostics.mlmeDuringScan == 1 && onChannel.diagnostics.mlmeScanGeneration == 7);
+    Ath10k::receiveStationManagement(onChannel, frame.data(), frame.size(), 0, 48, 55, true, 7, 1500);
+    assert(onChannel.diagnostics.mlmeCount == 1 && onChannel.diagnostics.mlmeDuplicates == 1);
 }
 static void htTests()
 {
@@ -1467,11 +1741,11 @@ static void htTests()
     Ath10k::ConnectionState s {};
     caps(s.ap, true);
     s.operatingChannel = 36;
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
     assert(s.htEnabled && s.vhtEnabled && s.width == 20 && s.vhtMap == 0xfffe && Ath10k::peerRateSet(s, 1, 20).rx == 0xfffd);
     s.ap.vhtOp[3] = 0;
     s.ap.vhtOp[4] = 0;
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
     assert(s.htEnabled && s.vhtEnabled && s.width == 20 && s.vhtMap == 0xfffe && Ath10k::peerRateSet(s, 1, 20).rx == 0xfffd);
     s.ap.vhtOp[3] = 0xfc;
     s.ap.vhtOp[4] = 0xff;
@@ -1496,16 +1770,16 @@ static void htTests()
     malformed.ap.ht[0] |= 2;
     malformed.ap.htOp[1] = 5;
     malformed.operatingChannel = 40;
-    Ath10k::negotiateHighThroughput(malformed);
+    Ath10k::applyPHYNegotiationResult(malformed, Ath10k::negotiateHighThroughput(malformed, Ath10k::projectBSSPHY(malformed.ap)));
     assert(malformed.width == 20 && malformed.centerChannel == 40);
     malformed.operatingChannel = 165;
     malformed.ap.htOp[1] = 7;
-    Ath10k::negotiateHighThroughput(malformed);
+    Ath10k::applyPHYNegotiationResult(malformed, Ath10k::negotiateHighThroughput(malformed, Ath10k::projectBSSPHY(malformed.ap)));
     assert(malformed.width == 20 && malformed.centerChannel == 165);
     malformed = s;
     malformed.ap.vhtOp[0] = 1;
     malformed.ap.vhtOp[1] = 46;
-    Ath10k::negotiateHighThroughput(malformed);
+    Ath10k::applyPHYNegotiationResult(malformed, Ath10k::negotiateHighThroughput(malformed, Ath10k::projectBSSPHY(malformed.ap)));
     assert(malformed.width != 80);
     UInt8 wire[256] {};
     s.stage = LinkStage::Start;
@@ -1544,22 +1818,26 @@ static void htTests()
     // an AP supplies VHT exponent zero (Linux Netgear/Linksys workaround).
     s.ap.ht[2] = 3;
     Ath10k::htcWriteLE32(s.ap.vht, 0x20);
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
     assert(Ath10k::buildConnectionWMI(wire, 256, 2, s));
     assert(Ath10k::connLE32(wire + 68) == 0x20 && Ath10k::connLE32(wire + 52) == 65535);
     s.ap.vhtPresent = false;
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
     assert(!strcmp(s.phyReason, "ap-missing-vht-capability") && !s.vhtEnabled);
     s.ap.vhtPresent = true;
     s.ap.vhtOperation = false;
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
     assert(!strcmp(s.phyReason, "ap-missing-vht-operation"));
     s.ap.vhtOperation = true;
     s.ap.vhtOp[3] = 0xf8;
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
+#if ATH10K_VHT_RELAX_BASIC_STREAMS
+    assert(s.htEnabled && s.vhtEnabled && !strcmp(s.phyReason, "vht-basic-streams-relaxed"));
+#else
     assert(s.htEnabled && !s.vhtEnabled && !strcmp(s.phyReason, "vht-basic-requires-more-streams")); // AP requires two streams
+#endif
     s.ap.htOp[7] = 1;
-    Ath10k::negotiateHighThroughput(s);
+    Ath10k::applyPHYNegotiationResult(s, Ath10k::negotiateHighThroughput(s, Ath10k::projectBSSPHY(s.ap)));
     assert(!s.htEnabled);
     // Production beacon parser: bounded HT/VHT and EDCA data, duplicate rejection.
     Ath10k::WMIBSSCache cache {};
@@ -1694,6 +1972,8 @@ static void partialCancelTests()
 #if !defined(ATH10K_CHANNEL_SWITCH_TEST) && !defined(ATH10K_AP_MAINTENANCE_TEST)
 int main()
 {
+    deauthAdmissionTests();
+    securityCommandTraceTests();
     partialCancelTests();
     blockAckTests();
     htTests();

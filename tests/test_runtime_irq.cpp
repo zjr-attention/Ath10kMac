@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstring>
 #include <map>
 #include <string>
 #include <atomic>
@@ -7,6 +8,10 @@
 #include <thread>
 #include "Ath10kTarget.hpp"
 #include "Ath10kPerformance.hpp"
+namespace Ath10k {
+UInt64 mockUptimeNS = 0;
+UInt64 uptimeNS() { return mockUptimeNS; }
+}
 class Ath10kPCIDevice;
 using OSObject = Ath10kPCIDevice;
 using IOReturn = int;
@@ -15,6 +20,7 @@ constexpr int kIOReturnSuccess = 0;
 constexpr UInt16 kIOPCIConfigCommand = 4;
 #define OSDynamicCast(type, obj) (obj)
 static void OSIncrementAtomic(volatile SInt32 *p) { ++*p; }
+static void OSDecrementAtomic(volatile SInt32 *p) { --*p; }
 using IOInterruptState = bool;
 struct IOSimpleLock {
     std::mutex mutex;
@@ -46,6 +52,7 @@ struct IOInterruptEventSource {
 struct IOFilterInterruptEventSource : IOInterruptEventSource {
     inline static bool allocationFail = false;
     bool enabled = false;
+    bool getAutoDisable() { return false; }
     template <class... T>
     static IOFilterInterruptEventSource *filterInterruptEventSource(T...) { return allocationFail ? nullptr : new IOFilterInterruptEventSource; }
     void disable() { enabled = false; }
@@ -64,7 +71,8 @@ struct Timer {
 };
 struct WorkLoop {
     bool fail = false;
-    int addEventSource(IOInterruptEventSource *) { return fail ? 1 : 0; }
+    UInt32 adds = 0;
+    int addEventSource(IOInterruptEventSource *) { ++adds; return fail ? 1 : 0; }
 };
 struct PCI {
     bool fail = false, configFail = false;
@@ -87,6 +95,16 @@ struct PCI {
         if (!configFail)
             command = v;
     }
+    int getInterruptType(int index, int *type)
+    {
+        assert(index == 0 && type);
+        *type = 1;
+        return 0;
+    }
+};
+class Ath10kRegisterIO {
+public:
+    enum class AccessResult : UInt8 { Granted, Deferred, Denied, Fault };
 };
 struct Registers {
     std::map<UInt32, UInt32> words;
@@ -94,6 +112,21 @@ struct Registers {
     bool fail = false;
     std::function<void(UInt32, UInt32)> afterWrite;
     UInt32 failAddress = 0xffffffff, badReadAddress = 0xffffffff;
+    UInt32 forcedReadAddress = 0xffffffff;
+    bool deferAccess = false;
+    Ath10kRegisterIO::AccessResult forcedReadResult = Ath10kRegisterIO::AccessResult::Granted;
+    bool forceReadResult = false;
+    Ath10kRegisterIO::AccessResult read32Result(UInt32 a, UInt32 &v)
+    {
+        if (forceReadResult && (forcedReadAddress == 0xffffffffu || a == forcedReadAddress)) return forcedReadResult;
+        if (deferAccess) return Ath10kRegisterIO::AccessResult::Deferred;
+        return read32(a, v) ? Ath10kRegisterIO::AccessResult::Granted : Ath10kRegisterIO::AccessResult::Fault;
+    }
+    Ath10kRegisterIO::AccessResult write32Result(UInt32 a, UInt32 v)
+    {
+        if (deferAccess) return Ath10kRegisterIO::AccessResult::Deferred;
+        return write32(a, v) ? Ath10kRegisterIO::AccessResult::Granted : Ath10kRegisterIO::AccessResult::Fault;
+    }
     bool read32(UInt32 a, UInt32 &v)
     {
         ++reads;
@@ -125,12 +158,26 @@ public:
     bool _irqPrepared = true, _irqMessaged = true, _irqRegistered = true, _runtimeInterruptsEnabled = false;
     int _irqIndex = 0;
     volatile UInt32 _irqObservedCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseReadFailureCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseDeferredCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseDeniedCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseFaultCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseAllOnesCount = 0;
+    volatile UInt32 _runtimeIRQIntxNotOursCount = 0;
+    volatile UInt32 _runtimeIRQIntxOwnedCount = 0;
+    volatile UInt32 _runtimeIRQIntxMaskFailureCount = 0;
     IOFilterInterruptEventSource *_runtimeIRQ = nullptr;
     bool _runtimeIRQAdded = false, _runtimeIRQDeferred = false;
-    volatile bool _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false;
+    bool _runtimeIRQMetadataValid = false, _runtimeIRQAutoDisable = false;
+    SInt32 _runtimeIRQProviderType = -1;
+    volatile bool _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false, _runtimeIRQWakePending = false;
     UInt32 _runtimeIRQWorkers = 0, _runtimeIRQReschedules = 0, services = 0;
     struct {
         bool active = true;
+        bool mmioDeferred = false, ce1RepostPending = false, ce2RepostPending = false;
+        const char *stateRetryReason = nullptr;
+        UInt32 stateRetries = 0;
+        UInt64 stateRetrySinceMs = 0;
     } _wmiLive;
     struct {
         UInt32 pendingMPDUs = 0;
@@ -160,11 +207,13 @@ public:
     bool powerIOBlocked() { return powerBlocked; }
     bool maskRuntimeWorkerIRQ();
     bool unmaskRuntimeWorkerIRQ();
+    Ath10kRegisterIO::AccessResult maskRuntimeWorkerIRQLockedResult();
     bool maskRuntimeWorkerIRQLocked();
     bool unmaskRuntimeWorkerIRQLocked();
     bool runtimeIRQMaskFailure();
     const char *startRuntimeWorkerIRQ();
     void stopRuntimeWorkerIRQ();
+    void publishWMIRuntimeProperties() { }
     static bool runtimeIRQFilter(OSObject *, IOFilterInterruptEventSource *);
     static void runtimeIRQAction(OSObject *, IOInterruptEventSource *, int);
     ~Ath10kPCIDevice()
@@ -176,12 +225,27 @@ public:
             IOSimpleLockFree(_runtimeIRQLock);
     }
 };
+#include "Ath10kWMI.hpp"
 #include "runtime_irq_methods.inc"
 int main()
 {
     const auto &layout = Ath10k::kQca6174RegisterLayout;
     const UInt32 irqEnable = Ath10k::socCoreOffset(layout, Ath10k::kPCIeIntrEnableAddress);
     const UInt32 irqCore = Ath10k::socCoreOffset(layout, Ath10k::kCoreCtrlAddress);
+    // A failed WorkLoop attachment leaves an allocated but unattached source.
+    // Retrying startup must attach that same source rather than treating the
+    // non-null pointer as proof that registration succeeded.
+    {
+        Ath10kPCIDevice retry;
+        retry.loop.fail = true;
+        assert(std::string(retry.startRuntimeWorkerIRQ()) == "runtime-irq-add");
+        assert(retry._runtimeIRQ && !retry._runtimeIRQAdded);
+        assert(retry.pci.unregisters == 1 && retry.loop.adds == 1);
+        retry.loop.fail = false;
+        assert(!retry.startRuntimeWorkerIRQ());
+        assert(retry._runtimeIRQ && retry._runtimeIRQAdded);
+        assert(retry.pci.unregisters == 1 && retry.loop.adds == 2);
+    }
     // A real MSI may arrive between unmask writes and the flush read. Force
     // that interleaving on a second CPU: it must wait until the readback has
     // completed, then mask the target and leave an action for the work loop.
@@ -239,6 +303,110 @@ int main()
         assert(!bad._runtimeIRQLock && !bad._runtimeIRQArmed);
     }
     lockAllocationFail = false;
+    // MSI filter defers a no-wait MMIO access without poisoning the IRQ
+    // state. The work-loop action retries in thread context and masks before
+    // CE ACK/service.
+    Ath10kPCIDevice deferred;
+    assert(!deferred.startRuntimeWorkerIRQ());
+    deferred._regs.deferAccess = true;
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&deferred, deferred._runtimeIRQ));
+    assert(!deferred._runtimeIRQMaskFailed && deferred._irqObservedCount == 1 && deferred._runtimeIRQWakePending);
+    // Repeated MSI filter callbacks coalesce without another BAR transaction.
+    const auto deferredReads = deferred._regs.reads, deferredWrites = deferred._regs.writes;
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&deferred, deferred._runtimeIRQ));
+    assert(deferred._regs.reads == deferredReads && deferred._regs.writes == deferredWrites);
+    deferred._regs.deferAccess = false;
+    Ath10kPCIDevice::runtimeIRQAction(&deferred, deferred._runtimeIRQ, 1);
+    assert(deferred.stopped.empty() && deferred.services == 1 && !deferred._runtimeIRQWakePending);
+    assert(deferred._regs.words[irqEnable] != 0);
+
+    // A normally granted MSI mask has no deferred-wake latch. Two distinct
+    // Filter invocations before the WorkLoop Action are therefore both
+    // accepted; the host model must not pretend that IOKit coalesces them.
+    // Whether the real event source coalesces pending Actions is a separate
+    // macOS/provider contract and is intentionally not inferred here.
+    Ath10kPCIDevice queuedMSI;
+    assert(!queuedMSI.startRuntimeWorkerIRQ());
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&queuedMSI, queuedMSI._runtimeIRQ));
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&queuedMSI, queuedMSI._runtimeIRQ));
+    assert(queuedMSI._irqObservedCount == 2 && !queuedMSI._runtimeIRQWakePending);
+    Ath10kPCIDevice::runtimeIRQAction(&queuedMSI, queuedMSI._runtimeIRQ, 1);
+    Ath10kPCIDevice::runtimeIRQAction(&queuedMSI, queuedMSI._runtimeIRQ, 1);
+    assert(queuedMSI.services == 2 && queuedMSI.stopped.empty());
+
+    // Keep the deferred obligation latched through timer continuation. It is
+    // cleared only after the final device unmask/readback, not merely because
+    // the worker managed to mask the target before servicing the first batch.
+    Ath10kPCIDevice deferredDrain;
+    assert(!deferredDrain.startRuntimeWorkerIRQ());
+    deferredDrain._regs.deferAccess = true;
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&deferredDrain, deferredDrain._runtimeIRQ));
+    deferredDrain._regs.deferAccess = false;
+    deferredDrain._rxSetup.pendingMPDUs = 1;
+    Ath10kPCIDevice::runtimeIRQAction(&deferredDrain, deferredDrain._runtimeIRQ, 1);
+    assert(deferredDrain.services == 1 && deferredDrain._runtimeIRQDeferred);
+    assert(deferredDrain._runtimeIRQWakePending && deferredDrain._regs.words[irqEnable] == 0);
+    const auto latchedReads = deferredDrain._regs.reads, latchedWrites = deferredDrain._regs.writes;
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&deferredDrain, deferredDrain._runtimeIRQ));
+    assert(deferredDrain._regs.reads == latchedReads && deferredDrain._regs.writes == latchedWrites);
+    deferredDrain._rxSetup.pendingMPDUs = 0;
+    Ath10kPCIDevice::runtimeIRQAction(&deferredDrain, deferredDrain._runtimeIRQ, 1);
+    assert(deferredDrain.services == 2 && !deferredDrain._runtimeIRQDeferred);
+    assert(!deferredDrain._runtimeIRQWakePending && deferredDrain._regs.words[irqEnable] != 0);
+
+    // Stop while a deferred MSI is pending: disarm clears the obligation and
+    // a queued action must not touch BARs or service after the stop boundary.
+    Ath10kPCIDevice deferredStop;
+    assert(!deferredStop.startRuntimeWorkerIRQ());
+    deferredStop._regs.deferAccess = true;
+    assert(Ath10kPCIDevice::runtimeIRQFilter(&deferredStop, deferredStop._runtimeIRQ));
+    assert(deferredStop._runtimeIRQWakePending);
+    deferredStop.stopRuntimeWorkerIRQ();
+    assert(!deferredStop._runtimeIRQWakePending && !deferredStop._runtimeIRQArmed);
+    const auto stoppedDeferredReads = deferredStop._regs.reads, stoppedDeferredWrites = deferredStop._regs.writes;
+    Ath10kPCIDevice::runtimeIRQAction(&deferredStop, deferredStop._runtimeIRQ, 1);
+    assert(deferredStop.services == 0 && deferredStop._regs.reads == stoppedDeferredReads);
+    assert(deferredStop._regs.writes == stoppedDeferredWrites);
+
+    // A transiently deferred CE-wrapper summary read is retried by the
+    // workloop timer; it must not tear down a healthy firmware runtime.
+    {
+        Ath10kPCIDevice deferredSummary;
+        assert(!deferredSummary.startRuntimeWorkerIRQ());
+        assert(Ath10kPCIDevice::runtimeIRQFilter(&deferredSummary, deferredSummary._runtimeIRQ));
+        deferredSummary._regs.forceReadResult = true;
+        deferredSummary._regs.forcedReadAddress = layout.ceWrapperBaseAddress;
+        deferredSummary._regs.forcedReadResult = Ath10kRegisterIO::AccessResult::Deferred;
+        Ath10kPCIDevice::runtimeIRQAction(&deferredSummary, deferredSummary._runtimeIRQ, 1);
+        assert(deferredSummary.stopped.empty());
+        assert(deferredSummary._runtimeIRQDeferred && deferredSummary.timer.armed == 1);
+        deferredSummary._regs.forceReadResult = false;
+        Ath10kPCIDevice::runtimeIRQAction(&deferredSummary, deferredSummary._runtimeIRQ, 1);
+        assert(deferredSummary.stopped.empty());
+        assert(!deferredSummary._runtimeIRQDeferred);
+    }
+    // A one-shot CE state mismatch is retried in IRQ context instead of
+    // ending the firmware runtime; the same error still tears down after the
+    // bounded retry window expires.
+    {
+        Ath10kPCIDevice transientState;
+        assert(!transientState.startRuntimeWorkerIRQ());
+        assert(Ath10kPCIDevice::runtimeIRQFilter(&transientState, transientState._runtimeIRQ));
+        transientState.serviceError = "wmi-echo-tx-index";
+        Ath10k::mockUptimeNS = 1000ULL * 1000000u;
+        Ath10kPCIDevice::runtimeIRQAction(&transientState, transientState._runtimeIRQ, 1);
+        assert(transientState.stopped.empty() && transientState._wmiLive.active);
+        assert(transientState._wmiLive.stateRetries == 1);
+        assert(transientState._wmiLive.stateRetryReason && !strcmp(transientState._wmiLive.stateRetryReason, "wmi-echo-tx-index"));
+        assert(transientState.timer.armed == 1);
+        Ath10k::mockUptimeNS = 1500ULL * 1000000u;
+        Ath10kPCIDevice::runtimeIRQAction(&transientState, transientState._runtimeIRQ, 1);
+        assert(transientState.stopped.empty() && transientState._wmiLive.stateRetries == 2);
+        Ath10k::mockUptimeNS = 2001ULL * 1000000u;
+        Ath10kPCIDevice::runtimeIRQAction(&transientState, transientState._runtimeIRQ, 1);
+        assert(!transientState._wmiLive.active && transientState.stopped == "wmi-echo-tx-index");
+    }
+
     Ath10kPCIDevice d;
     assert(!d.startRuntimeWorkerIRQ());
     assert(d.pci.unregisters == 1 && !d._irqRegistered && d._runtimeIRQArmed && d._runtimeIRQ->enabled);
@@ -317,19 +485,60 @@ int main()
         legacy._regs.words[cause] = 1;
         assert(!Ath10kPCIDevice::runtimeIRQFilter(&legacy, legacy._runtimeIRQ));
         assert(legacy._regs.writes == writes && !legacy._irqObservedCount && !legacy.services);
+        assert(legacy._runtimeIRQIntxNotOursCount == 1);
         legacy._regs.words[cause] = Ath10k::kPCIeIntrFirmwareMask;
         assert(Ath10kPCIDevice::runtimeIRQFilter(&legacy, legacy._runtimeIRQ));
         assert(legacy._regs.words[irqEnable] == 0 && legacy._irqObservedCount == 1);
+        assert(legacy._runtimeIRQIntxOwnedCount == 1);
         Ath10kPCIDevice::runtimeIRQAction(&legacy, legacy._runtimeIRQ, 1);
         assert(legacy.services == 1 && legacy._regs.words[irqEnable] != 0 && legacy.stopped.empty());
         legacy.powerBlocked = true;
         const auto reads = legacy._regs.reads;
         assert(!Ath10kPCIDevice::runtimeIRQFilter(&legacy, legacy._runtimeIRQ) && legacy._regs.reads == reads);
         legacy.powerBlocked = false;
-        legacy._regs.words[cause] = 0xffffffff;
+        legacy._regs.failAddress = cause;
         assert(Ath10kPCIDevice::runtimeIRQFilter(&legacy, legacy._runtimeIRQ));
+        assert(legacy._runtimeIRQIntxCauseReadFailureCount == 1);
         Ath10kPCIDevice::runtimeIRQAction(&legacy, legacy._runtimeIRQ, 1);
         assert(legacy.stopped == "runtime-irq-mask" && legacy.services == 1);
+    }
+    for (const auto outcome : {Ath10kRegisterIO::AccessResult::Deferred,
+                               Ath10kRegisterIO::AccessResult::Denied,
+                               Ath10kRegisterIO::AccessResult::Fault}) {
+        Ath10kPCIDevice typedFailure;
+        typedFailure._irqMessaged = false;
+        assert(!typedFailure.startRuntimeWorkerIRQ());
+        typedFailure._regs.forceReadResult = true;
+        typedFailure._regs.forcedReadResult = outcome;
+        assert(Ath10kPCIDevice::runtimeIRQFilter(&typedFailure, typedFailure._runtimeIRQ));
+        assert(typedFailure._runtimeIRQIntxCauseReadFailureCount == 1);
+        assert(typedFailure._runtimeIRQMaskFailed);
+        assert(typedFailure._runtimeIRQIntxCauseDeferredCount == (outcome == Ath10kRegisterIO::AccessResult::Deferred));
+        assert(typedFailure._runtimeIRQIntxCauseDeniedCount == (outcome == Ath10kRegisterIO::AccessResult::Denied));
+        assert(typedFailure._runtimeIRQIntxCauseFaultCount == (outcome == Ath10kRegisterIO::AccessResult::Fault));
+        typedFailure.stopRuntimeWorkerIRQ();
+    }
+    {
+        Ath10kPCIDevice allOnes;
+        allOnes._irqMessaged = false;
+        assert(!allOnes.startRuntimeWorkerIRQ());
+        allOnes._regs.words[cause] = 0xffffffffu;
+        assert(Ath10kPCIDevice::runtimeIRQFilter(&allOnes, allOnes._runtimeIRQ));
+        assert(allOnes._runtimeIRQIntxCauseAllOnesCount == 1);
+        assert(allOnes._runtimeIRQMaskFailed);
+        allOnes.stopRuntimeWorkerIRQ();
+    }
+    {
+        Ath10kPCIDevice maskFailure;
+        maskFailure._irqMessaged = false;
+        assert(!maskFailure.startRuntimeWorkerIRQ());
+        maskFailure._regs.words[cause] = Ath10k::kPCIeIntrFirmwareMask;
+        maskFailure._regs.failAddress = enable;
+        assert(Ath10kPCIDevice::runtimeIRQFilter(&maskFailure, maskFailure._runtimeIRQ));
+        assert(maskFailure._runtimeIRQIntxOwnedCount == 1);
+        assert(maskFailure._runtimeIRQIntxMaskFailureCount == 1);
+        assert(maskFailure._runtimeIRQMaskFailed);
+        maskFailure.stopRuntimeWorkerIRQ();
     }
     {
         Ath10kPCIDevice fail;

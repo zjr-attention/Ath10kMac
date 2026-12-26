@@ -9,6 +9,18 @@
 #include "Ath10kRuntimePower.hpp"
 #include "Ath10kRegisterIO.hpp"
 static std::function<void()> onSync;
+static Ath10kRegisterIO::AccessResult testAccessResult = Ath10kRegisterIO::AccessResult::Granted;
+static UInt32 testAccessEnds = 0;
+static Ath10kRegisterIO::AccessResult testAccessHook(void *, UInt32, UInt64 &token)
+{
+    token = 0x1234;
+    return testAccessResult;
+}
+static void testAccessEnd(void *, UInt32, UInt64 token)
+{
+    assert(token == 0x1234);
+    ++testAccessEnds;
+}
 void OSSynchronizeIO()
 {
     if (onSync)
@@ -21,6 +33,9 @@ static void IODelay(UInt32 us)
         onDelay(us);
 }
 using IOInterruptState = UInt32;
+static thread_local bool mockInterruptContext = false;
+static bool ml_at_interrupt_context() { return mockInterruptContext; }
+static IOInterruptState ml_set_interrupts_enabled(bool) { return 1; }
 struct IOSimpleLock {
     std::mutex mutex;
     std::atomic<bool> held { false }, contended { false };
@@ -34,6 +49,15 @@ static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *p)
     }
     p->held = true;
     return 1;
+}
+static bool IOSimpleLockTryLock(IOSimpleLock *p)
+{
+    if (!p->mutex.try_lock()) {
+        p->contended = true;
+        return false;
+    }
+    p->held = true;
+    return true;
 }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *p, IOInterruptState s)
 {
@@ -69,6 +93,7 @@ public:
     UInt8 _pcieCapOffset = 0x40;
     UInt16 _pcieLinkControlBefore = 0x8146;
     IOSimpleLock *_runtimeWakeLock = nullptr;
+    bool _irqMessaged = false;
     Ath10k::RuntimePowerState _runtimePower {};
     bool _runtimeWakeAsserted = true, _runtimePowerCleanup = false, _runtimeASPM = false, _runtimeIRQArmed = true, _dmaQuarantine = false, blocked = false;
     Ath10k::ConnectionState _connection {};
@@ -86,7 +111,7 @@ public:
     template <class... T>
     void setProperty(T...) { }
     const char *idleRuntimePower(bool, bool &);
-    static bool runtimeMMIOBegin(void *, UInt32, UInt64 &);
+    static Ath10kRegisterIO::AccessResult runtimeMMIOBegin(void *, UInt32, UInt64 &);
     static void runtimeMMIOEnd(void *, UInt32, UInt64);
     Ath10kPCIDevice()
     {
@@ -121,8 +146,28 @@ int main()
     assert(d._regs.write32(0x100, 42) && d._runtimeWakeAsserted && delays == 5 && d._runtimePower.wakes == 1 && !d._runtimeWakeLock->held);
     UInt32 v = 0;
     assert(d._regs.read32(0x100, v) && v == 42);
+    // Typed outcomes never touch BAR or call end unless begin granted a lease.
+    d._regs.setAccessHook(testAccessHook, testAccessEnd, nullptr);
+    const UInt32 endsBeforeTyped = testAccessEnds;
+    testAccessResult = Ath10kRegisterIO::AccessResult::Deferred;
+    assert(d._regs.read32Result(0x100, v) == Ath10kRegisterIO::AccessResult::Deferred);
+    assert(d._regs.write32Result(0x100, 99) == Ath10kRegisterIO::AccessResult::Deferred);
+    assert(testAccessEnds == endsBeforeTyped);
+    testAccessResult = Ath10kRegisterIO::AccessResult::Denied;
+    assert(d._regs.read32Result(0x100, v) == Ath10kRegisterIO::AccessResult::Denied);
+    testAccessResult = Ath10kRegisterIO::AccessResult::Fault;
+    assert(d._regs.write32Result(0x100, 99) == Ath10kRegisterIO::AccessResult::Fault);
+    assert(testAccessEnds == endsBeforeTyped);
+    testAccessResult = Ath10kRegisterIO::AccessResult::Granted;
+    assert(d._regs.write32Result(0x100, 77) == Ath10kRegisterIO::AccessResult::Granted);
+    assert(testAccessEnds == endsBeforeTyped + 1);
+    d._regs.setAccessHook(Ath10kPCIDevice::runtimeMMIOBegin, Ath10kPCIDevice::runtimeMMIOEnd, &d);
+    assert(d._regs.write32(0x100, 42));
+    assert(d._regs.read32(0x100, v) && v == 42);
     const UInt32 wakes = d._runtimePower.wakes;
     assert(!d._regs.read32(1, v) && !d._regs.write32(0x90000, 7) && d._runtimePower.wakes == wakes); // bounds before wake
+    assert(d._regs.read32Result(1, v) == Ath10kRegisterIO::AccessResult::Fault);
+    assert(d._regs.write32Result(0x90000, 7) == Ath10kRegisterIO::AccessResult::Fault);
     d._connection.dataPending = 1;
     Ath10k::nowMs = 300;
     assert(!d.idleRuntimePower(false, asleep) && !asleep);
@@ -147,7 +192,8 @@ int main()
     onSync = nullptr;
     assert(asleep);
     d.blocked = true;
-    assert(!d._regs.read32(0x100, v) && !d._runtimeWakeLock->held);
+    assert(d._regs.read32Result(0x100, v) == Ath10kRegisterIO::AccessResult::Denied);
+    assert(!d._runtimeWakeLock->held);
     assert(d.finishRuntimePower() && d._runtimePower.awake && d.pci.control == 0x8144); // PM cleanup owns wake before reset
     d.blocked = false;
     d._runtimePowerCleanup = false;
@@ -157,8 +203,48 @@ int main()
     d.bar[rtc / 4] = 0;
     onDelay = nullptr;
     assert(!d._regs.read32(0x100, v) && d._runtimePower.failures == 2); // bounded timeout, no access
+    // 中断上下文仍会尝试唤醒，但等待预算限制为 200 us。
+    UInt32 isrDelays = 0;
+    onDelay = [&](UInt32 us) {isrDelays += us; };
+    const UInt32 failuresBefore = d._runtimePower.failures;
+    mockInterruptContext = true;
+    assert(!d._regs.read32(0x100, v) && d._runtimePower.failures == failuresBefore + 1);
+    mockInterruptContext = false;
+    onDelay = nullptr;
+    assert(isrDelays >= Ath10k::kInterruptWakeTimeoutUs && isrDelays < Ath10k::kRuntimeWakeTimeoutUs);
     d.bar[rtc / 4] = l.rtcStateValueOn;
     assert(d._regs.read32(0x100, v) && v == 42);
+    // An MSI filter must not wake a sleeping target. A normal worker on
+    // another CPU must still take the blocking wake path while that filter
+    // is active; interrupt context is per-CPU, never a device-wide state.
+    d._irqMessaged = true;
+    d._runtimePower.awake = false;
+    d.bar[rtc / 4] = 0;
+    UInt32 msiDelays = 0;
+    onDelay = [&](UInt32 us) { msiDelays += us; };
+    mockInterruptContext = true;
+    assert(d._regs.read32Result(0x100, v) == Ath10kRegisterIO::AccessResult::Deferred);
+    mockInterruptContext = false;
+    assert(!msiDelays && !d._runtimePower.awake);
+    std::atomic<bool> filterEntered { false }, releaseFilter { false };
+    std::thread filter([&] {
+        mockInterruptContext = true;
+        filterEntered = true;
+        while (!releaseFilter)
+            std::this_thread::yield();
+        mockInterruptContext = false;
+    });
+    while (!filterEntered)
+        std::this_thread::yield();
+    onDelay = [&](UInt32 us) {
+        msiDelays += us;
+        d.bar[rtc / 4] = l.rtcStateValueOn;
+    };
+    assert(d._regs.read32(0x100, v) && v == 42 && d._runtimePower.awake);
+    assert(msiDelays == 5);
+    releaseFilter = true;
+    filter.join();
+    onDelay = nullptr;
     d._pcieLinkControlBefore = 0x8144;
     assert(d.runtimeASPM(true) && d.pci.control == 0x8144 && !d._runtimeASPM); // BIOS disabled ASPM
     d.pci.fail = true;

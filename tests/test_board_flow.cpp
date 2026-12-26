@@ -69,7 +69,7 @@ struct Buffer {
     UInt64 size = 256, iovm = 0x100000;
     void release() { isAllocated = false; }
     bool allocated() const { return isAllocated; }
-    bool allocate(UInt64 n, UInt64 alignment, void *, Role r = Role::Ring)
+    bool allocate(UInt64 n, UInt64 alignment, void *, Role r = Role::Ring, UInt8 = 64)
     {
         role = r;
         assert(alignment == 8 || alignment == 16 || alignment == 128);
@@ -80,7 +80,7 @@ struct Buffer {
         isAllocated = true;
         return true;
     }
-    void *virtualAddress() { return data.data(); }
+    void *virtualAddress() const { return const_cast<Buffer *>(this)->data.data(); }
     UInt64 length() const { return size; }
     UInt64 dmaAddress() const { return iovm; }
     bool syncForDevice()
@@ -103,19 +103,37 @@ struct Buffer {
         }
         return true;
     }
+    const char *allocationFailure() const { return "none"; }
+    int allocationFailureStatus() const { return 0; }
+    UInt64 allocationFailureRequestedBytes() const { return 0; }
+    UInt64 allocationFailurePhysicalAddress() const { return 0; }
 };
+[[maybe_unused]] static UInt8 *httRxPoolBuffer(Buffer *pool, UInt32 id)
+{
+    return static_cast<UInt8 *>(pool[Ath10k::httRxChunkOf(id)].virtualAddress()) +
+           UInt64(Ath10k::httRxChunkOffset(id)) * Ath10k::kHTTRxBufferBytes;
+}
 // CE rings expose bytes(), not the DMA payload length() interface.
 // Keep the mock API distinct so production code using length() on a ring fails to compile.
 struct RingBuffer : Buffer {
     UInt64 bytes() const { return size; }
     UInt64 length() const = delete;
 };
+class Ath10kRegisterIO {
+public:
+    enum class AccessResult : UInt8 { Granted, Deferred, Denied, Fault };
+};
 struct Registers {
     template <class... T>
     void setAccessHook(T...) { }
+    UInt32 deferredReadAddress = 0xffffffffu;
+    bool deferRead = false;
     UInt32 written = 0, read = 0;
     UInt32 tx3Written = 0, tx3Read = 0, tx4Written = 0, tx4Read = 0;
-    bool tx4Fail = false, tx4Timeout = false;
+    UInt32 tx3ReadOverrideCount = 0, tx3ReadOverrideValue = 0xffffffffu;
+    UInt32 tx3ReadFailCount = 0;
+    bool tx4Fail = false, tx4Timeout = false, tx4DeferWrite = false;
+    UInt32 tx4ReadbackOverrideCount = 0, tx4ReadbackOverrideValue = 0;
     std::function<void()> tx4Consume;
     bool tx3Fail = false, tx3Timeout = false;
     std::function<void()> tx3Consume;
@@ -137,6 +155,20 @@ struct Registers {
     bool romSnapshot = false, romCE1Snapshot = false;
     UInt32 coreValue = 0x8508;
     UInt32 wakeValue = 1, rtcValue = 3;
+    Ath10kRegisterIO::AccessResult read32Result(UInt32 address, UInt32 &value)
+    {
+        if (deferRead && address == deferredReadAddress)
+            return Ath10kRegisterIO::AccessResult::Deferred;
+        return read32(address, value) ? Ath10kRegisterIO::AccessResult::Granted
+                                      : Ath10kRegisterIO::AccessResult::Fault;
+    }
+    Ath10kRegisterIO::AccessResult write32Result(UInt32 address, UInt32 value)
+    {
+        if (address == 0x103c && tx4DeferWrite)
+            return Ath10kRegisterIO::AccessResult::Deferred;
+        return write32(address, value) ? Ath10kRegisterIO::AccessResult::Granted
+                                       : Ath10kRegisterIO::AccessResult::Fault;
+    }
     bool read32(UInt32 address, UInt32 &value)
     {
         if (address == Ath10k::socCoreOffset(Ath10k::kQca6174RegisterLayout, Ath10k::kCoreCtrlAddress)) {
@@ -162,11 +194,26 @@ struct Registers {
             return !mmioFails;
         }
         if (address == 0x103c || address == 0x1044) {
+            if (address == 0x103c && tx4ReadbackOverrideCount) {
+                --tx4ReadbackOverrideCount;
+                value = tx4ReadbackOverrideValue;
+                return true;
+            }
             value = address == 0x103c ? tx4Written : tx4Read;
             return true;
         }
         if (address == 0xc3c || address == 0xc44) {
-            value = address == 0xc3c ? tx3Written : tx3Read;
+            if (address == 0xc44 && tx3ReadFailCount) {
+                --tx3ReadFailCount;
+                value = 0xffffffffu;
+                return false;
+            }
+            if (address == 0xc44 && tx3ReadOverrideCount) {
+                --tx3ReadOverrideCount;
+                value = tx3ReadOverrideValue;
+            } else {
+                value = address == 0xc3c ? tx3Written : tx3Read;
+            }
             return true;
         }
         if (address == 0x82c || address == 0x834) {
@@ -217,6 +264,8 @@ struct Registers {
         }
         if (address == 0x82c || address == 0x834)
             return value == 0;
+        if (address == 0x430 || address == 0x830 || address == 0xc30)
+            return true; // Runtime CE1-CE3 host-interrupt acknowledgements.
         if (address == 0x840) {
             wmiWritten = value;
             if (wmiPostFail)
@@ -315,6 +364,7 @@ public:
     void pmTraceEvent(Ath10k::PMTraceEvent, UInt32 = 0, UInt32 = 0, UInt32 = 0) { }
     void pmTraceRuntimeSample(UInt64) { }
     bool _pmStopping = false, _pmTeardownSafe = false, pmReady = true;
+    bool _publishBSSDetails = false; // 邻近 AP 明细默认不写 IORegistry（R17）
     bool pmReadyForRuntime() { return pmReady; }
     bool pmCanQuiesce() { return true; }
     void quarantineRuntimeWithoutMMIO(const char *) { assert(false); }
@@ -342,6 +392,22 @@ public:
     void pauseRXReserve() { }
     bool maskRuntimeWorkerIRQ() { return !_runtimeIRQMaskFailed; }
     bool unmaskRuntimeWorkerIRQ() { return true; }
+    // Single-threaded host model for the IRQ snapshot in publishWMIRuntimeProperties.
+    using IOInterruptState = unsigned;
+    static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *) { return 0; }
+    static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, IOInterruptState) { }
+    enum { kIOInterruptTypeEdge = 0, kIOInterruptTypeLevel = 1, kIOInterruptTypePCIMessaged = 0x10000 };
+    volatile UInt32 _runtimeIRQIntxCauseReadFailureCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseDeferredCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseDeniedCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseFaultCount = 0;
+    volatile UInt32 _runtimeIRQIntxCauseAllOnesCount = 0;
+    volatile UInt32 _runtimeIRQIntxNotOursCount = 0;
+    volatile UInt32 _runtimeIRQIntxOwnedCount = 0;
+    volatile UInt32 _runtimeIRQIntxMaskFailureCount = 0;
+    bool _runtimeIRQMetadataValid = false;
+    bool _runtimeIRQAutoDisable = false;
+    int32_t _runtimeIRQProviderType = -1;
     IOSimpleLock *_runtimeIRQLock = nullptr;
     IOSimpleLock *_runtimeWakeLock = nullptr;
     IOFilterInterruptEventSource *_runtimeIRQ = nullptr;
@@ -373,6 +439,9 @@ public:
     }
     void restorePCIeBringupParity() { }
     void publishDiagnosticProperties() { ++published; }
+    // The host mock has no DMA command buffer; the production method wipes the
+    // installed-key command buffer on every runtime teardown path.
+    void wipeSecurityCommand() { }
     template <class... T>
     void setProperty(T...) { }
 #endif
@@ -393,7 +462,8 @@ public:
     const char *serviceRxSetup(UInt64 nowMs);
     const char *sampleHTTRxPool();
     const char *serviceHTTRx();
-    const char *serviceHTTRxOne(bool &);
+    const char *serviceHTTRxOne(bool (&synced)[Ath10k::kHTTRxChunks]);
+    bool allocateHTTRxPool();
     Ath10k::RxSetupState _rxSetup {};
     void *_controlOwner = nullptr;
     Ath10k::ConnectionState _connection {};
@@ -401,7 +471,12 @@ public:
     Buffer _connectionCommand {}, _packetBuffer {}, _packetCommand {}, _packetFragments {};
     bool _networkEnabled = false, networkUp = false, _dataTXStalled = false;
     bool _wifiEnabled = true;
+    struct TestEthernetAdapter {
+        bool wifiEnabled() const { return true; }
+        void setRXBatchEnabled(bool) { }
+    } _ethernetAdapter;
     bool networkEnabled() const { return _networkEnabled && _wifiEnabled; }
+    bool networkLinkUp() const { return networkUp; }
     bool &_networkLinkUp = networkUp;
     bool _rxDeliveryBatch = false;
     Ath10k::PerformanceState _perf {};
@@ -432,8 +507,28 @@ public:
     Ath10k::RXDefrag &_rxDefrag = *defragStorage;
     UInt8 _rxAssembly[Ath10k::kRXAssemblyBytes] {};
     const UInt8 *_rxServiceData[256] {};
+    struct { UInt32 failures = 0; bool valid = false; } _rxDecodeSample;
+    // 生产实现把 2 KB 的 HTT 服务暂存区放在 IOService 上；宿主机场景会在
+    // 同一栈帧里创建多个 driver double，这里同样挂到堆上。
+    struct RxServiceScratch {
+        UInt16 ids[256] {}, lengths[256] {}, peers[256] {};
+        UInt32 peerGenerations[256] {};
+        UInt8 statuses[256] {}, chainCounts[256] {};
+        UInt8 firstDescriptor[300] {};
+        UInt32 firstDescriptorBytes = 0;
+        bool firstDescriptorValid = false;
+        UInt32 rxDirect = 0, rxAssembly = 0, rxChainDrops = 0;
+        UInt32 decodeFailures = 0;
+        UInt32 lastAttention = 0, lastDecap = 0, lastDescriptorLength = 0;
+        UInt32 lastIndicatedLength = 0, lastPeer = 0, lastStatus = 0;
+        bool decodeFailureValid = false;
+    };
+    std::unique_ptr<RxServiceScratch> rxScratchStorage = std::make_unique<RxServiceScratch>();
+    RxServiceScratch &_rxServiceScratch = *rxScratchStorage;
+    unsigned finishNetworkRXCalls = 0;
     void finishNetworkRX()
     {
+        ++finishNetworkRXCalls;
         if (!_rxBatch.failed)
             receivedFrames += _rxBatch.count;
     }
@@ -458,7 +553,7 @@ public:
 
     Ath10k::WMIEchoState _filterEcho {};
     Buffer _httRecycled[Ath10k::kHTTRxPosted] {};
-    Buffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool {};
+    Buffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool[Ath10k::kHTTRxChunks] {};
     const char *serviceWMIScan(UInt64 nowMs);
     Ath10k::WMIScanState _wmiScan {};
     // IOKit allocates the production device on the heap. Keep its large

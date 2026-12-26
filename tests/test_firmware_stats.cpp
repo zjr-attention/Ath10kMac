@@ -158,8 +158,22 @@ int main()
         d.pump();
         auto &s = d._connection;
         assert(s.stats.step == 1 && s.wmiOwned && !s.stats.completed);
-        d.tick(17100);
+        d.tick(30000);
         assert(!d._wmiLive.active && d.resets == 1);
+        assert(s.diagnostics.statsTimeouts == 1 && s.diagnostics.statsAbandoned == 0);
+        assert(s.diagnostics.statsTimeoutWmiOwned && s.diagnostics.statsTimeoutCredits);
+        d.releaseWMIRuntime();
+    }
+    {
+        StatsDriver d;
+        d.holdEcho = true;
+        d.pump();
+        auto &s = d._connection;
+        assert(s.stats.step == 2 && !s.wmiOwned && !s.stats.completed && d.networkUp);
+        d.tick(30000);
+        assert(d._wmiLive.active && d.resets == 0 && d.networkUp && !s.stats.step);
+        assert(s.diagnostics.statsTimeouts == 1 && s.diagnostics.statsAbandoned == 1);
+        assert(s.diagnostics.statsTimeoutStep == 2 && !s.diagnostics.statsTimeoutWmiOwned);
         d.releaseWMIRuntime();
     }
     {

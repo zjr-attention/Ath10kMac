@@ -14,6 +14,11 @@
 #ifndef ATH10K_DEBUG_LEVEL
 #define ATH10K_DEBUG_LEVEL 2
 #endif
+// Release builds keep lifecycle milestones plus Error/Warn output; debug
+// builds enable all level-filtered output up to Verbose.
+#ifndef ATH10K_LIFECYCLE_LOG
+#define ATH10K_LIFECYCLE_LOG 0
+#endif
 
 namespace Ath10k {
 
@@ -68,6 +73,28 @@ inline void logDiscard(const char *, ...) { }
             IOLog(fmt, ##__VA_ARGS__);     \
     } while (0)
 
+#if ATH10K_LIFECYCLE_LOG
+#define ATH10K_LOG_RAW_LIFECYCLE(fmt, ...) \
+    do {                                   \
+        IOLog(fmt, ##__VA_ARGS__);         \
+    } while (0)
+#define ATH10K_LOG_LIFECYCLE(tag, fmt, ...) \
+    do {                                    \
+        IOLog("Ath10kMac: [%s] " fmt "\n", tag, ##__VA_ARGS__); \
+    } while (0)
+#else
+#define ATH10K_LOG_RAW_LIFECYCLE(fmt, ...)      \
+    do {                                        \
+        if (false)                              \
+            Ath10k::logDiscard(fmt, ##__VA_ARGS__); \
+    } while (0)
+#define ATH10K_LOG_LIFECYCLE(tag, fmt, ...)     \
+    do {                                        \
+        if (false)                              \
+            Ath10k::logDiscard(fmt, ##__VA_ARGS__); \
+    } while (0)
+#endif
+
 #else
 
 #define ATH10K_DEBUG_AT(level, tag, fmt, ...) \
@@ -77,6 +104,16 @@ inline void logDiscard(const char *, ...) { }
     do {                                                \
     } while (0)
 #define ATH10K_LOG_RAW_AT(level, fmt, ...)          \
+    do {                                            \
+        if (false)                                  \
+            Ath10k::logDiscard(fmt, ##__VA_ARGS__); \
+    } while (0)
+#define ATH10K_LOG_RAW_LIFECYCLE(fmt, ...)          \
+    do {                                            \
+        if (false)                                  \
+            Ath10k::logDiscard(fmt, ##__VA_ARGS__); \
+    } while (0)
+#define ATH10K_LOG_LIFECYCLE(tag, fmt, ...)         \
     do {                                            \
         if (false)                                  \
             Ath10k::logDiscard(fmt, ##__VA_ARGS__); \

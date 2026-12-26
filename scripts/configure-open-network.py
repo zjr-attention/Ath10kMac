@@ -8,7 +8,23 @@ import re
 import tempfile
 
 
+def ensure_local_copy(path):
+    """把配置写到本地覆盖层而不是受版本控制的模板。
+
+    模板 templates/.../Info.plist 随仓库分发，一次 --ssid/--bssid 配置就会把
+    测试 AP 的 SSID/BSSID 留在里面并可能被提交。这里默认写入 build/local/，
+    Makefile 会优先使用该覆盖层；首次调用时从模板复制一份。
+    """
+    path = Path(path)
+    if not path.exists():
+        template = Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(template.read_bytes())
+    return path
+
+
 def configure(path, ssid=None, bssid=None, power=10, disable=False):
+    path = ensure_local_copy(path)
     if not disable:
         encoded = ssid.encode("utf-8") if ssid is not None else b""
         if not 1 <= len(encoded) <= 32:
@@ -22,11 +38,18 @@ def configure(path, ssid=None, bssid=None, power=10, disable=False):
             raise ValueError("Potência de teste deve estar entre 1 e 10 dBm")
     path = Path(path)
     obj = plistlib.loads(path.read_bytes())
-    if obj.get("CFBundleIdentifier") != "br.com.jonasw8.driver.ath10kmac":
+    template = plistlib.loads((Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist").read_bytes())
+    if obj.get("CFBundleIdentifier") not in {template["CFBundleIdentifier"], "com.github.zjr-attention.Ath10kMac", "br.com.jonasw8.driver.ath10kmac", "io.github.zjrfork.driver.ath10kmac"}:
         raise ValueError("Info.plist não pertence ao Ath10kMac")
+    # R43: upgrade an existing build/local overlay instead of rejecting or
+    # packaging the old upstream identifier/version. Local configuration keys
+    # are preserved; only template-owned identity/version metadata is synced.
+    for key in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion", "OSBundleCompatibleVersion"):
+        obj[key] = template[key]
     personalities = obj["IOKitPersonalities"]
     for name in ("QCA6174", "QCA9377"):
         p = personalities[name]
+        p["CFBundleIdentifier"] = template["CFBundleIdentifier"]
         p["Ath10kOpenConnect"] = not disable
         for key in ("Ath10kConnectSSID", "Ath10kConnectBSSID", "Ath10kConnectPowerHalfDbm"):
             p.pop(key, None)
@@ -57,7 +80,7 @@ def main():
     parser.add_argument(
         "--plist",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "templates/Ath10kMac.kext/Contents/Info.plist",
+        default=Path(__file__).resolve().parents[1] / "build/local/Info.plist",
     )
     args = parser.parse_args()
     if args.disable and (args.ssid is not None or args.bssid is not None):

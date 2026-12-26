@@ -5,6 +5,18 @@
 class WatchdogDriver : public ConnectionDriver {
 public:
     UInt8 frame[64] {};
+    using mbuf_t = UInt8 *;
+    enum : UInt32 { kIOReturnOutputSuccess = 0, kIOReturnOutputDropped = 1, kIOReturnOutputStall = 0x102 };
+    unsigned freed = 0;
+    UInt32 mbuf_pkthdr_len(mbuf_t packet) { assert(packet == frame); return sizeof(frame); }
+    int mbuf_copydata(mbuf_t packet, unsigned offset, unsigned length, UInt8 *out)
+    {
+        assert(!freed && packet == frame && !offset && length == sizeof(frame));
+        memcpy(out, packet, length);
+        return 0;
+    }
+    void freePacket(mbuf_t packet) { assert(packet == frame && !freed); ++freed; }
+    UInt32 outputPacket(mbuf_t, void *);
     WatchdogDriver()
     {
         connect();
@@ -37,8 +49,55 @@ public:
     }
 };
 
+#include <network_output_method.inc>
+
 int main()
 {
+    // Exercise the IOKit callback itself. No outstanding TX completion can wake
+    // a stalled queue when the first packet fails before the CE4 write.
+    for (bool deferDoorbell : { true, false }) {
+        auto device = std::make_unique<WatchdogDriver>();
+        auto &d = *device;
+        auto &s = d._connection;
+        d.queueEnabled = true;
+        memcpy(d.frame + 6, s.local, 6);
+        d._regs.tx4DeferWrite = deferDoorbell;
+        d._ceSrcRings[4].syncInOK = deferDoorbell;
+        assert(d.outputPacket(d.frame, nullptr) == WatchdogDriver::kIOReturnOutputStall);
+        assert(!s.dataPending && !d.freed && s.stallTransient == 1 && s.txTransientRetries == 1);
+        assert(s.dataDoorbellDeferred == unsigned(deferDoorbell));
+        d._regs.tx4DeferWrite = false;
+        d._ceSrcRings[4].syncInOK = true;
+        assert(!d.serviceDataTX(1810));
+        assert(d.queue.wakes == 1 && !d._dataTXStalled);
+        assert(!d.serviceDataTX(1820) && d.queue.wakes == 1);
+        assert(d.outputPacket(d.frame, nullptr) == WatchdogDriver::kIOReturnOutputSuccess);
+        assert(s.dataPending == 1 && d.freed == 1 && !s.txTransientRetries);
+        d.complete(s.txId);
+        assert(!d.serviceDataTX(1830) && !s.dataPending);
+        d.releaseWMIRuntime();
+    }
+    // An unresolved failure must exhaust the bounded retry budget. Paused
+    // traffic must keep the pending wake until the blocker is released.
+    {
+        auto device = std::make_unique<WatchdogDriver>();
+        auto &d = *device;
+        auto &s = d._connection;
+        d.queueEnabled = true;
+        memcpy(d.frame + 6, s.local, 6);
+        d._regs.tx4DeferWrite = true;
+        for (UInt32 i = 0; i < Ath10k::kDataTxTransientRetries; ++i) {
+            assert(d.outputPacket(d.frame, nullptr) == WatchdogDriver::kIOReturnOutputStall);
+            s.txPauseMask = 2;
+            assert(!d.serviceDataTX(1810 + 20 * i) && d.queue.wakes == i);
+            s.txPauseMask = 0;
+            assert(!d.serviceDataTX(1820 + 20 * i) && d.queue.wakes == i + 1);
+            assert(!s.dataPending && !d.freed);
+        }
+        assert(d.outputPacket(d.frame, nullptr) == WatchdogDriver::kIOReturnOutputDropped);
+        assert(d.freed == 1 && !s.dataPending && s.stage == Ath10k::LinkStage::Failed);
+        d.releaseWMIRuntime();
+    }
     {
         Ath10k::ConnectionState s {};
         s.stage = Ath10k::LinkStage::Connected;
@@ -75,6 +134,33 @@ int main()
         assert(!d.serviceDataTX(60010));
         assert(!d._connection.dataPending);
         assert(!d._connection.dataStallArmed && !d._connection.dataPauseArmed && !d._connection.dataTimeouts);
+        d.releaseWMIRuntime();
+    }
+    // A single CE4 snapshot mismatch is visibility lag, not corruption. The
+    // same completion must resume once the write index is readable again.
+    {
+        WatchdogDriver d;
+        const auto id = d.submit(1800);
+        d.complete(id);
+        ++d._regs.tx4Written;
+        assert(!d.serviceDataTX(1810));
+        assert(d._connection.dataPending == 1 && !d._connection.dataTimeouts);
+        --d._regs.tx4Written;
+        assert(!d.serviceDataTX(1820));
+        assert(!d._connection.dataPending && !d._connection.dataTimeouts);
+        d.releaseWMIRuntime();
+    }
+    // A CE4 state that never becomes coherent still has a hard five-second
+    // bound, so retrying cannot hide a real fault forever.
+    {
+        WatchdogDriver d;
+        const auto id = d.submit(1800);
+        d.complete(id);
+        ++d._regs.tx4Written;
+        assert(!d.serviceDataTX(1810));
+        assert(!d.serviceDataTX(6799));
+        assert(!strcmp(d.serviceDataTX(6800), "data-tx-completion-ce-timeout"));
+        assert(d._connection.dataPending == 1 && d._connection.dataTimeouts == 1);
         d.releaseWMIRuntime();
     }
     // A CE transport stall still fails at five seconds, including during scan.

@@ -29,6 +29,19 @@ static void live(InitDriver &d)
 }
 int main()
 {
+    // Reference hardware routes HTT_DATA over CE1. Keep per-CE evidence so
+    // a future runtime regression cannot hide behind the aggregate HTT count.
+    {
+        Ath10k::WMIRuntimeState state {};
+        Ath10k::recordHTTRuntimeFrame(state, 1, 1, 64, 56, 0, nullptr);
+        Ath10k::recordHTTRuntimeFrame(state, 2, 2, 32, 24, 0x12, "htt-paddr-length");
+        assert(state.httFrames == 2 && state.httRejected == 1);
+        assert(state.httFramesCE1 == 1 && state.httFramesCE2 == 1);
+        assert(state.httRejectedCE1 == 0 && state.httRejectedCE2 == 1);
+        assert(state.lastHTTCE == 2 && state.lastHTTEndpoint == 2);
+        assert(state.lastHTTBytes == 32 && state.lastHTTPayloadBytes == 24);
+        assert(state.lastHTTType == 0x12 && !strcmp(state.lastHTTReject, "htt-paddr-length"));
+    }
     // Exact ordering from the hardware: READY, DIAG, PKGID, then CE1 credit
     // and CE2 supported-list pending together. INIT must leave CE2 untouched.
     for (bool malformed : { false, true }) {
@@ -215,6 +228,47 @@ int main()
     Ath10kPCIDevice::wmiTimerFired(&repost, repost._wmiTimer);
     assert(!repost._wmiLive.active && repost.resets == 1);
     repost.releaseWMIRuntime();
+    // A transient CE2 repost snapshot failure must keep the consumed event
+    // pending and must not parse it twice while retrying.
+    InitDriver repostRetry;
+    live(repostRetry);
+    repostRetry.deliver(2, pkgPacket());
+    repostRetry._regs.snapshotOK = false;
+    const UInt32 parsedBefore = repostRetry._wmiLive.rxCount;
+    assert(!repostRetry.drainWMIRuntime());
+    assert(repostRetry._wmiLive.active && repostRetry._wmiLive.ce2RepostPending);
+    assert(repostRetry._wmiLive.rxCount == parsedBefore + 1);
+    assert(!repostRetry.drainWMIRuntime());
+    assert(repostRetry._wmiLive.rxCount == parsedBefore + 1);
+    repostRetry._regs.snapshotOK = true;
+    assert(!repostRetry.drainWMIRuntime());
+    assert(!repostRetry._wmiLive.ce2RepostPending && repostRetry._wmiLive.rxCount == parsedBefore + 1);
+    repostRetry.releaseWMIRuntime();
+    // A transient CE3 read-index mismatch is retried from the timer instead
+    // of ending the runtime on the first stale sample.
+    InitDriver transientState;
+    live(transientState);
+    auto &echo = transientState._wmiEcho;
+    echo.completed = false;
+    echo.attempted = true;
+    echo.submitted = true;
+    echo.replyReceived = false;
+    echo.txConsumed = false;
+    echo.creditReturned = false;
+    echo.txOwned = true;
+    echo.startedMs = Ath10k::uptimeNS() / 1000000u;
+    echo.txSlot = transientState._regs.tx3Read;
+    echo.txNext = Ath10k::ceRingNext(echo.txSlot, Ath10k::kCEHostConfig[3].srcEntries);
+    transientState._regs.tx3ReadOverrideCount = 1;
+    transientState._regs.tx3ReadOverrideValue = 0xffffffffu;
+    Ath10kPCIDevice::wmiTimerFired(&transientState, transientState._wmiTimer);
+    assert(transientState._wmiLive.active && transientState.resets == 0);
+    assert(transientState._wmiLive.stateRetries == 1);
+    assert(transientState._wmiLive.stateRetryReason && !strcmp(transientState._wmiLive.stateRetryReason, "wmi-echo-tx-index"));
+    Ath10kPCIDevice::wmiTimerFired(&transientState, transientState._wmiTimer);
+    assert(transientState._wmiLive.active && transientState.resets == 0);
+    assert(!transientState._wmiLive.stateRetryReason);
+    transientState.releaseWMIRuntime();
     InitDriver dma;
     live(dma);
     dma.deliver(2, pkgPacket());

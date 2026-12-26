@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # Compare against a space-free view: the committed source uses expanded spacing.
 APP = (ROOT / "app/Main.mm").read_text().replace(" ", "")
-POWER = (ROOT / "src/kext/Ath10kPower.cpp").read_text().replace(" ", "")
+POWER = (ROOT / "src/runtime/Ath10kPower.cpp").read_text().replace(" ", "")
 
 
 class WakeRecoveryTests(unittest.TestCase):
@@ -16,7 +16,7 @@ class WakeRecoveryTests(unittest.TestCase):
         self.assertIn("_wakeScanAttempts>=3", wake)
         self.assertIn("if(!(status.flags&2u))", wake)
         self.assertIn("AthControl::Disconnect", wake)
-        self.assertIn("[selfsavedPasswordForSSID:_connectedSSID].length", wake)
+        self.assertIn("[selfhasSavedPasswordForSSID:_connectedSSID]", wake)
         self.assertIn("_manualDisconnect||(status.flags&4u)", wake)
 
     def test_manual_disconnect_and_rematch(self):

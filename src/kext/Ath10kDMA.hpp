@@ -17,9 +17,14 @@
 // and device writes before CPU reads.
 class Ath10kDMABuffer {
 public:
+    // 独占所有权：拷贝会让两个对象对同一 IODMACommand/描述符 release()，
+    // 造成双重释放与设备写已释放内存。需要传递时用引用或显式移动语义。
+    Ath10kDMABuffer() = default;
+    Ath10kDMABuffer(const Ath10kDMABuffer &) = delete;
+    Ath10kDMABuffer &operator=(const Ath10kDMABuffer &) = delete;
     enum class Role { Ring,
                       Payload };
-    bool allocate(UInt64 size, UInt64 alignment, IOMapper *mapper = nullptr, Role role = Role::Ring)
+    bool allocate(UInt64 size, UInt64 alignment, IOMapper *mapper = nullptr, Role role = Role::Ring, UInt8 addressBits = 64)
     {
         release();
         auto fail = [this, size, alignment](const char *reason, IOReturn status) {
@@ -42,8 +47,11 @@ public:
 
         // Physical memory may live above 4 GiB. IODMACommand constrains the
         // device-visible address to 32 bits, as required by the legacy
-        // QCA6174/QCA9377 CE descriptor format.
-        const UInt64 physicalMask = 0xffffffffffffffffULL & ~(alignment - 1ULL);
+        // QCA6174/QCA9377 CE descriptor format. A narrower addressBits limit
+        // forces the descriptor itself below that physical range, which is
+        // the only way to obtain one contiguous span when no IOMapper exists.
+        const UInt64 addressMask = addressBits >= 64 ? ~UInt64(0) : ((UInt64(1) << addressBits) - 1);
+        const UInt64 physicalMask = addressMask & ~(alignment - 1ULL);
         _descriptor = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             kIOMemoryPhysicallyContiguous | kIODirectionInOut | (role == Role::Payload && ATH10K_PAYLOAD_CACHE ? kIOMapCopybackCache : kIOMapInhibitCache),
