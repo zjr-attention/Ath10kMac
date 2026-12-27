@@ -634,9 +634,10 @@ static void paddrTests()
         connection.stage = Ath10k::LinkStage::Peer;
         connection.peerId = 187;
         connection.peerMapped = true;
-        connection.peerCount = 2; // AP peer plus another mapped firmware peer.
+        connection.peerCount = 3; // AP peer plus another mapped firmware peer and a spare peer.
         connection.peerIDs[187 / 32] |= 1u << (187 % 32);
         connection.peerIDs[188 / 32] |= 1u << (188 % 32);
+        connection.peerIDs[189 / 32] |= 1u << (189 % 32);
         const UInt8 ap[] = { 2, 6, 7, 8, 9, 10 };
         memcpy(connection.bssid, ap, sizeof(ap));
         connection.peerIdentityGeneration = 41;
@@ -670,10 +671,11 @@ static void paddrTests()
         memcpy(remap + 12, ap, sizeof(ap));
         Ath10k::commitConnectionHTT(connection, remap);
         assert(Ath10k::mappedPeer(connection, 187) && !Ath10k::retiredPeer(connection, 187));
-        assert(connection.peerIdentityGeneration == 43);
+        assert(connection.peerIdentityGeneration == 44);
         assert(Ath10k::peerIdentityGeneration(connection, 187) == 43);
         assert(queued.mpduPeerGeneration[0] != Ath10k::peerIdentityGeneration(connection, 187));
-        assert(Ath10k::peerIdentityGeneration(connection, 188) == 0);
+        assert(Ath10k::peerIdentityGeneration(connection, 188) == 1);
+        assert(Ath10k::peerIdentityGeneration(connection, 189) == 0);
     }
     // Firmware may use a separate, not-host-mapped peer for multicast PADDR
     // traffic. Even an unknown peer unmap must invalidate queued RX metadata.

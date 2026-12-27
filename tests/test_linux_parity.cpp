@@ -207,7 +207,7 @@ int main()
     a.vhtOp[1] = 42;
     a.vhtOp[2] = 50;
     htcWriteLE16(a.vhtOp + 3, 0xfffc);
-    negotiateHighThroughput(s);
+    applyPHYNegotiationResult(s, negotiateHighThroughput(s, projectBSSPHY(s.ap)));
     assert(s.vhtEnabled && s.width == 80 && s.centerChannel == 42);
     s.negotiatedWidth = s.width;
     UInt8 ies[37] {};

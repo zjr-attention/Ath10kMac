@@ -81,9 +81,11 @@ public:
     void setProperty(T...) { }
     // 生产实现用它给解码失败属性做限流采样（属性发布本身在测试里是空操作）。
     struct {
-        UInt32 failures = 0;
-        bool valid = false;
-    } _rxDecodeSample;
+        UInt32 decodeFailures = 0;
+        UInt32 lastAttention = 0, lastDecap = 0, lastDescriptorLength = 0;
+        UInt32 lastIndicatedLength = 0, lastPeer = 0, lastStatus = 0;
+        bool decodeFailureValid = false;
+    } _rxServiceScratch;
     void deliverNetworkRX(const UInt8 *, UInt8, UInt16, UInt16, UInt32, bool discardFlagSource = false);
     void finishNetworkRX();
     void releaseRXBatch(RXBatch &);

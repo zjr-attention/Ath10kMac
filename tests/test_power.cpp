@@ -9,7 +9,7 @@
 using IOReturn = int;
 using vm_size_t = unsigned long;
 constexpr int kIOReturnBadArgument = 1, kIOReturnSuccess = 0, kIOReturnNotReady = 2, kIOReturnError = 3;
-constexpr unsigned kIOMessageSystemWillSleep = 1, kIOMessageSystemHasPoweredOn = 2, kIOMessageSystemWillNotSleep = 3, kIOMessageSystemCapabilityChange = 4, kIOMessageSystemWillPowerOn = 5, kIOMessageCanSystemSleep = 6;
+constexpr unsigned kIOMessageSystemWillSleep = 1, kIOMessageSystemHasPoweredOn = 2, kIOMessageSystemWillNotSleep = 3, kIOMessageSystemCapabilityChange = 4, kIOMessageSystemWillPowerOn = 5;
 constexpr unsigned kIOPMSystemCapabilityCPU = 1, kIOPMSystemCapabilityWillChange = 1, kIOPMSystemCapabilityDidChange = 2;
 struct IOPMSystemCapabilityChangeParameters {
     uint32_t notifyRef = 0, maxWaitForReply = 0, changeFlags = 0, reserved = 0, fromCapabilities = 0, toCapabilities = 0, reserved2[4] {};

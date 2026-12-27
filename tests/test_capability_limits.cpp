@@ -23,7 +23,7 @@ static void prepare(ConnectionState &s, UInt32 channel)
     htcWriteLE16(a.vht + 4, 0xfffa);
     htcWriteLE16(a.vht + 8, 0xfffa);
     htcWriteLE16(a.vhtOp + 3, 0xfffc);
-    negotiateHighThroughput(s);
+    applyPHYNegotiationResult(s, negotiateHighThroughput(s, projectBSSPHY(s.ap)));
     rememberNegotiatedRates(s);
 }
 int main()
@@ -53,16 +53,16 @@ int main()
             assert(peerRateSet(s, 2, 20).rx == map);
         }
         s.rfChains = 1;
-        negotiateHighThroughput(s);
+        applyPHYNegotiationResult(s, negotiateHighThroughput(s, projectBSSPHY(s.ap)));
         rememberNegotiatedRates(s);
         assert(s.negotiatedNSS == 1);
         s.firmwareHT = 0;
-        negotiateHighThroughput(s);
+        applyPHYNegotiationResult(s, negotiateHighThroughput(s, projectBSSPHY(s.ap)));
         rememberNegotiatedRates(s);
         assert(!s.htEnabled && !s.vhtEnabled && s.negotiatedWidth == 20);
         prepare(s, channel);
         htcWriteLE16(s.ap.ht, 12);
-        negotiateHighThroughput(s);
+        applyPHYNegotiationResult(s, negotiateHighThroughput(s, projectBSSPHY(s.ap)));
         rememberNegotiatedRates(s);
         assert(s.negotiatedWidth == 20);
     }

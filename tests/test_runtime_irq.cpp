@@ -20,7 +20,6 @@ constexpr int kIOReturnSuccess = 0;
 constexpr UInt16 kIOPCIConfigCommand = 4;
 #define OSDynamicCast(type, obj) (obj)
 static void OSIncrementAtomic(volatile SInt32 *p) { ++*p; }
-static void OSDecrementAtomic(volatile SInt32 *p) { --*p; }
 using IOInterruptState = bool;
 struct IOSimpleLock {
     std::mutex mutex;

@@ -36,10 +36,9 @@ jobs:
     env:
       CXX: clang++
     steps:
-      - name: Check out source and submodules
-        uses: actions/checkout@v6.1.0
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          submodules: recursive
           persist-credentials: false
 
       - name: Verify toolchain
@@ -68,10 +67,9 @@ jobs:
       prerelease: ${{ steps.metadata.outputs.prerelease }}
       artifact_name: ${{ steps.metadata.outputs.artifact_name }}
     steps:
-      - name: Check out source and submodules
-        uses: actions/checkout@v6.1.0
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          submodules: recursive
           persist-credentials: false
 
       - name: Verify toolchain and MacKernelSDK
@@ -85,10 +83,7 @@ jobs:
           command -v codesign
           python3 --version
 
-          # Also support source uploads that omit the SDK submodule.
-          if [[ ! -d MacKernelSDK ]]; then
-            git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
-          fi
+          # MacKernelSDK is vendored in the repository; do not clone a submodule.
           test -f MacKernelSDK/Headers/Availability.h
           test -f MacKernelSDK/Library/x86_64/libkmod.a
           test -f MacKernelSDK/Library/universal/libkmodc++.a
@@ -143,7 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           make clean
-          make -j"$(sysctl -n hw.logicalcpu)" kext
+          ./scripts/build-kext.sh release
           plutil -lint build/out/Ath10kMac.kext/Contents/Info.plist
           xcrun lipo build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac -verify_arch x86_64
           test "$(xcrun lipo build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac -archs)" = "x86_64"
@@ -162,6 +157,7 @@ jobs:
           set -euo pipefail
           stage="build/release"
           archive="Ath10kMac-${PACKAGE_VERSION}-x86_64.zip"
+          rm -rf "$stage"
           mkdir -p "$stage/Licenses" build/dist
           ditto build/out/Ath10kMac.kext "$stage/Ath10kMac.kext"
           ditto "build/Ath10k Connectivity.app" "$stage/Ath10k Connectivity.app"
@@ -186,6 +182,14 @@ jobs:
           # Record the exact repository and source commit without changing the driver version.
           printf 'Ath10kMac package: %s\nRepository: %s/%s\nSource commit: %s\nArchitecture: x86_64\nComponents: Ath10kMac.kext, Ath10k Connectivity.app\n' \
             "$PACKAGE_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$stage/BUILD-INFO.txt"
+          kext_signing=$(codesign -dv build/out/Ath10kMac.kext 2>&1 | sed -n 's/^Signature=//p' | head -1)
+          app_signing=$(codesign -dv "build/Ath10k Connectivity.app" 2>&1 | sed -n 's/^Signature=//p' | head -1)
+          printf 'Kext signing: %s\n' "${kext_signing:-unknown}" >> "$stage/BUILD-INFO.txt"
+          printf 'App signing: %s\n' "${app_signing:-unknown}" >> "$stage/BUILD-INFO.txt"
+          printf 'Notarized: no\n' >> "$stage/BUILD-INFO.txt"
+          printf 'Artifact SHA-256:\n' >> "$stage/BUILD-INFO.txt"
+          shasum -a 256 build/out/Ath10kMac.kext/Contents/MacOS/Ath10kMac \
+            "build/Ath10k Connectivity.app/Contents/MacOS/Ath10kConnectivity" >> "$stage/BUILD-INFO.txt"
           ditto -c -k --norsrc "$stage" "build/dist/$archive"
           (cd build/dist && shasum -a 256 "$archive" > "$archive.sha256")
           unzip -t "build/dist/$archive"
@@ -193,13 +197,14 @@ jobs:
           {
             printf '### Ath10kMac %s\n\n' "$PACKAGE_VERSION"
             printf 'Build and symbol checks completed for x86_64.\n'
-            printf 'Package includes Ath10kMac.kext and Ath10k Connectivity.app.\n\n'
+            printf 'Package includes Ath10kMac.kext and Ath10k Connectivity.app.\n'
+            printf 'Artifacts are **not** Developer ID signed or notarized; verify the recorded SHA-256 digests before use.\n\n'
             printf 'Package: \x60%s\x60\n\n' "$archive"
             cat "build/dist/$archive.sha256"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ steps.metadata.outputs.artifact_name }}
           path: build/dist/*
@@ -217,7 +222,7 @@ jobs:
       contents: write
     steps:
       - name: Download validated build artifacts
-        uses: actions/download-artifact@v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: ${{ needs.build.outputs.artifact_name }}
           path: dist

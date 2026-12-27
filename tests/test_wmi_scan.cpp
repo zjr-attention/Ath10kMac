@@ -467,7 +467,13 @@ static void cancellationTimeoutTests()
         d.tick(1050);
         assert(d._wmiScan.stopConsumed);
         d._regs.tx3Read = d._wmiScan.stopSlot; // A consumed CE index must not regress.
+        // The mismatch is retried for the bounded runtime-state retry window
+        // before the runtime is reset.
         d.tick(1060);
+        assert(d._wmiLive.active && d.resets == 0);
+        d.tick(2059);
+        assert(d._wmiLive.active && d.resets == 0);
+        d.tick(2060);
         assert(!d._wmiLive.active && d.resets == 1);
         assert(!strcmp(d._wmiScan.status, "scan-stop-index"));
         d.releaseWMIRuntime();
@@ -556,6 +562,7 @@ static void quickRegulatoryWorkerTests()
     d._wifiEnabled = false;
     d.tick(1030);
     assert(d._wmiScan.completed && d._wmiScan.cancelRequested && !d._wmiScan.submitted);
+    assert(!strcmp(d._wmiScan.status, "scan-cancelled-before-submit"));
     assert(!d._wmiScan.txOwned && d.scans == 0 && d._wmi.credits.outstanding == 0 && d._wmiLive.active);
     d.releaseWMIRuntime();
 }

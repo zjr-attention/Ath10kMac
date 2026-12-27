@@ -341,6 +341,10 @@ struct FakePCI {
 };
 #ifdef ATH10K_WMI_RUNTIME_TEST
 #include "fixtures/wmi_worker_mocks.hpp"
+#else
+namespace Ath10k {
+UInt64 uptimeNS() { return 0; }
+} // namespace Ath10k
 #endif
 using Ath10kDMABuffer = Buffer;
 class Ath10kPCIDevice {
@@ -442,9 +446,9 @@ public:
     // The host mock has no DMA command buffer; the production method wipes the
     // installed-key command buffer on every runtime teardown path.
     void wipeSecurityCommand() { }
+#endif
     template <class... T>
     void setProperty(T...) { }
-#endif
     bool htcRepostRuntimeReceive();
     bool htcSubmitControlFrame(const UInt8 *, UInt32, bool, UInt16, UInt8 *, UInt32 &);
     bool runHTCServiceSetup();
@@ -472,9 +476,11 @@ public:
     bool _networkEnabled = false, networkUp = false, _dataTXStalled = false;
     bool _wifiEnabled = true;
     struct TestEthernetAdapter {
-        bool wifiEnabled() const { return true; }
+        const bool *wifiEnabledFlag;
+        bool wifiEnabled() const { return *wifiEnabledFlag; }
         void setRXBatchEnabled(bool) { }
-    } _ethernetAdapter;
+    };
+    TestEthernetAdapter _ethernetAdapter { &_wifiEnabled };
     bool networkEnabled() const { return _networkEnabled && _wifiEnabled; }
     bool networkLinkUp() const { return networkUp; }
     bool &_networkLinkUp = networkUp;
