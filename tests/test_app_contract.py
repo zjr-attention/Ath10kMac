@@ -268,6 +268,13 @@ class AppContract(unittest.TestCase):
         self.assertIn("_autoConnectAttempted=NO;", exclude)
         self.assertIn("_kickRecoveryPending=YES;", exclude)
         self.assertIn("[selfconnectPreferredSavedNetwork:YES];", exclude)
+        # After a kick the dropped SSID was already retried, so the fallback
+        # picks the strongest remaining saved network instead of priority order.
+        self.assertIn("if(_kickRecoveryExcludedSSID.length)", exclude)
+        self.assertLess(
+            exclude.index("[selfconnectKickRecoveryNetwork:YES];"),
+            exclude.index("[selfconnectPreferredSavedNetwork:YES];"),
+        )
         # Only true automatic-reconnect failures take the exclusion path: the
         # attribution flag is consumed exactly once at failConnection entry, so
         # a user-initiated failure always reaches the password panel.
@@ -383,7 +390,7 @@ class AppContract(unittest.TestCase):
         self.assertIn("scan.index=(st.flags&4u)?2:0;", refresh)
         self.assertLess(refresh.index("scan.index=(st.flags&4u)?2:0;"), refresh.index("AthControl::Scanrequest:&scan"))
 
-    def test_kick_recovery_prefers_strongest_alternate_saved_network(self):
+    def test_kick_recovery_retries_dropped_ssid_before_switching(self):
         failConn = APP.split("-(void)failConnection:(NSString*)message", 1)[1].split("-(NSData*)ssidForRow:", 1)[0]
         # An authorized session dropped by the AP — or an AP-side rejection
         # before authorization — re-arms auto-reconnect and a fresh scan
@@ -392,8 +399,31 @@ class AppContract(unittest.TestCase):
         self.assertIn("_autoConnectAttempted=NO;", kick)
         self.assertIn("_kickRecoveryPending=YES;", kick)
         self.assertIn("_kickRecoveryExcludedSSID=ssid.length?[ssidcopy]:nil;", kick)
-        self.assertIn("[selfconnectKickRecoveryNetwork:NO]", kick)
+        # A transient kick must keep the user on the same SSID: the dropped
+        # network is retried once, before any other saved network is tried.
+        self.assertIn(
+            "if(!_kickOriginRetried&&!_pendingSwitchSSID.length&&[selfretryKickedSSID:ssidsecurity:security])",
+            kick,
+        )
+        self.assertIn("_kickOriginRetried=NO;", APP)
+        self.assertLess(
+            kick.index("[selfretryKickedSSID:ssidsecurity:security]"),
+            kick.index("[selfconnectKickRecoveryNetwork:NO]"),
+        )
         self.assertIn("[selfrefresh:nil];", kick)
+        retry = APP.split("-(BOOL)retryKickedSSID:(NSData*)ssidsecurity:(AthApp::NetworkSecurity)security{", 1)[1].split(
+            "-(BOOL)connectKickRecoveryNetwork:", 1
+        )[0]
+        # The retry only runs once per kick and only from cached rows; a failed
+        # attempt falls through to the alternative search below.
+        self.assertIn("_kickOriginRetried=YES;", retry)
+        self.assertIn("_autoConnectAttempted=YES;", retry)
+        self.assertIn("_connectFromRecovery=YES;", retry)
+        self.assertIn("if(![selfselectNetworkForSSID:ssidsecurity:security])", retry)
+        self.assertIn("hasSavedPasswordForSSID:ssid", retry)
+        self.assertIn("kick-origin-retrysnr=%u", retry)
+        self.assertIn('L(@"Reconnectingto%@…")', retry)
+        self.assertIn("[selfconnect:nil];", retry)
         wrapper = APP.split("-(BOOL)connectKickRecoveryNetwork:(BOOL)exhaustedUI{", 1)[1].split(
             "-(BOOL)connectSavedNetworkPreferringBestSignal:", 1
         )[0]
@@ -532,7 +562,11 @@ class AppContract(unittest.TestCase):
         self.assertIn("_kickCacheRetryDone=NO;", kick)
         self.assertIn("[selfrefresh:nil];", kick)
         exclude = failConn.split("if(fromRecovery&&ssid.length){", 1)[1]
-        self.assertIn("if(!_pendingSwitchSSID.length)\n\t\t\t[selfconnectPreferredSavedNetwork:YES];", exclude)
+        # After a kick the dropped SSID was already retried, so the cached
+        # fallback picks the strongest remaining saved network.
+        self.assertIn("if(!_pendingSwitchSSID.length){\n\t\t\tif(_kickRecoveryExcludedSSID.length)", exclude)
+        self.assertIn("[selfconnectKickRecoveryNetwork:YES];", exclude)
+        self.assertIn("[selfconnectPreferredSavedNetwork:YES];", exclude)
         self.assertNotIn("[selfrefresh:nil];", exclude)
         # The shared decision runs from cached rows; exhausted outcomes surface
         # only with exhaustedUI so the first cached attempt never opens the panel.

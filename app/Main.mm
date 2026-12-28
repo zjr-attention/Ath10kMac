@@ -552,7 +552,8 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	// the connection flow. The UI field is cleared immediately after reading.
 	NSMutableData *_passwordForSave, *_pendingSwitchPassword, *_pendingConnectPassword;
 	// An intentional switch stays sticky for the next priority-based auto
-	// reconnect; AP-kick recovery still prefers the strongest other saved net.
+	// reconnect; AP-kick recovery retries the dropped SSID first and only then
+	// falls back to the strongest other saved net.
 	NSDate* _switchPreferredUntil;
 	// Saved networks an automatic reconnect must not retry: a failed target is
 	// excluded so the recovery can reach the remaining saved networks before
@@ -572,6 +573,10 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	// fails too, the next kick failure falls back to a fresh sweep. Cleared on
 	// the refresh path and on link authorization.
 	BOOL _kickCacheRetryDone;
+	// After an AP kick the dropped SSID is retried once before switching to
+	// another saved network: a transient kick must not move the user to a
+	// different SSID. Cleared on link authorization and on manual connect.
+	BOOL _kickOriginRetried;
 	// The network lost on an AP kick is avoided while another saved network is
 	// available; if no alternative exists, kick recovery retries this network.
 	NSData* _kickRecoveryExcludedSSID;
@@ -624,6 +629,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 - (NSInteger)rowIndexForSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security;
 - (BOOL)selectNetworkForSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security;
 - (BOOL)connectPreferredSavedNetwork:(BOOL)exhaustedUI;
+- (BOOL)retryKickedSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security;
 - (BOOL)connectKickRecoveryNetwork:(BOOL)exhaustedUI;
 - (BOOL)connectSavedNetworkPreferringBestSignal:(BOOL)bestSignal excludingSSID:(NSData*)excludedSSID exhaustedUI:(BOOL)exhaustedUI;
 - (void)scheduleConnectRetry;
@@ -822,15 +828,21 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[self rebuildStatusMenu];
 	BOOL prompt = !wasAuthorized && !apKick && IsCredentialFailureMessage(message) && ssid.length && [self hasSavedPasswordForSSID:ssid] && [self selectNetworkForSSID:ssid security:security];
 	NSLog(@"Ath10kConnectivity: [connection] connect-failed prompt=%d authorized=%d ap-kick=%d", prompt ? 1 : 0, wasAuthorized ? 1 : 0, apKick ? 1 : 0);
-	// The AP dropped the session before or after authorization. Prefer the
-	// strongest other saved network and retry the kicked one only when no
-	// alternative is connectable; surface the panel when none is available
-	// (decided in loadNetworks after the fresh scan).
+	// The AP dropped the session before or after authorization. Retry the
+	// dropped SSID once first; if that fails, prefer the strongest other saved
+	// network and retry the kicked one only when no alternative is connectable.
+	// The panel opens when none is available (decided in loadNetworks after the
+	// fresh scan).
 	if (wasAuthorized || apKick) {
 		_autoConnectAttempted = NO;
 		[_autoConnectExcluded removeAllObjects];
 		_kickRecoveryPending = YES;
 		_kickRecoveryExcludedSSID = ssid.length ? [ssid copy] : nil;
+		// Retry the dropped SSID once before switching: a transient kick or a
+		// re-association must not move the user onto another saved SSID. Only
+		// when this retry fails does kick recovery pick another network.
+		if (!_kickOriginRetried && !_pendingSwitchSSID.length && [self retryKickedSSID:ssid security:security])
+			return;
 		// The rows of the last full scan are seconds old: retry the best
 		// alternative immediately instead of waiting a fresh sweep. If this
 		// cached attempt fails too, kick recovery falls back to a fresh scan.
@@ -867,9 +879,15 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_kickRecoveryPending = YES;
 		// Retry the remaining candidates from the same cached rows: the last
 		// full scan is seconds old and a fresh sweep adds nothing but delay.
+		// After a kick the dropped SSID was already retried, so the fallback
+		// picks the strongest remaining saved network instead of priority order.
 		// When every candidate is excluded the exhausted path opens the panel.
-		if (!_pendingSwitchSSID.length)
-			[self connectPreferredSavedNetwork:YES];
+		if (!_pendingSwitchSSID.length) {
+			if (_kickRecoveryExcludedSSID.length)
+				[self connectKickRecoveryNetwork:YES];
+			else
+				[self connectPreferredSavedNetwork:YES];
+		}
 		return;
 	}
 }
@@ -2733,12 +2751,46 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 	[self updateMenuProgress:_status.stringValue];
 }
 // Normal startup/reconnect uses saved priority order (preferred first).
-// AP-kick recovery instead prefers another saved profile and picks the
-// strongest SNR among those alternatives, retrying the kicked profile only
-// when no alternative is connectable. With exhaustedUI the no-candidate
-// outcomes are surfaced here; without it the caller decides its own fallback.
+// Kick recovery first retries the SSID that was dropped; only after that
+// attempt fails does it prefer another saved profile and pick the strongest
+// SNR among those alternatives, retrying the kicked profile again when no
+// alternative is connectable. With exhaustedUI the no-candidate outcomes are
+// surfaced here; without it the caller decides its own fallback.
 - (BOOL)connectPreferredSavedNetwork:(BOOL)exhaustedUI {
 	return [self connectSavedNetworkPreferringBestSignal:NO excludingSSID:nil exhaustedUI:exhaustedUI];
+}
+// Reconnect the SSID that just dropped, using the rows of the last scan. This
+// runs once per kick (guarded by _kickOriginRetried) so a transient kick keeps
+// the user on the same network instead of switching to a stronger neighbour.
+- (BOOL)retryKickedSSID:(NSData*)ssid security:(AthApp::NetworkSecurity)security {
+	if (_manualDisconnect || _autoConnectAttempted || _session || _disconnecting)
+		return NO;
+	if (!ssid.length || !AthApp::usableSecurity(security))
+		return NO;
+	const NSInteger index = [self rowIndexForSSID:ssid security:security];
+	if (index == NSNotFound)
+		return NO;
+	NSData* row = _rows[(NSUInteger)index];
+	if (!AthApp::matchesSavedSecurity(security, AthApp::networkSecurity((const uint8_t*)row.bytes, row.length)))
+		return NO;
+	const uint8_t* b = static_cast<const uint8_t*>(row.bytes);
+	if (!AthApp::channelSupported(b[40], _stationDFS) || (b[1] && !b[41]))
+		return NO;
+	if (b[1] && ![self hasSavedPasswordForSSID:ssid])
+		return NO;
+	if (![self selectNetworkForSSID:ssid security:security])
+		return NO;
+	AthApp::BSSView view;
+	const uint32_t snr = view.parse((const uint8_t*)row.bytes, row.length) ? view.snr : 0;
+	_kickOriginRetried = YES;
+	_autoConnectAttempted = YES;
+	_connectFromRecovery = YES;
+	NSLog(@"Ath10kConnectivity: [connection] kick-origin-retry snr=%u", snr);
+	_statusHeading.stringValue = L(@"Reconnecting");
+	_status.stringValue = [NSString stringWithFormat:L(@"Reconnecting to %@…"), SSIDDisplay(ssid)];
+	[self updateMenuProgress:_status.stringValue];
+	[self connect:nil];
+	return YES;
 }
 - (BOOL)connectKickRecoveryNetwork:(BOOL)exhaustedUI {
 	return [self connectSavedNetworkPreferringBestSignal:YES excludingSSID:_kickRecoveryExcludedSSID exhaustedUI:exhaustedUI];
@@ -2872,6 +2924,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 		_connectFromRecovery = NO;
 		_kickRecoveryPending = NO;
 		_kickRecoveryExcludedSSID = nil;
+		_kickOriginRetried = NO;
 	}
 	if (_wakeRecoveryPending) {
 		[self discardConnectSecrets];
@@ -3621,6 +3674,7 @@ static const CGFloat kNearbyNetworksHeadingFrameInset = 12.0;
 			_autoConnectExcluded = nil;
 			_connectFromRecovery = NO;
 			_kickCacheRetryDone = NO;
+			_kickOriginRetried = NO;
 			_kickRecoveryExcludedSSID = nil;
 			// The password-reentry prompt closes itself once the new password authorizes.
 			if (_promptPanelOpen) {
