@@ -19,6 +19,33 @@
 #ifndef ATH10K_LIFECYCLE_LOG
 #define ATH10K_LIFECYCLE_LOG 0
 #endif
+// R09-D 热路径侦测计数：只在 debug 构建（DEBUG_LEVEL>=3，build-kext.sh debug）
+// 编译进去；release 构建既不分配字段也不发布属性，保持零开销。
+#ifndef ATH10K_PERF_COUNTERS
+#define ATH10K_PERF_COUNTERS (ATH10K_DEBUG_LOG && ATH10K_DEBUG_LEVEL >= 3)
+#endif
+// 诊断属性发布：IORegistry 上的计数、阶段快照与 PM 追踪只服务现场排查，不参与
+// 任何状态决策。release 内核构建完全不生成这些发布（连参数都不评估），debug
+// 构建（DEBUG_LEVEL>=3）与 host 回归测试保留，以便验证真实发布路径。
+#ifndef ATH10K_DIAGNOSTICS
+#if defined(KERNEL)
+#define ATH10K_DIAGNOSTICS (ATH10K_DEBUG_LOG && ATH10K_DEBUG_LEVEL >= 3)
+#else
+#define ATH10K_DIAGNOSTICS 1
+#endif
+#endif
+
+#if ATH10K_DIAGNOSTICS
+#define ATH10K_DIAG_PROP(...) setProperty(__VA_ARGS__)
+#define ATH10K_DIAG_PROP_AT(object, ...) (object).setProperty(__VA_ARGS__)
+#else
+#define ATH10K_DIAG_PROP(...) \
+    do {                      \
+    } while (0)
+#define ATH10K_DIAG_PROP_AT(object, ...) \
+    do {                                 \
+    } while (0)
+#endif
 
 namespace Ath10k {
 
@@ -32,12 +59,13 @@ inline bool logEnabled(LogLevel level)
     return static_cast<UInt32>(level) <= ATH10K_DEBUG_LEVEL;
 }
 
-// 采样限流：首次一定放行，之后每 every 次放行一次。计数竞争只影响
-// 采样频率，不参与任何驱动状态判断，因此无需原子操作。
+// 采样限流：首次一定放行，之后每 every 次放行一次。同一调用点可能被 IRQ
+// 半边与 work loop 并发推进，非原子自增属于 C++ 数据竞争（UB），因此使用
+// relaxed 原子增量；该值只决定是否输出，不参与任何驱动状态决策。
 inline bool logRateLimit(UInt32 &seen, UInt32 every)
 {
-    ++seen;
-    return seen == 1u || (every > 1u && (seen % every) == 0u);
+    const UInt32 current = __atomic_add_fetch(&seen, 1u, __ATOMIC_RELAXED);
+    return current == 1u || (every > 1u && (current % every) == 0u);
 }
 
 // Keep format arguments type-checked and considered used by host-extracted

@@ -32,7 +32,7 @@ tests/
 
 - **App 契约**：app_contract（去空格锚点断言 Main.mm 结构）、app_localization（双语 `.strings` 占位符一致性）、app_launcher_permissions（启动器可执行位）
 - **构建/工具契约**：version_sync（kext/app 版本与 fork bundle identifier 一致）、makefile_dependencies、logging_contract（日志不含 SSID/BSSID/MAC/IP/密钥）、scan_coverage_contract（扫描信道覆盖与驱动监管配置来源）、kext_symbols（符号检查器逻辑）、local_config_overlay（本地配置覆盖层）、release_packaging（发布校验与 Action SHA 固定）、regulatory_data_sync（监管生成头一致）
-- **驱动源码顺序/生命周期**：boot_sequence（延迟探测/PM 注册时序 + 版本号识别）、control_port_close（生产 closeControl 的 WorkLoop 清理先于端口释放）、pm_diagnostics（PM 观察者无硬件迁移）、wake_recovery（唤醒后新扫描优先）、rx_scratch_init_contract（RX service scratch 按批次复位字段、禁止整体清零）
+- **驱动源码顺序/生命周期**：boot_sequence（延迟探测/PM 注册时序 + 版本号识别）、control_port_close（生产 closeControl 的 WorkLoop 清理先于端口释放）、pm_diagnostics（PM 观察者无硬件迁移）、wake_recovery（唤醒后新扫描优先）、rx_scratch_init_contract（RX service scratch 按批次复位字段、禁止整体清零）、perf_counters_contract（R09-D 侦测计数与诊断属性只随 debug 构建编译，release 仅保留 App 可见属性）
 - **固件/监管/连接**：payload（固件枚举生成器）、regulatory_config、connection_config（开放网络配置）
 - **解码器**：pm_trace_decoder（`scripts/pm-trace.py` 逻辑）
 
@@ -68,4 +68,4 @@ Many tests `#include "test_xxx.cpp"` to reuse production snippets (e.g. `test_wm
 
 ### Python tests (discovered by `run-tests.sh`, grouped by domain)
 
-App contracts (app_contract, app_localization, app_launcher_permissions), build/tool contracts (version_sync including fork bundle identifiers, makefile_dependencies, logging_contract, scan_coverage_contract, kext_symbols, local_config_overlay, release_packaging including pinned Action SHAs, regulatory_data_sync), driver source-order/lifecycle checks (boot_sequence, control_port_close, pm_diagnostics, wake_recovery, rx_scratch_init_contract), firmware/regulatory/connection config (payload, regulatory_config, connection_config), and the pm-trace decoder; `test_control_port_close` compiles the production UserClient close path with a WorkLoop mock.
+App contracts (app_contract, app_localization, app_launcher_permissions), build/tool contracts (version_sync including fork bundle identifiers, makefile_dependencies, logging_contract, scan_coverage_contract, kext_symbols, local_config_overlay, release_packaging including pinned Action SHAs, regulatory_data_sync), driver source-order/lifecycle checks (boot_sequence, control_port_close, pm_diagnostics, wake_recovery, rx_scratch_init_contract, perf_counters_contract), firmware/regulatory/connection config (payload, regulatory_config, connection_config), and the pm-trace decoder; `test_control_port_close` compiles the production UserClient close path with a WorkLoop mock.

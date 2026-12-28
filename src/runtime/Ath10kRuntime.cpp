@@ -156,6 +156,7 @@ const char *Ath10kPCIDevice::idleRuntimePower(bool pending, bool &asleep)
 }
 void Ath10kPCIDevice::publishRuntimePower()
 {
+#if ATH10K_DIAGNOSTICS
     Ath10k::RuntimePowerState snapshot;
     if (_runtimeWakeLock) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_runtimeWakeLock);
@@ -168,6 +169,7 @@ void Ath10kPCIDevice::publishRuntimePower()
     setProperty("Ath10kPCIeTargetSleeps", snapshot.sleeps, 32);
     setProperty("Ath10kPCIeWakeFailures", snapshot.failures, 32);
     setProperty("Ath10kPCIeRuntimeASPM", _runtimeASPM);
+#endif // ATH10K_DIAGNOSTICS
 }
 
 // MSI/INTx top half: mask the QCA PCIe notification, then schedule the shared

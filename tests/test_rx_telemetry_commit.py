@@ -48,10 +48,11 @@ class RXTelemetryCommitTests(unittest.TestCase):
         deliver = body(NETWORK, "void Ath10kPCIDevice::deliverNetworkRX(")
         self.assertIn("++_rxServiceScratch.decodeFailures", deliver)
         self.assertNotIn("_rxDecodeSample", deliver)
-        self.assertNotIn('setProperty("Ath10kDataRxDecodeFailures"', deliver)
+        self.assertNotIn('"Ath10kDataRxDecodeFailures"', deliver)
         service = body(DEVICE, "const char *Ath10kPCIDevice::serviceHTTRxOne(")
         self.assertIn("if (_rxServiceScratch.decodeFailures)", service)
-        self.assertIn('setProperty("Ath10kDataRxDecodeFailures"', service)
+        # 诊断属性只在 debug 构建发布，但提交边界不变。
+        self.assertIn('ATH10K_DIAG_PROP("Ath10kDataRxDecodeFailures"', service)
         self.assertLess(service.index("s.pendingMPDUs -= metadataConsumed"), service.index("if (_rxServiceScratch.decodeFailures)"))
 
 

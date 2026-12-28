@@ -10,7 +10,7 @@ bool Ath10kPCIDevice::preparePowerNotifications()
 {
     if (_powerNotifier)
         return true;
-    setProperty("Ath10kPowerRawNotificationCount", static_cast<UInt32>(0), 32);
+    ATH10K_DIAG_PROP("Ath10kPowerRawNotificationCount", static_cast<UInt32>(0), 32);
     _powerNotifier = registerPrioritySleepWakeInterest(powerNotification, this, nullptr);
     return _powerNotifier != nullptr;
 }
@@ -34,6 +34,7 @@ bool Ath10kPCIDevice::powerRestartAllowed()
 }
 void Ath10kPCIDevice::publishPowerState()
 {
+#if ATH10K_DIAGNOSTICS
     setProperty("Ath10kPowerNotificationRegistered", _powerNotifier != nullptr);
     setProperty("Ath10kPowerIOBlocked", powerIOBlocked());
     setProperty("Ath10kPowerSystemSuspended", _systemSuspended);
@@ -58,6 +59,7 @@ void Ath10kPCIDevice::publishPowerState()
         _pci->setProperty("Ath10kRecoveryDeviceOnEvents", _power.deviceOnEvents, 32);
         _pci->setProperty("Ath10kRecoveryPowerStatus", _power.status);
     }
+#endif // ATH10K_DIAGNOSTICS
 }
 IOReturn Ath10kPCIDevice::requestPowerEvent(Ath10k::PowerEvent event)
 {
@@ -78,10 +80,10 @@ IOReturn Ath10kPCIDevice::requestPowerEvent(Ath10k::PowerEvent event)
         // and resume the old runtime. Do not touch MMIO outside the gate.
         if (event == Ath10k::PowerEvent::SystemSleep || event == Ath10k::PowerEvent::CapabilitySleep || event == Ath10k::PowerEvent::DeviceOff)
             OSCompareAndSwap(1, 3, &_powerIOBlock);
-        setProperty("Ath10kPowerLastEventFailure", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
+        ATH10K_DIAG_PROP("Ath10kPowerLastEventFailure", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
         if (_pci) {
-            _pci->setProperty("Ath10kRecoveryPowerFailureEvent", static_cast<UInt32>(event), 32);
-            _pci->setProperty("Ath10kRecoveryPowerFailureResult", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
+            ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryPowerFailureEvent", static_cast<UInt32>(event), 32);
+            ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryPowerFailureResult", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
         }
         ATH10K_LOG_ERROR("power", "event-dispatch-failed event=%u result=0x%x power-block=%u",
                          static_cast<UInt32>(event), static_cast<unsigned>(result), powerIOBlocked());
@@ -179,11 +181,13 @@ IOReturn Ath10kPCIDevice::powerNotification(void *target, void *, UInt32 message
     self->pmTraceEvent(Ath10k::PMTraceEvent::PriorityRoot, message, static_cast<UInt32>(argumentSize));
     // Count raw notifications, even those which do not represent sleep/wake.
     // Root-domain callbacks must not take the hardware gate for graphics/audio changes.
+#if ATH10K_DIAGNOSTICS
     const UInt32 count = static_cast<UInt32>(OSIncrementAtomic(&self->_powerRawNotifications)) + 1u;
     self->setProperty("Ath10kPowerRawNotificationCount", count, 32);
     // IOKit message IDs have the high bit set. Store as zero-extended 64-bit
     // so ioreg does not print the sign-extended 32-bit value.
     self->setProperty("Ath10kPowerLastNotification", static_cast<UInt64>(message), 64);
+#endif
     if (message == kIOMessageSystemCapabilityChange) {
         if (!argument || argumentSize < sizeof(IOPMSystemCapabilityChangeParameters)) {
             ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: POWER invalid capability notification size=%lu\n", static_cast<unsigned long>(argumentSize));
@@ -195,16 +199,16 @@ IOReturn Ath10kPCIDevice::powerNotification(void *target, void *, UInt32 message
         note->maxWaitForReply = 0;
         const bool hadCPU = (note->fromCapabilities & kIOPMSystemCapabilityCPU) != 0;
         const bool hasCPU = (note->toCapabilities & kIOPMSystemCapabilityCPU) != 0;
-        self->setProperty("Ath10kPowerCapabilityFrom", note->fromCapabilities, 32);
-        self->setProperty("Ath10kPowerCapabilityTo", note->toCapabilities, 32);
-        self->setProperty("Ath10kPowerCapabilityFlags", note->changeFlags, 32);
+        ATH10K_DIAG_PROP_AT(*self, "Ath10kPowerCapabilityFrom", note->fromCapabilities, 32);
+        ATH10K_DIAG_PROP_AT(*self, "Ath10kPowerCapabilityTo", note->toCapabilities, 32);
+        ATH10K_DIAG_PROP_AT(*self, "Ath10kPowerCapabilityFlags", note->changeFlags, 32);
         ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: POWER capability flags=0x%x from=0x%x to=0x%x\n", note->changeFlags, note->fromCapabilities, note->toCapabilities);
         if (note->changeFlags == kIOPMSystemCapabilityWillChange && hadCPU && !hasCPU) {
             const IOReturn result = self->requestPowerEvent(Ath10k::PowerEvent::CapabilitySleep);
-            self->setProperty("Ath10kPowerLastCapabilityResult", static_cast<UInt32>(result), 32);
+            ATH10K_DIAG_PROP_AT(*self, "Ath10kPowerLastCapabilityResult", static_cast<UInt32>(result), 32);
         } else if (note->changeFlags == kIOPMSystemCapabilityDidChange && !hadCPU && hasCPU) {
             const IOReturn result = self->requestPowerEvent(Ath10k::PowerEvent::CapabilityWake);
-            self->setProperty("Ath10kPowerLastCapabilityResult", static_cast<UInt32>(result), 32);
+            ATH10K_DIAG_PROP_AT(*self, "Ath10kPowerLastCapabilityResult", static_cast<UInt32>(result), 32);
         }
         return kIOReturnSuccess;
     }
@@ -269,6 +273,7 @@ OSDefineMetaClassAndStructors(Ath10kPMProviderObserver, IOService)
 // Caller holds _pmTraceLock. Publish a copy, never an alias of mutable storage.
 void Ath10kPCIDevice::pmTracePublish(IOService *destination, bool previous)
 {
+#if ATH10K_DIAGNOSTICS
     Ath10k::PMTraceRecord ordered[Ath10k::PMTrace::capacity];
     const UInt32 count = _pmTrace.copyOrdered(ordered);
     const char *history = previous ? "Ath10kPMPreviousEventHistory" : "Ath10kPMEventHistory";
@@ -324,9 +329,11 @@ void Ath10kPCIDevice::pmTracePublish(IOService *destination, bool previous)
     destination->setProperty("Ath10kPMGeneralRootCalls", _pmTrace.generalCalls, 32);
     destination->setProperty("Ath10kPMProviderWillChangeCount", _pmTrace.providerWill, 32);
     destination->setProperty("Ath10kPMProviderDidChangeCount", _pmTrace.providerDid, 32);
+#endif // ATH10K_DIAGNOSTICS
 }
 void Ath10kPCIDevice::pmTraceEvent(Ath10k::PMTraceEvent event, UInt32 a, UInt32 b, UInt32 c)
 {
+#if ATH10K_DIAGNOSTICS
     if (!_pmTraceLock)
         return;
     IOLockLock(_pmTraceLock);
@@ -355,9 +362,11 @@ void Ath10kPCIDevice::pmTraceEvent(Ath10k::PMTraceEvent event, UInt32 a, UInt32 
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Verbose, "Ath10kMac: PMTRACE id=%llx seq=%u event=%u a=0x%x b=0x%x c=0x%x uptime-ms=%llu\n",
                       static_cast<unsigned long long>(getRegistryEntryID()), sequence, static_cast<UInt32>(event), a, b, c,
                       static_cast<unsigned long long>(ns / 1000000u));
+#endif // ATH10K_DIAGNOSTICS
 }
 void Ath10kPCIDevice::pmTraceSnapshot(Ath10k::PMTraceEvent event, IOService *provider)
 {
+#if ATH10K_DIAGNOSTICS
     if (!_pmTraceLock)
         return;
     const bool selfPresent = pmPropertyPresent(this), providerPresent = pmPropertyPresent(provider);
@@ -371,9 +380,11 @@ void Ath10kPCIDevice::pmTraceSnapshot(Ath10k::PMTraceEvent event, IOService *pro
     setProperty("Ath10kPMProviderState", providerState, 32);
     setProperty("Ath10kPMSnapshotEvent", static_cast<UInt32>(event), 32);
     pmTraceEvent(event, (selfPresent ? 1u : 0u) | (providerPresent ? 2u : 0u), selfState, providerState);
+#endif // ATH10K_DIAGNOSTICS
 }
 void Ath10kPCIDevice::pmTraceRuntimeSample(UInt64 tickMs)
 {
+#if ATH10K_DIAGNOSTICS
     // Called only under the existing runtime gate; no new timer or work loop.
     if (!_pmTraceLock || _pmRuntimeSampleDone)
         return;
@@ -385,6 +396,7 @@ void Ath10kPCIDevice::pmTraceRuntimeSample(UInt64 tickMs)
         return;
     _pmRuntimeSampleDone = true;
     pmTraceSnapshot(Ath10k::PMTraceEvent::RuntimeSample, _pci);
+#endif // ATH10K_DIAGNOSTICS
 }
 IOReturn Ath10kPCIDevice::registerWithPolicyMaker(IOService *policyMaker)
 {
@@ -404,8 +416,8 @@ IOReturn Ath10kPCIDevice::registerWithPolicyMaker(IOService *policyMaker)
         result = policyMaker->registerPowerDriver(this, states, 2);
         _pmRegistrationSubmitted = result == kIOReturnSuccess;
     }
-    setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
-    setProperty("Ath10kPowerDriverRegistered", _pmRegistrationSubmitted);
+    ATH10K_DIAG_PROP("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
+    ATH10K_DIAG_PROP("Ath10kPowerDriverRegistered", _pmRegistrationSubmitted);
     pmTraceEvent(Ath10k::PMTraceEvent::RegisterResult, static_cast<UInt32>(result));
     pmTraceSnapshot(Ath10k::PMTraceEvent::AfterRegisterRequest, _pci);
     pmTraceEvent(Ath10k::PMTraceEvent::PolicyMakerReturn, static_cast<UInt32>(result));
@@ -427,9 +439,9 @@ void Ath10kPCIDevice::preparePMObservers()
         return;
     if (getPMRootDomain())
         _pmGeneralNotifier = registerSleepWakeInterest(generalPowerObserver, this, nullptr);
-    setProperty("Ath10kPMGeneralObserverRegistered", _pmGeneralNotifier != nullptr);
+    ATH10K_DIAG_PROP("Ath10kPMGeneralObserverRegistered", _pmGeneralNotifier != nullptr);
     pmTraceEvent(Ath10k::PMTraceEvent::GeneralRegistration, _pmGeneralNotifier != nullptr);
-    setProperty("Ath10kPMProviderInterestRequested", false);
+    ATH10K_DIAG_PROP("Ath10kPMProviderInterestRequested", false);
     if (!_pci || !pmPropertyPresent(_pci))
         return;
     auto *observer = new Ath10kPMProviderObserver;
@@ -443,8 +455,8 @@ void Ath10kPCIDevice::preparePMObservers()
     _pmProviderObserver = observer;
     const auto flags = _pci->registerInterestedDriver(observer);
     // Return value is capability flags, NOT registration success.
-    setProperty("Ath10kPMProviderInterestRequested", true);
-    setProperty("Ath10kPMProviderInterestFlags", static_cast<UInt32>(flags), 32);
+    ATH10K_DIAG_PROP("Ath10kPMProviderInterestRequested", true);
+    ATH10K_DIAG_PROP("Ath10kPMProviderInterestFlags", static_cast<UInt32>(flags), 32);
     pmTraceEvent(Ath10k::PMTraceEvent::ProviderInterest, static_cast<UInt32>(flags));
 }
 void Ath10kPCIDevice::releasePMObservers()
@@ -498,10 +510,10 @@ void Ath10kPCIDevice::quarantineRuntimeWithoutMMIO(const char *reason)
     _wmiLive.status = reason;
     _power.needsRestart = true;
     _power.status = "pm-quarantined";
-    setProperty("Ath10kDMAQuarantine", true);
-    setProperty("Ath10kWMIRuntimeActive", false);
-    setProperty("Ath10kWMIRuntimePrepared", false);
-    setProperty("Ath10kPMQuiesceQuarantined", true);
+    ATH10K_DIAG_PROP("Ath10kDMAQuarantine", true);
+    ATH10K_DIAG_PROP("Ath10kWMIRuntimeActive", false);
+    ATH10K_DIAG_PROP("Ath10kWMIRuntimePrepared", false);
+    ATH10K_DIAG_PROP("Ath10kPMQuiesceQuarantined", true);
     publishPowerState();
 }
 bool Ath10kPCIDevice::waitForInitialPower()
@@ -518,7 +530,7 @@ bool Ath10kPCIDevice::waitForInitialPower()
         if (attempt < 250)
             IOSleep(20);
     }
-    setProperty("Ath10kPMInitialOnConfirmed", ready);
+    ATH10K_DIAG_PROP("Ath10kPMInitialOnConfirmed", ready);
     pmTraceSnapshot(Ath10k::PMTraceEvent::InitialOnSample, _pci);
     return ready;
 }
@@ -539,7 +551,7 @@ IOReturn Ath10kPCIDevice::controlPMTeardown(OSObject *owner, void *, void *, voi
     if (self->_systemSuspended || self->_power.needsRestart) {
         self->_pmTeardownSafe = self->_power.dmaIsolated && !self->_dmaQuarantine && !self->_wmiLive.prepared && !self->_wmiLive.active && !self->_runtimeActive && !self->_runtimeInterruptsEnabled && !self->_irqRegistered;
     } else if (!self->pmCanQuiesce()) {
-        self->setProperty("Ath10kPMQuiesceSkippedUnknownPower", true);
+        ATH10K_DIAG_PROP_AT(*self, "Ath10kPMQuiesceSkippedUnknownPower", true);
     } else {
         self->endWMIRuntime("stopped-before-pmstop");
         if (self->_runtimeActive || self->_runtimeInterruptsEnabled) {
@@ -557,7 +569,7 @@ IOReturn Ath10kPCIDevice::controlPMTeardown(OSObject *owner, void *, void *, voi
     if (!self->_pmTeardownSafe) {
         self->quarantineRuntimeWithoutMMIO("stop-dma-quarantined");
     }
-    self->setProperty("Ath10kPMTeardownSafe", self->_pmTeardownSafe);
+    ATH10K_DIAG_PROP_AT(*self, "Ath10kPMTeardownSafe", self->_pmTeardownSafe);
     return self->_pmTeardownSafe ? kIOReturnSuccess : kIOReturnError;
 }
 bool Ath10kPCIDevice::preparePowerTeardown()

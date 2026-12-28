@@ -42,9 +42,9 @@ static void ath10kSetRecoveryStatus(IOService *provider, const char *phase, cons
 {
     if (!provider)
         return;
-    provider->setProperty("Ath10kRecoveryPhase", phase);
+    ATH10K_DIAG_PROP_AT(*provider, "Ath10kRecoveryPhase", phase);
     if (detail)
-        provider->setProperty("Ath10kRecoveryDetail", detail);
+        ATH10K_DIAG_PROP_AT(*provider, "Ath10kRecoveryDetail", detail);
 }
 
 static bool ath10kBytesEqual(const void *lhs, const void *rhs, UInt32 length)
@@ -106,19 +106,19 @@ bool Ath10kPCIDevice::start(IOService *provider)
     if (auto *bssDetails = OSDynamicCast(OSBoolean, getProperty("Ath10kPublishBSSDetails")))
         _publishBSSDetails = bssDetails->isTrue();
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: start v1.0.16 (deferred device initialization)\n");
-    setProperty("Ath10kPMInitialOnConfirmed", false);
-    setProperty("Ath10kPowerDriverRegistered", false);
-    setProperty("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
-    setProperty("Ath10kPowerInitialRequestResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
-    setProperty("Ath10kRuntimeArmingResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
+    ATH10K_DIAG_PROP("Ath10kPMInitialOnConfirmed", false);
+    ATH10K_DIAG_PROP("Ath10kPowerDriverRegistered", false);
+    ATH10K_DIAG_PROP("Ath10kPowerDriverRegistrationResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
+    ATH10K_DIAG_PROP("Ath10kPowerInitialRequestResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
+    ATH10K_DIAG_PROP("Ath10kRuntimeArmingResult", static_cast<UInt64>(static_cast<UInt32>(kIOReturnNotReady)), 64);
     ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: start: super::start begin\n");
 
     _pmTraceLock = IOLockAlloc();
-    setProperty("Ath10kPMTraceAvailable", _pmTraceLock != nullptr);
+    ATH10K_DIAG_PROP("Ath10kPMTraceAvailable", _pmTraceLock != nullptr);
     // 端口占用锁必须早于服务发布，newUserClient 依赖它做单客户端互斥。
     _controlPortLock = IOSimpleLockAlloc();
-    setProperty("Ath10kControlAdminOnly", _controlAdminOnly);
-    setProperty("Ath10kPMDriverGeneration", getRegistryEntryID(), 64);
+    ATH10K_DIAG_PROP("Ath10kControlAdminOnly", _controlAdminOnly);
+    ATH10K_DIAG_PROP("Ath10kPMDriverGeneration", getRegistryEntryID(), 64);
     pmTraceSnapshot(Ath10k::PMTraceEvent::BeforeSuperStart, provider);
     if (!super::start(provider)) {
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: super::start failed\n");
@@ -127,11 +127,12 @@ bool Ath10kPCIDevice::start(IOService *provider)
 
     ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: start: super::start complete\n");
     _powerManaged = true; // The network superclass owns PMinit/joinPMtree.
-    setProperty("Ath10kPMInitReturned", true);
+    ATH10K_DIAG_PROP("Ath10kPMInitReturned", true);
     pmTraceSnapshot(Ath10k::PMTraceEvent::AfterSuperStart, provider);
     _pci = OSDynamicCast(IOPCIDevice, provider);
     if (!_pci) {
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: provider is not IOPCIDevice\n");
+        // 启动失败路径：必须留在 release 日志里，否则设备静默不工作。
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: provider is not IOPCIDevice\n");
         return false;
     }
     ath10kSetRecoveryStatus(_pci, "driver-starting", "Ath10kMac matched the PCI device");
@@ -274,7 +275,7 @@ void Ath10kPCIDevice::runDeferredProbe()
         const IOReturn requested = changePowerStateTo(1);
         pmTraceEvent(Ath10k::PMTraceEvent::InitialRequestResult, static_cast<UInt32>(requested));
         pmTraceSnapshot(Ath10k::PMTraceEvent::AfterInitialRequest, _pci);
-        setProperty("Ath10kPowerInitialRequestResult", static_cast<UInt64>(static_cast<UInt32>(requested)), 64);
+        ATH10K_DIAG_PROP("Ath10kPowerInitialRequestResult", static_cast<UInt64>(static_cast<UInt32>(requested)), 64);
         if (requested != kIOReturnSuccess) {
             prerequisitesReady = false;
             probeFailure = "power-initial-request-failed";
@@ -285,7 +286,7 @@ void Ath10kPCIDevice::runDeferredProbe()
     }
     if (_wmiLive.prepared && _wmiWorkLoop && prerequisitesReady && !powerIOBlocked()) {
         armingResult = _wmiWorkLoop->runAction(controlWMIRuntime, this);
-        setProperty("Ath10kRuntimeArmingResult", static_cast<UInt64>(static_cast<UInt32>(armingResult)), 64);
+        ATH10K_DIAG_PROP("Ath10kRuntimeArmingResult", static_cast<UInt64>(static_cast<UInt32>(armingResult)), 64);
         if (armingResult != kIOReturnSuccess) {
             prerequisitesReady = false;
             probeFailure = "runtime-arming-failed";
@@ -663,7 +664,8 @@ void Ath10kPCIDevice::dumpPCICapabilities()
 
     const UInt16 status = _pci->configRead16(kIOPCIConfigStatus);
     if ((status & kPCIStatusCapabilitiesList) == 0) {
-        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: PCI capabilities list not advertised\n");
+        // 无能力列表会让 MSI/PCIe 初始化整体降级，release 也要留下线索。
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: PCI capabilities list not advertised\n");
         return;
     }
 
@@ -962,7 +964,7 @@ void Ath10kPCIDevice::teardownIRQParity()
         if (restored)
             _intxConfigChanged = false;
         else
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: INTx config restoration unverified\n");
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: INTx config restoration unverified\n");
     }
 }
 
@@ -1209,8 +1211,8 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
     self->_wmiLive.status = self->_runtimeIRQArmed ? (self->_irqMessaged ? "active-msi-worker" : "active-intx-worker") : "active-polling";
     self->publishDiagnosticProperties();
     if (self->_pci) {
-        self->_pci->setProperty("Ath10kRecoveryPhase", "ready");
-        self->_pci->setProperty("Ath10kRecoveryDetail", "Firmware runtime is active; waiting for app scan/connect");
+        ATH10K_DIAG_PROP_AT(*self->_pci, "Ath10kRecoveryPhase", "ready");
+        ATH10K_DIAG_PROP_AT(*self->_pci, "Ath10kRecoveryDetail", "Firmware runtime is active; waiting for app scan/connect");
     }
     ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: WMI RUNTIME ACTIVE mode=%s\n", self->_wmiLive.status);
     return kIOReturnSuccess;
@@ -1224,7 +1226,9 @@ const char *Ath10kPCIDevice::serviceRuntime()
     const UInt64 tickMs = tickNS / 1000000u;
     pmTraceRuntimeSample(tickMs);
     const bool maintenance = tickMs - _wmiLive.lastMaintenanceMs >= 1000;
+#if ATH10K_PERF_COUNTERS
     const UInt64 started = Ath10k::uptimeNS();
+#endif
     _ethernetAdapter.setRXBatchEnabled(ATH10K_RX_BATCH);
     const char *error = drainWMIRuntime();
     if (!error) {
@@ -1255,7 +1259,9 @@ const char *Ath10kPCIDevice::serviceRuntime()
         error = serviceHTTRx();
         _nextRxDoneRetryMs = _rxSetup.rxDoneConsecutiveWaits ? tickMs + 1 : 0;
     }
+#if ATH10K_PERF_COUNTERS
     _perf.rx.add(Ath10k::uptimeNS() - rxStarted);
+#endif
     // RX and reorder delivery can unblock TCP ACK/data transmission. Check
     // completions again before returning rather than waiting for another poll.
     if (!error)
@@ -1295,7 +1301,9 @@ const char *Ath10kPCIDevice::serviceRuntime()
         _connection.fwStats.observedRateSerial = _connection.fwStats.rateSerial;
         _connection.fwStats.rateObservedMs = tickMs;
     }
+#if ATH10K_PERF_COUNTERS
     _perf.worker.add(Ath10k::uptimeNS() - started);
+#endif
     if (maintenance) {
         _wmiLive.lastMaintenanceMs = tickMs;
         publishWMIRuntimeProperties();
@@ -1438,8 +1446,9 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
         _dmaQuarantine = true;
     _runtimeWakeAsserted = false;
     restorePCIeBringupParity();
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: WMI RUNTIME STOP reason=%s polls=%u rx=%u irq-stop=%s reset=%s\n",
-                      reason, _wmiLive.polls, _wmiLive.rxCount, irqOK ? "yes" : "no", resetOK ? "yes" : "no");
+    // 与 WMI RUNTIME ACTIVE 对称：运行时停止是 release 也要保留的生命周期节点。
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: WMI RUNTIME STOP reason=%s polls=%u rx=%u irq-stop=%s reset=%s\n",
+                             reason, _wmiLive.polls, _wmiLive.rxCount, irqOK ? "yes" : "no", resetOK ? "yes" : "no");
     publishDiagnosticProperties();
 }
 
@@ -1485,9 +1494,9 @@ void Ath10kPCIDevice::releaseWMIRuntime()
 IOReturn Ath10kPCIDevice::setPowerState(unsigned long state, IOService *device)
 {
     pmTraceEvent(Ath10k::PMTraceEvent::SetStateEnter, static_cast<UInt32>(state), device == this);
-    setProperty("Ath10kPowerLastDeviceOrdinal", static_cast<UInt64>(state), 64);
+    ATH10K_DIAG_PROP("Ath10kPowerLastDeviceOrdinal", static_cast<UInt64>(state), 64);
     const IOReturn result = (device != this || state > 1) ? kIOReturnBadArgument : requestPowerEvent(state ? Ath10k::PowerEvent::DeviceOn : Ath10k::PowerEvent::DeviceOff);
-    setProperty("Ath10kPowerLastDeviceResult", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
+    ATH10K_DIAG_PROP("Ath10kPowerLastDeviceResult", static_cast<UInt64>(static_cast<UInt32>(result)), 64);
     pmTraceEvent(Ath10k::PMTraceEvent::SetStateReturn, static_cast<UInt32>(state), static_cast<UInt32>(result));
     return result == kIOReturnSuccess ? kIOPMAckImplied : static_cast<IOReturn>(Ath10k::kPowerFailureAckTimeoutUS);
 }
@@ -1501,6 +1510,12 @@ void Ath10kPCIDevice::systemWillShutdown(IOOptionBits specifier)
 
 void Ath10kPCIDevice::publishWMIRuntimeProperties()
 {
+#if !ATH10K_DIAGNOSTICS
+    // release 只保留 App 可见的运行时状态和连接/流量快照；其余属性由
+    // ATH10K_DIAGNOSTICS 编译掉。
+    setProperty("Ath10kWMIRuntimeStatus", _wmiLive.status);
+    publishConnection();
+#else
     // Capture all INTx counters under the same lock used by runtimeIRQFilter.
     // The lock is absent only during pre-IRQ startup, before the filter can
     // run. Release it before IORegistry calls: property publication is not part
@@ -1853,6 +1868,7 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIRuntimePackageID", (UInt64)_wmiEvents.pkgId, 32);
     setProperty("Ath10kWMICreditsAvailable", (UInt64)_wmi.credits.available, 32);
     setProperty("Ath10kWMICreditsOutstanding", (UInt64)_wmi.credits.outstanding, 32);
+#endif // ATH10K_DIAGNOSTICS
 }
 
 bool Ath10kPCIDevice::htcRepostRuntimeReceive()
@@ -3116,10 +3132,17 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
             return "htt-refill-address";
         }
         bzero(buffer.virtualAddress(), Ath10k::kHTTRxBufferBytes);
+#if ATH10K_PERF_COUNTERS
+        ++_perf.rxRefillBuffers;
+        _perf.rxRefillClearBytes += Ath10k::kHTTRxBufferBytes;
+#endif
         if (!buffer.syncForDevice()) {
             abortRXStage();
             return "htt-refill-buffer-sync";
         }
+#if ATH10K_PERF_COUNTERS
+        ++_perf.rxRefillSyncFrames;
+#endif
     }
     auto *ring = static_cast<UInt8 *>(_httRxRing.virtualAddress());
     for (UInt32 n = 0; n < count; ++n) {
@@ -3155,28 +3178,32 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
     // Defrag state/counters follow the same commit boundary as RX ownership.
     _rxDefrag.commitTransaction(_connection);
     _rxBatch.commitDiagnostics(_connection);
+#if ATH10K_PERF_COUNTERS
     _perf.rxDirect += _rxServiceScratch.rxDirect;
     _perf.rxAssembly += _rxServiceScratch.rxAssembly;
+#endif
     _connection.rxChainDrops += _rxServiceScratch.rxChainDrops;
     if (_rxServiceScratch.decodeFailures) {
         auto &sample = _rxDecodeSample;
         sample.failures += _rxServiceScratch.decodeFailures;
         if (!sample.valid || (sample.failures & 0xffu) == 0) {
             sample.valid = true;
-            setProperty("Ath10kDataRxDecodeFailures", sample.failures, 32);
-            setProperty("Ath10kDataRxLastAttention", _rxServiceScratch.lastAttention, 32);
-            setProperty("Ath10kDataRxLastDecap", _rxServiceScratch.lastDecap, 32);
-            setProperty("Ath10kDataRxLastDescriptorLength", _rxServiceScratch.lastDescriptorLength, 32);
-            setProperty("Ath10kDataRxLastIndicatedLength", _rxServiceScratch.lastIndicatedLength, 32);
-            setProperty("Ath10kDataRxLastPeer", _rxServiceScratch.lastPeer, 32);
-            setProperty("Ath10kDataRxLastStatus", _rxServiceScratch.lastStatus, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxDecodeFailures", sample.failures, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxLastAttention", _rxServiceScratch.lastAttention, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxLastDecap", _rxServiceScratch.lastDecap, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxLastDescriptorLength", _rxServiceScratch.lastDescriptorLength, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxLastIndicatedLength", _rxServiceScratch.lastIndicatedLength, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxLastPeer", _rxServiceScratch.lastPeer, 32);
+            ATH10K_DIAG_PROP("Ath10kDataRxLastStatus", _rxServiceScratch.lastStatus, 32);
         }
     }
     // Commit per-MPDU telemetry and network delivery only once ownership moves.
     if (_rxServiceScratch.firstDescriptorValid) {
         Ath10k::recordRxBlockAck(_connection, _rxServiceScratch.firstDescriptor);
+#if ATH10K_PERF_COUNTERS
         Ath10k::recordRXRate(_perf.rate, _rxServiceScratch.firstDescriptor,
                              _rxServiceScratch.firstDescriptorBytes);
+#endif
     }
     for (UInt32 n = 0; n < logical; ++n)
         _connection.rxChainedBuffers += chainCounts[n];
@@ -8127,6 +8154,7 @@ const char *Ath10kPCIDevice::chipName() const
 void Ath10kPCIDevice::publishDiagnosticProperties()
 {
     publishWMIRuntimeProperties();
+#if ATH10K_DIAGNOSTICS
     // DMA 隔离态下这些映射只能随重启回收（释放会让仍在 DMA 的设备写已释放
     // 内存）。该状态必须由用户可见，而不是只留在日志里。
     setProperty("Ath10kRebootRequired", _dmaQuarantine);
@@ -8734,5 +8762,6 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
         setProperty("bar0-physical", (UInt64)_bar0Map->getPhysicalAddress(), 64);
         setProperty("bar0-length", (UInt64)_bar0Map->getLength(), 64);
     }
+#endif // ATH10K_DIAGNOSTICS
     setName(chipName());
 }

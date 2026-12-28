@@ -17,7 +17,9 @@ class BuildModeTests(unittest.TestCase):
         self.assertIn("build_variant release", text)
         self.assertIn("debug_level=1", text)
         self.assertIn("debug_level=3", text)
-        self.assertIn('LIFECYCLE_LOG=1', text)
+        # 生命周期日志在 release 也保留，但通过变量传入而不是写死在 make 调用里。
+        self.assertIn("lifecycle_log=1", text)
+        self.assertIn('LIFECYCLE_LOG="$lifecycle_log"', text)
 
     def test_script_rejects_unknown_mode_before_building(self):
         result = subprocess.run(

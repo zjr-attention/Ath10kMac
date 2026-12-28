@@ -141,9 +141,9 @@ bool Ath10kPCIDevice::requestDeviceRestart()
     if (_dmaQuarantine || (powerIOBlocked() && !powerRestartAllowed()))
         return false;
     _reprobeRequested = true;
-    setProperty("Ath10kRestartTerminationFailed", false);
-    _pci->setProperty("Ath10kRecoveryPhase", "restart-requested");
-    _pci->setProperty("Ath10kRecoveryDetail", "App requested guarded driver termination and PCI rematch");
+    ATH10K_DIAG_PROP("Ath10kRestartTerminationFailed", false);
+    ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryPhase", "restart-requested");
+    ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryDetail", "App requested guarded driver termination and PCI rematch");
     // Only prepare under the hardware gate. IOService termination runs after
     // runAction returns, so stop() can never release a currently executing gate.
     return true;
@@ -159,8 +159,8 @@ IOReturn Ath10kPCIDevice::controlRestartFailed(OSObject *owner, void *, void *, 
         return kIOReturnNotReady;
     self->_reprobeRequested = false;
     ++self->_restartTerminationFailures;
-    self->setProperty("Ath10kRestartTerminationFailed", true);
-    self->setProperty("Ath10kRestartTerminationFailures", self->_restartTerminationFailures, 32);
+    ATH10K_DIAG_PROP_AT(*self, "Ath10kRestartTerminationFailed", true);
+    ATH10K_DIAG_PROP_AT(*self, "Ath10kRestartTerminationFailures", self->_restartTerminationFailures, 32);
     // The old runtime was stopped before terminate(). Keep it stopped; a
     // later Restart can retry termination without another reset. Do not set
     // PowerState::needsRestart: PM teardown interprets it as a sleep handoff
@@ -169,9 +169,9 @@ IOReturn Ath10kPCIDevice::controlRestartFailed(OSObject *owner, void *, void *, 
         self->_wmiLive.status = "restart-terminate-failed";
         self->_connection.error = "restart-terminate-failed";
         self->setProperty("Ath10kWMIRuntimeStatus", self->_wmiLive.status);
-        self->setProperty("Ath10kConnectionError", self->_connection.error);
-        self->_pci->setProperty("Ath10kRecoveryPhase", "restart-terminate-failed");
-        self->_pci->setProperty("Ath10kRecoveryDetail", "Runtime stopped; IOService termination refused; guarded retry required");
+        ATH10K_DIAG_PROP_AT(*self, "Ath10kConnectionError", self->_connection.error);
+        ATH10K_DIAG_PROP_AT(*self->_pci, "Ath10kRecoveryPhase", "restart-terminate-failed");
+        ATH10K_DIAG_PROP_AT(*self->_pci, "Ath10kRecoveryDetail", "Runtime stopped; IOService termination refused; guarded retry required");
     }
     return kIOReturnSuccess;
 }

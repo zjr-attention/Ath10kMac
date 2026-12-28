@@ -165,8 +165,8 @@ make app
 `make` 会调用无参数的 `./scripts/build-kext.sh`，同时构建两种版本。构建脚本会执行固件准备与 kext 符号检查；`make app` 只构建配套应用。输出：
 
 - Kext: `build/out/Ath10kMac.kext`
-- Release kext: `build/release/Ath10kMac.kext`（`DEBUG_LOG=1 DEBUG_LEVEL=1 LIFECYCLE_LOG=1`，记录生命周期关键节点以及 Error/Warn）
-- Debug kext: `build/debug/Ath10kMac.kext`（`DEBUG_LOG=1 DEBUG_LEVEL=3 LIFECYCLE_LOG=1`，记录全部 Error/Warn/Info/Verbose 日志，用于排查问题）
+- Release kext: `build/release/Ath10kMac.kext`（`DEBUG_LOG=1 DEBUG_LEVEL=1 LIFECYCLE_LOG=1`，记录生命周期关键节点以及 Error/Warn；IORegistry 只发布 App 读取的开关状态与流量字节）
+- Debug kext: `build/debug/Ath10kMac.kext`（`DEBUG_LOG=1 DEBUG_LEVEL=3 LIFECYCLE_LOG=1`，记录全部 Error/Warn/Info/Verbose 日志，并发布计数、阶段快照与 PM 追踪等完整诊断属性，用于排查问题）
 - App: `build/Ath10k Connectivity.app`
 
 kext 的 `Info.plist` 模板位于 `templates/Ath10kMac.kext/Contents/Info.plist`；构建时会把本地覆盖层或模板复制到 kext 产物。debug 版本额外包含每 30 秒一条 `[health]` 运行快照（阶段、速率、收发计数、错误/丢包、WMI credit 等）、逐条 WMI 命令历史以及 `[wmi]`、`[conn]`、`[tx]`、`[rx]`、`[power]` 等排查日志。release 版本只保留启动、固件、运行时、连接、电源和 teardown 等生命周期关键节点，以及异常与警告日志。日志只记录状态、计数、索引和错误码，不输出 SSID、BSSID、MAC、IP 或密钥。查看近期日志：
@@ -400,7 +400,7 @@ make                               # same as no-argument script: both modes
 make app
 ```
 
-`./scripts/build-kext.sh [release|debug]` selects one mode; no argument (or plain `make`) builds both variants. The release kext (`DEBUG_LOG=1 DEBUG_LEVEL=1 LIFECYCLE_LOG=1`) logs lifecycle milestones plus errors and warnings. The debug kext (`DEBUG_LOG=1 DEBUG_LEVEL=3 LIFECYCLE_LOG=1`) logs all Error/Warn/Info/Verbose diagnostics for troubleshooting. The kext `Info.plist` template lives at `templates/Ath10kMac.kext/Contents/Info.plist`; the local overlay is preferred when present.
+`./scripts/build-kext.sh [release|debug]` selects one mode; no argument (or plain `make`) builds both variants. The release kext (`DEBUG_LOG=1 DEBUG_LEVEL=1 LIFECYCLE_LOG=1`) logs lifecycle milestones plus errors and warnings, and publishes only the IORegistry properties the App reads (enable state and traffic bytes). The debug kext (`DEBUG_LOG=1 DEBUG_LEVEL=3 LIFECYCLE_LOG=1`) logs all Error/Warn/Info/Verbose diagnostics and publishes the full diagnostic property set (counters, stage snapshots, PM trace). The kext `Info.plist` template lives at `templates/Ath10kMac.kext/Contents/Info.plist`; the local overlay is preferred when present.
 
 The debug build emits a `[health]` snapshot every 30 seconds and per-command WMI history, while the release build keeps startup, firmware, runtime, connection, power, and teardown milestones plus errors and warnings. Logs contain state, counters, indexes, and error codes only; SSID, BSSID, MAC, IP, and key material are not printed. To inspect recent records:
 

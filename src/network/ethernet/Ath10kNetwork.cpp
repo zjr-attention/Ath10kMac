@@ -100,6 +100,10 @@ void Ath10kPCIDevice::setNetworkEnabled(bool enabled, bool userIntent)
 {
     if (!_ethernetAdapter.setEnableIntent(enabled, userIntent))
         return;
+    // 开关意图变化是用户可见的生命周期事件：release 也要能看出 WiFi 是被谁
+    // 关掉/打开的，而不是只看到一条来源不明的 disconnect-begin。
+    ATH10K_LOG_RAW_LIFECYCLE("Ath10kMac: [connection] wifi-%s source=%s\n",
+                             enabled ? "enabled" : "disabled", userIntent ? "user" : "interface");
     if (!enabled) {
         if (_connection.stage != Ath10k::LinkStage::Disabled && _connection.disconnect == Ath10k::DisconnectStage::None) {
             _connection.diagnostics.cancelOrigin = userIntent ? "wifi-disabled" : "interface-disabled";
@@ -230,8 +234,13 @@ bool Ath10kPCIDevice::prepareNetwork()
 }
 void Ath10kPCIDevice::publishConnection()
 {
-    setProperty("Ath10kInterfaceEnabled", _ethernetAdapter.interfaceEnabled());
+    // App 只通过 IORegistry 读取开关状态与流量字节；其余属性是现场诊断快照，
+    // release 构建不生成，避免每次连接状态变化都做数百次属性更新。
     setProperty("Ath10kWiFiEnabled", _ethernetAdapter.wifiEnabled());
+    setProperty("Ath10kDataTxBytes", _connection.txBytes, 64);
+    setProperty("Ath10kDataRxBytes", _connection.rxBytes, 64);
+#if ATH10K_DIAGNOSTICS
+    setProperty("Ath10kInterfaceEnabled", _ethernetAdapter.interfaceEnabled());
     setProperty("Ath10kNetworkEnabled", networkEnabled());
     setProperty("Ath10kQoSEnabled", _connection.ap.wmmPresent);
     setProperty("Ath10kWMMParameterCount", _connection.ap.wmmCount, 32);
@@ -536,8 +545,6 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kDataTxCompletions", _connection.dataCompleted, 32);
     setProperty("Ath10kDataTxNoAck", _connection.dataNoAck, 32);
     setProperty("Ath10kDataTxDiscard", _connection.dataDiscard, 32);
-    setProperty("Ath10kDataTxBytes", _connection.txBytes, 64);
-    setProperty("Ath10kDataRxBytes", _connection.rxBytes, 64);
     setProperty("Ath10kDataTxLatencyTotalMs", _connection.dataLatencyMs, 64);
     setProperty("Ath10kDataTxLatencyMaxMs", _connection.dataLatencyMaxMs, 64);
     setProperty("Ath10kPayloadCache", ATH10K_PAYLOAD_CACHE != 0);
@@ -550,13 +557,25 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kRuntimeMSIUnmaskEnableValue", _runtimeIRQUnmaskEnableValue, 32);
     setProperty("Ath10kRuntimeMSIWorkers", _runtimeIRQWorkers, 32);
     setProperty("Ath10kRuntimeMSIReschedules", _runtimeIRQReschedules, 32);
+#if ATH10K_PERF_COUNTERS
     setProperty("Ath10kDataTxWakeups", _perf.txWakeups, 32);
+#endif
     setProperty("Ath10kDataTxResumePending", Ath10k::kDataTxSlots * 3 / 4, 32);
     setProperty("Ath10kOutputQueueCapacity", Ath10k::kOutputQueueCapacity, 32);
+#if ATH10K_PERF_COUNTERS
     setProperty("Ath10kRxDeliveryFlushes", _perf.rxFlushes, 32);
     setProperty("Ath10kRxDeliveryBatchMax", _perf.rxFlushMax, 32);
     setProperty("Ath10kRxDirectBuffers", _perf.rxDirect, 32);
     setProperty("Ath10kRxAssemblyCopies", _perf.rxAssembly, 32);
+    // R09-D：仅 debug 构建发布的热路径侦测计数；release 不生成这些属性。
+    setProperty("Ath10kPerfServiceTxCalls", _perf.serviceTxCalls, 32);
+    setProperty("Ath10kPerfCESnapshots", _perf.ceSnapshots, 32);
+    setProperty("Ath10kPerfCEDoorbells", _perf.ceDoorbells, 32);
+    setProperty("Ath10kPerfCEDoorbellMismatches", _perf.ceDoorbellMismatches, 32);
+    setProperty("Ath10kPerfRxRefillBuffers", _perf.rxRefillBuffers, 32);
+    setProperty("Ath10kPerfRxRefillSyncFrames", _perf.rxRefillSyncFrames, 32);
+    setProperty("Ath10kPerfRxRefillClearBytes", _perf.rxRefillClearBytes, 64);
+#endif
     UInt32 count = 0, hits = 0, misses = 0, refills = 0, failures = 0;
     _rxReserveRuntime.snapshot(count, hits, misses, refills, failures);
     setProperty("Ath10kRxReserveEnabled", _rxReserveRuntime.hasTimer());
@@ -565,6 +584,7 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kRxReserveMisses", misses, 32);
     setProperty("Ath10kRxReserveRefills", refills, 32);
     setProperty("Ath10kRxReserveFailures", failures, 32);
+#if ATH10K_PERF_COUNTERS
     const Ath10k::Duration *durations[] = { &_perf.worker, &_perf.rx, &_perf.delivery };
     const char *total[] = { "Ath10kRuntimeWorkerTotalNS", "Ath10kRxWorkerTotalNS", "Ath10kRxDeliveryTotalNS" };
     const char *maximum[] = { "Ath10kRuntimeWorkerMaxNS", "Ath10kRxWorkerMaxNS", "Ath10kRxDeliveryMaxNS" };
@@ -587,6 +607,8 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kRxRateHT", rate.ht, 32);
     setProperty("Ath10kRxRateVHT", rate.vht, 32);
     setProperty("Ath10kRxRateMU", rate.mu, 32);
+#endif // ATH10K_PERF_COUNTERS
+#endif // ATH10K_DIAGNOSTICS
 }
 UInt32 Ath10kPCIDevice::outputPacket(mbuf_t packet, void *)
 {
@@ -796,9 +818,13 @@ void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::Allocation);
                 continue;
             }
+#if ATH10K_PERF_COUNTERS
             const UInt64 started = Ath10k::uptimeNS();
+#endif
             _networkInterface->inputPacket(packet, length, _ethernetAdapter.rxBatchEnabled() ? IONetworkInterface::kInputOptionQueuePacket : 0);
+#if ATH10K_PERF_COUNTERS
             _perf.delivery.add(Ath10k::uptimeNS() - started);
+#endif
             if (_ethernetAdapter.noteRXPacketQueued(Ath10k::kRXDeliveryBatchLimit))
                 flushNetworkRX();
             ++s.rxPackets;
@@ -814,9 +840,11 @@ void Ath10kPCIDevice::flushNetworkRX()
         return;
     if (_networkInterface)
         _networkInterface->flushInputQueue();
+#if ATH10K_PERF_COUNTERS
     ++_perf.rxFlushes;
     if (queued > _perf.rxFlushMax)
         _perf.rxFlushMax = queued;
+#endif
 }
 void Ath10kPCIDevice::finishNetworkRX()
 {
@@ -844,6 +872,9 @@ const char *Ath10kPCIDevice::submitNetworkCE(UInt32 ce, Ath10kDMABuffer &buffer,
                            ce, bytes, static_cast<unsigned long long>(buffer.dmaAddress()));
         return "connection-ce-size";
     }
+#if ATH10K_PERF_COUNTERS
+    ++_perf.ceSnapshots;
+#endif
     if (!Ath10k::readCESnapshot(_regs, ce, snapshot) || !validateBMIPipeStructure(ce, snapshot) || snapshot.srcWriteIndex >= entries || snapshot.currentSrcRead != snapshot.srcWriteIndex || !_ceSrcRings[ce].syncFromDevice()) {
         ATH10K_LOG_WARN_RL("wmi", 64, "ce-not-idle ce=%u write=%u read=%u entries=%u",
                            ce, snapshot.srcWriteIndex, snapshot.currentSrcRead, entries);
@@ -895,7 +926,14 @@ const char *Ath10kPCIDevice::submitNetworkCE(UInt32 ce, Ath10kDMABuffer &buffer,
     OSSynchronizeIO();
     UInt32 value = 0xffffffffu;
     const UInt32 doorbell = Ath10k::ceBaseAddress(ce) + Ath10k::kCESrcWriteIndex;
-    if (!_regs.write32(doorbell, next) || !_regs.read32(doorbell, value) || value != next)
+    const bool doorbellWritten = _regs.write32(doorbell, next);
+    const bool doorbellConfirmed = doorbellWritten && _regs.read32(doorbell, value);
+#if ATH10K_PERF_COUNTERS
+    ++_perf.ceDoorbells;
+    if (!doorbellConfirmed || value != next)
+        ++_perf.ceDoorbellMismatches;
+#endif
+    if (!doorbellConfirmed || value != next)
         return "connection-ce-doorbell";
     return nullptr;
 }
@@ -2150,6 +2188,9 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data, UInt32 bytes, U
 }
 const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
 {
+#if ATH10K_PERF_COUNTERS
+    ++_perf.serviceTxCalls;
+#endif
     serviceRXReorder(nowMs);
     auto &s = _connection;
     // A stall is a level, not a completion edge. In particular, the last
@@ -2159,7 +2200,9 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
         if (_dataTXStalled && networkEnabled() && networkLinkUp() && _wmiLive.active && !powerIOBlocked() && !Ath10k::dataTXBlocked(s) && s.dataPending <= Ath10k::kDataTxSlots * 3 / 4 && getOutputQueue()) {
             _dataTXStalled = false;
             s.txWakePending = false;
+#if ATH10K_PERF_COUNTERS
             ++_perf.txWakeups;
+#endif
             getOutputQueue()->service(1); // async; never recurse into outputPacket
         }
     };
