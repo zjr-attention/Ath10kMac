@@ -14,6 +14,9 @@ static std::vector<UInt8> indication(UInt8 count = 1)
 static void completeBuffer(SetupDriver &d, UInt32 id, bool last = true)
 {
     auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
+    // Poison payload bytes beyond the descriptor area. Refill must wipe the
+    // complete DMA buffer before returning ownership to the device.
+    memset(data + 512, 0xa5, Ath10k::kHTTRxBufferBytes - 512);
     Ath10k::htcWriteLE32(data + 4, 0x80000000);
     Ath10k::htcWriteLE32(data + 56, last ? 0x8000 : 0);
 }
@@ -37,7 +40,10 @@ int main()
         d.deliver(1, indication());
         d.tick(1300 + 10 * i);
         assert(d._wmiLive.active && d._rxSetup.recycled == i + 1 && !d._rxSetup.pendingMPDUs);
-        assert(!Ath10k::wmiReadLE32(static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) + 4));
+        auto *refilled = static_cast<const UInt8 *>(d._httRecycled[id].virtualAddress());
+        assert(!Ath10k::wmiReadLE32(refilled + 4));
+        for (UInt32 byte = 512; byte < Ath10k::kHTTRxBufferBytes; ++byte)
+            assert(refilled[byte] == 0);
         assert(Ath10k::wmiReadLE32(static_cast<UInt8 *>(d._httRxIndex.virtualAddress())) == ((1024 + i) & 2047));
     }
     // More than one batch: 64+64+2, no starvation/unbounded drain.

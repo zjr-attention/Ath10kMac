@@ -2907,18 +2907,31 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
     // on the IOService. Never place an aggregate-sized array on the kernel
     // stack, even though the ring itself has 1023 posted entries.
     static constexpr UInt32 kServiceBuffers = 256;
-    // 5 个 256 元素数组（约 2 KB）挂在 IOService 上：它们在每次调用开头被
-    // 整体重置，没有跨调用状态，但留在栈上会吃掉中断/RX worker 的栈预算。
-    bzero(&_rxServiceScratch, sizeof(_rxServiceScratch));
+    // Scratch 数组只在本次批次的 [0,count) / [0,logical) 范围内读取；
+    // 每个元素在 count/logical 前写入，因此无需每包清零整组 256 项数组。
+    // 描述符暂存区仍显式清零，避免跨批次残留描述符内容；统计字段按批次复位。
     auto &ids = _rxServiceScratch.ids;
     auto &lengths = _rxServiceScratch.lengths;
     auto &peers = _rxServiceScratch.peers;
     auto &peerGenerations = _rxServiceScratch.peerGenerations;
     auto &statuses = _rxServiceScratch.statuses;
     auto &chainCounts = _rxServiceScratch.chainCounts;
+    bzero(_rxServiceScratch.firstDescriptor, sizeof(_rxServiceScratch.firstDescriptor));
+    _rxServiceScratch.firstDescriptorBytes = 0;
+    _rxServiceScratch.firstDescriptorValid = false;
+    _rxServiceScratch.rxDirect = 0;
+    _rxServiceScratch.rxAssembly = 0;
+    _rxServiceScratch.rxChainDrops = 0;
+    _rxServiceScratch.decodeFailures = 0;
+    _rxServiceScratch.lastAttention = 0;
+    _rxServiceScratch.lastDecap = 0;
+    _rxServiceScratch.lastDescriptorLength = 0;
+    _rxServiceScratch.lastIndicatedLength = 0;
+    _rxServiceScratch.lastPeer = 0;
+    _rxServiceScratch.lastStatus = 0;
+    _rxServiceScratch.decodeFailureValid = false;
     UInt32 count = 0, logical = 0, metadataConsumed = 0;
     bool last = false, splitMPDU = false;
-    bzero(_rxServiceData, sizeof(_rxServiceData));
     auto bufferData = [&](UInt16 id) -> const UInt8 * {
         for (UInt32 i = 0; i < count; ++i)
             if (ids[i] == id && _rxServiceData[i])
@@ -3020,7 +3033,6 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
     _rxBatch.reset();
     _rxBatch.fragment = s.completionFragment[s.statusRead];
     _rxBatch.transactional = true;
-    _rxServiceScratch.firstDescriptorValid = false;
     _rxDefrag.beginTransaction();
     // RX indications are queued before their DMA completions are consumed.
     // If PEER_UNMAP/REMAP was parsed in between, the indication's captured
