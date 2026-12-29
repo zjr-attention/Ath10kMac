@@ -2952,8 +2952,13 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
         for (UInt32 i = 0; i < count; ++i)
             if (ids[i] == id && _rxServiceData[i])
                 return _rxServiceData[i];
-        if (_httRecycled[id].allocated()) {
-            // The recycled mapping is a distinct IODMACommand/bounce buffer.
+        // Allocation is not ownership transfer. During a retry, a recycled
+        // mapping may already exist even though its address has not yet been
+        // committed to the RX ring. Until s.addresses[id] names that mapping,
+        // the device still owns/uses the original pool slot as the completion
+        // source. This also preserves payload across partial refill allocation.
+        if (_httRecycled[id].allocated() &&
+            s.addresses[id] == static_cast<UInt32>(_httRecycled[id].dmaAddress())) {
             // A previous syncForDevice() only made the buffer visible to the
             // device; it does not invalidate the CPU view after RX DMA.
             if (!_httRecycled[id].syncFromDevice())
@@ -3233,7 +3238,8 @@ const char *Ath10kPCIDevice::sampleHTTRxPool()
     for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
         const auto &chunk = _httRxPool[Ath10k::httRxChunkOf(i)];
         const UInt8 *data = static_cast<const UInt8 *>(chunk.virtualAddress()) + UInt64(Ath10k::httRxChunkOffset(i)) * Ath10k::kHTTRxBufferBytes;
-        if (_httRecycled[i].allocated()) {
+        if (_httRecycled[i].allocated() &&
+            _rxSetup.addresses[i] == static_cast<UInt32>(_httRecycled[i].dmaAddress())) {
             if (!_httRecycled[i].syncFromDevice())
                 return "htt-pool-buffer-sync";
             data = static_cast<const UInt8 *>(_httRecycled[i].virtualAddress());
@@ -3994,8 +4000,23 @@ void Ath10kPCIDevice::dumpHardwareCandidates()
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: %u candidate target profile(s); final selection remains deferred until post-reset chip-id\n", count);
 }
 
-void Ath10kPCIDevice::clearTargetProbeState()
+bool Ath10kPCIDevice::clearTargetProbeState()
 {
+    // Do not reset software ownership or release DMA mappings unless the
+    // previous target instance has been proven quiescent. Firmware/CE may
+    // still reference recycled HTT buffers after an uncertain stop/reset.
+    if (_runtimeActive || _runtimeCE1Armed || _runtimeInterruptsEnabled ||
+        _wmiLive.active || _rxSetup.txOwned || _rxSetup.ringOwned ||
+        _cePipesProgrammed || _ceDiagTransferUncertain ||
+        _bmiTransferUncertain || _dmaQuarantine) {
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error,
+                          "Ath10kMac: target probe refused: previous DMA ownership not quiesced runtime=%u ce1=%u irq=%u wmi=%u rx-tx=%u rx-ring=%u ce-pipes=%u ce7-uncertain=%u bmi-uncertain=%u quarantine=%u; retaining DMA mappings\n",
+                          _runtimeActive, _runtimeCE1Armed, _runtimeInterruptsEnabled,
+                          _wmiLive.active, _rxSetup.txOwned, _rxSetup.ringOwned,
+                          _cePipesProgrammed, _ceDiagTransferUncertain,
+                          _bmiTransferUncertain, _dmaQuarantine);
+        return false;
+    }
     _pll = {};
     _runtimeAttempted = false;
     _runtimeActive = false;
@@ -4243,6 +4264,7 @@ void Ath10kPCIDevice::clearTargetProbeState()
     _bmiOptionFlag2 = 0xffffffffu;
     for (UInt32 &word : _bmiBoardFingerprint)
         word = 0xffffffffu;
+    return true;
 }
 
 bool Ath10kPCIDevice::wakeTarget(bool &assertedWake)
@@ -7502,7 +7524,8 @@ bool Ath10kPCIDevice::probeTarget()
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: target probe skipped: power event pending\n");
         return false;
     }
-    clearTargetProbeState();
+    if (!clearTargetProbeState())
+        return false;
     _targetProbeAttempted = true;
 
     ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: target probe begin (Host Interest + board/OTP/WLAN + BMI_DONE + HTC READY + persistent CE/IRQ runtime)\n");

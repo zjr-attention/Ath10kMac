@@ -109,7 +109,8 @@ const char *Ath10kPCIDevice::idleRuntimePower(bool pending, bool &asleep)
     if (!_runtimeWakeLock)
         return nullptr;
     const auto &s = _connection;
-    const bool enabled = _wmiLive.active && _runtimeIRQArmed && s.radio.requestedPS && s.radio.appliedPS && !powerIOBlocked();
+    const bool enabled = ATH10K_RUNTIME_TARGET_IDLE_SLEEP && _wmiLive.active && _runtimeIRQArmed &&
+                         s.radio.requestedPS && s.radio.appliedPS && !powerIOBlocked();
     if (enabled != _runtimePower.enabled) {
         if (!runtimeASPM(enabled))
             return "runtime-aspm-readback";

@@ -294,7 +294,7 @@ private:
     bool coldResetTarget();
     bool waitForTargetInit();
     bool readPostResetChipId();
-    void clearTargetProbeState();
+    bool clearTargetProbeState();
 
     bool warmResetTarget();
     bool maskTargetIRQsForWarmReset();

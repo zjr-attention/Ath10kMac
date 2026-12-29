@@ -26,8 +26,9 @@ class BootFixTests(unittest.TestCase):
         body = SOURCE.split("bool Ath10kPCIDevice::probeTarget()\n{", 1)[1].split(
             "void Ath10kPCIDevice::clearCEState(", 1
         )[0]
-        self.assertLess(body.index("if (powerIOBlocked())"), body.index("clearTargetProbeState();"))
-        self.assertIn("return false;", body[: body.index("clearTargetProbeState();")])
+        self.assertLess(body.index("if (powerIOBlocked())"), body.index("if (!clearTargetProbeState())"))
+        self.assertIn("return false;", body[: body.index("if (!clearTargetProbeState())")])
+        self.assertIn("return false;", body[body.index("if (!clearTargetProbeState())"):])
 
     def test_build_identity_uses_version_not_tag(self):
         # 2026-12-13 user decision: build identification relies on the

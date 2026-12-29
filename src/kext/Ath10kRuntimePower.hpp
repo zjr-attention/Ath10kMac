@@ -1,9 +1,14 @@
 #pragma once
 #include "Ath10kTarget.hpp"
 namespace Ath10k {
-// 目标唤醒轮询上界。工作环路径沿用既有 30 ms；中断 filter 将预算压到 200 us。
-// 注意：200 us 仍允许 SOC_WAKE/RTC 轮询，并非 no-wait；target asleep 时 ISR 仍可能
-// 在关本地中断的情况下忙等到该上限。真正的 no-wait/deferred handoff 尚未接入。
+// 唤醒轮询上界仅用于显式恢复/清理路径。正常运行默认禁止主动让 Target 休眠，
+// 直到完成真正的锁外异步唤醒交接；否则 MMIO hook 会在关本地中断的锁内忙等。
+// Target idle sleep is intentionally unavailable until a lock-free wake
+// handoff is implemented and validated on supported macOS hardware.
+#ifdef ATH10K_RUNTIME_TARGET_IDLE_SLEEP
+#undef ATH10K_RUNTIME_TARGET_IDLE_SLEEP
+#endif
+#define ATH10K_RUNTIME_TARGET_IDLE_SLEEP 0
 static constexpr UInt32 kRuntimeWakeTimeoutUs = 30000;
 static constexpr UInt32 kInterruptWakeTimeoutUs = 200;
 // Protected by the driver's short wake lock. No sleep/allocation in the ISR.

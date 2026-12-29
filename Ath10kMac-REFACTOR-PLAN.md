@@ -740,3 +740,15 @@ R08-M delivery/integration status:
   only when a serialized producer protocol exists; it cannot make independent
   source counters a single-instant snapshot.
 - No production Kext C++ changed. No target `make kext` is required.
+
+---
+
+## 2026-12-29 QCA9377 performance/reliability audit consolidation
+
+The complete Chinese traceable issue checklist, source locations, confirmed vs.
+unverified findings, implementation subtasks and regression gates are maintained
+in [`ATH10K-QCA9377-完整问题清单与实施计划.md`](ATH10K-QCA9377-完整问题清单与实施计划.md).
+The concise English workstream plan is
+[`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md).
+This is documentation-only; listed work remains not started and source behavior,
+Makefile flags and tests have not been changed by this plan update.

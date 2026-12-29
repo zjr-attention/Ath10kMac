@@ -48,8 +48,8 @@ Ath10kRegisterIO::AccessResult Ath10kPCIDevice::runtimeMMIOBegin(void *context, 
         return Ath10kRegisterIO::AccessResult::Fault;
     // The context check is per-CPU: a worker on another CPU must not inherit
     // an interrupt filter's no-wait policy. MSI filters defer rather than spin
-    // behind the wake lock or wake a sleeping target; INTx keeps the bounded
-    // wake path below until shared-line ownership semantics are validated.
+    // behind the wake lock or wake a sleeping target. All interrupt contexts
+    // now use the same no-wake/deferred contract.
     const bool interruptContext = ml_at_interrupt_context();
     if (interruptContext && self->_irqMessaged) {
         const IOInterruptState state = ml_set_interrupts_enabled(false);
@@ -71,19 +71,22 @@ Ath10kRegisterIO::AccessResult Ath10kPCIDevice::runtimeMMIOBegin(void *context, 
     }
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->_runtimeWakeLock);
     token = static_cast<UInt64>(state);
-    // Non-MSI callers retain the bounded wake path. The MSI filter above is
-    // strictly no-wait and never attempts SOC_WAKE/RTC polling in interrupt context.
-    const UInt32 wakeBudget = interruptContext ? Ath10k::kInterruptWakeTimeoutUs : Ath10k::kRuntimeWakeTimeoutUs;
     const bool permitted = !self->powerIOBlocked() || self->_runtimePowerCleanup;
-    const bool ok = permitted && self->_runtimePower.wake([self](UInt32 o, UInt32 &v) { return self->_regs.read32Direct(o, v); }, [self](UInt32 o, UInt32 v) { return self->_regs.write32Direct(o, v); }, [](UInt32 us) { IODelay(us); }, wakeBudget);
-    self->_runtimeWakeAsserted = self->_runtimePower.asserted;
-    if (!ok)
+    if (!permitted) {
         IOSimpleLockUnlockEnableInterrupt(self->_runtimeWakeLock, state);
-    // Retain the lock across the actual MMIO. A check followed by unlocking
-    // would race the work-loop's sleep against an ISR's register access.
-    if (!permitted)
         return Ath10kRegisterIO::AccessResult::Denied;
-    return ok ? Ath10kRegisterIO::AccessResult::Granted : Ath10kRegisterIO::AccessResult::Fault;
+    }
+    // Never perform SOC_WAKE/RTC polling from an MMIO access hook. The old
+    // implementation could hold this interrupt-disabling lock for 30 ms.
+    // Runtime target idle sleep is now hard-disabled; if an unexpected sleep
+    // state is observed, release the lock and let the caller defer/retry.
+    if (!self->_runtimePower.awake) {
+        IOSimpleLockUnlockEnableInterrupt(self->_runtimeWakeLock, state);
+        return Ath10kRegisterIO::AccessResult::Deferred;
+    }
+    // Keep the short lock across the actual MMIO so idle/cleanup cannot race
+    // the register transaction. No wake polling or delay occurs under it.
+    return Ath10kRegisterIO::AccessResult::Granted;
 }
 void Ath10kPCIDevice::runtimeMMIOEnd(void *context, UInt32 offset, UInt64 token)
 {
@@ -120,8 +123,11 @@ bool Ath10kPCIDevice::finishRuntimePower()
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(_runtimeWakeLock);
     _runtimePowerCleanup = true;
     _runtimePower.enabled = false;
-    const bool awake = _runtimePower.wake([this](UInt32 o, UInt32 &v) { return _regs.read32Direct(o, v); },
-                                          [this](UInt32 o, UInt32 v) { return _regs.write32Direct(o, v); }, [](UInt32 us) { IODelay(us); });
+    // Target idle sleep is hard-disabled, so teardown must not need a wake
+    // handshake. Never poll RTC/SOC_WAKE while holding the wake lock with
+    // interrupts disabled. An unexpected asleep state fails closed and keeps
+    // DMA mappings quarantined through the caller's existing teardown path.
+    const bool awake = _runtimePower.awake;
     _runtimeWakeAsserted = _runtimePower.asserted;
     IOSimpleLockUnlockEnableInterrupt(_runtimeWakeLock, state);
     const bool aspm = runtimeASPM(false);
@@ -136,7 +142,13 @@ const char *Ath10kPCIDevice::idleRuntimePower(bool pending, bool &asleep)
     if (!_runtimeWakeLock)
         return nullptr;
     const auto &s = _connection;
-    const bool enabled = _wmiLive.active && _runtimeIRQArmed && s.radio.requestedPS && s.radio.appliedPS && !powerIOBlocked();
+    // Do not enter target idle-sleep while runtimeMMIOBegin() still performs
+    // the wake handshake under IOSimpleLockLockDisableInterrupt(). This is a
+    // deliberate stability fallback: radio-level 802.11 power save remains
+    // independent, but PCIe target idle sleep/ASPM stays disabled by default.
+    // Re-enable only after a lock-free wake state machine and race tests land.
+    const bool enabled = ATH10K_RUNTIME_TARGET_IDLE_SLEEP && _wmiLive.active && _runtimeIRQArmed &&
+                         s.radio.requestedPS && s.radio.appliedPS && !powerIOBlocked();
     if (enabled != _runtimePower.enabled) {
         if (!runtimeASPM(enabled))
             return "runtime-aspm-readback";

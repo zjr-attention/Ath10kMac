@@ -13,7 +13,7 @@ static std::vector<UInt8> indication(UInt8 count = 1)
 }
 static void completeBuffer(SetupDriver &d, UInt32 id, bool last = true)
 {
-    auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
+    auto *data = (d._httRecycled[id].allocated() && d._rxSetup.addresses[id] == d._httRecycled[id].dmaAddress()) ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
     // Poison payload bytes beyond the descriptor area. Refill must wipe the
     // complete DMA buffer before returning ownership to the device.
     memset(data + 512, 0xa5, Ath10k::kHTTRxBufferBytes - 512);

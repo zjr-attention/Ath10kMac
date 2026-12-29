@@ -426,7 +426,7 @@ static void chainedRxTests()
     const UInt32 firstAddress = d._rxSetup.addresses[first], secondAddress = d._rxSetup.addresses[second];
     assert(firstAddress && secondAddress && !d._rxSetup.addressPending[first] && !d._rxSetup.addressPending[second]);
     auto dataFor = [&](UInt16 id) -> UInt8 * {
-        return d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
+        return (d._httRecycled[id].allocated() && d._rxSetup.addresses[id] == d._httRecycled[id].dmaAddress()) ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
     };
     UInt8 *data = dataFor(first);
     memset(data, 0, Ath10k::kHTTRxBufferBytes);
@@ -744,7 +744,7 @@ static void paddrTests()
     assert(d.networkUp);
     for (unsigned i = 0; i < 2200; ++i) {
         unsigned id = (i * 17) % 1023;
-        auto *data = d._httRecycled[id].allocated() ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
+        auto *data = (d._httRecycled[id].allocated() && d._rxSetup.addresses[id] == d._httRecycled[id].dmaAddress()) ? static_cast<UInt8 *>(d._httRecycled[id].virtualAddress()) : httRxPoolBuffer(d._httRxPool, id);
         memset(data, 0, 2048);
         Ath10k::htcWriteLE32(data + 4, 0x80000000);
         Ath10k::htcWriteLE32(data + 32, 2 << 8); // Ethernet II; notification owns length.
@@ -1530,6 +1530,9 @@ static void pipelineTests()
     assert(Ath10k::runtimeStateErrorRetryable("ap-maintenance-ce-state"));
     assert(Ath10k::runtimeStateErrorRetryable("scan-tx-index"));
     assert(Ath10k::runtimeStateErrorRetryable("wmi-echo-ce3-state"));
+    assert(Ath10k::runtimeStateErrorRetryable("htt-refill-allocation"));
+    assert(!Ath10k::runtimeStateErrorRetryable("htt-refill-buffer-sync"));
+    assert(!Ath10k::runtimeStateErrorRetryable("htt-refill-ring-sync"));
     assert(!Ath10k::runtimeStateErrorRetryable("data-tx-doorbell"));
     assert(!Ath10k::runtimeStateErrorRetryable("wmi-echo-submit-failed"));
     assert(!Ath10k::runtimeStateErrorRetryable("runtime-mmio-failed"));
@@ -1542,6 +1545,10 @@ static void pipelineTests()
     Ath10k::clearRetryableRuntimeState(retry);
     assert(!retry.stateRetryReason && !retry.stateRetrySinceMs);
     assert(!Ath10k::deferRetryableRuntimeState(retry, "wmi-echo-submit-failed", 2000));
+    Ath10k::WMIRuntimeState refillRetry {};
+    assert(Ath10k::deferRetryableRuntimeState(refillRetry, "htt-refill-allocation", 3000));
+    assert(Ath10k::deferRetryableRuntimeState(refillRetry, "htt-refill-allocation", 3999));
+    assert(!Ath10k::deferRetryableRuntimeState(refillRetry, "htt-refill-allocation", 4000));
     // 关联级错误只结束本次关联；WMI 引导链的构建失败必须仍拆运行时。
     assert(Ath10k::associationLevelError("connection-command-build"));
     assert(Ath10k::associationLevelError("management-build"));

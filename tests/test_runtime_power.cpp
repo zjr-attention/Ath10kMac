@@ -136,14 +136,16 @@ int main()
     assert(d.prepareRuntimePower());
     bool asleep = false;
     const auto &l = Ath10k::kQca6174RegisterLayout;
-    const UInt32 rtc = Ath10k::rtcStateOffset(l), wake = Ath10k::socWakeOffset(l);
-    assert(!d.idleRuntimePower(false, asleep) && !asleep && d.pci.control == 0x8146);
+    const UInt32 rtc = Ath10k::rtcStateOffset(l);
+    assert(!d.idleRuntimePower(false, asleep) && !asleep && d.pci.control == 0x8144);
     Ath10k::nowMs = 160;
-    assert(!d.idleRuntimePower(false, asleep) && asleep && !d._runtimeWakeAsserted && d.bar[wake / 4] == 0);
-    d.bar[rtc / 4] = 0;
+    // Default P0 mitigation: target idle sleep is disabled, so the MMIO hook
+    // never has to poll RTC while holding the interrupt-disabling wake lock.
+    assert(!d.idleRuntimePower(false, asleep) && !asleep && d._runtimePower.awake);
+    d.bar[rtc / 4] = l.rtcStateValueOn;
     UInt32 delays = 0;
     onDelay = [&](UInt32 us) {delays+=us;d.bar[rtc/4]=l.rtcStateValueOn; };
-    assert(d._regs.write32(0x100, 42) && d._runtimeWakeAsserted && delays == 5 && d._runtimePower.wakes == 1 && !d._runtimeWakeLock->held);
+    assert(d._regs.write32(0x100, 42) && d._runtimeWakeAsserted && delays == 0 && d._runtimePower.wakes == 0 && !d._runtimeWakeLock->held);
     UInt32 v = 0;
     assert(d._regs.read32(0x100, v) && v == 42);
     // Typed outcomes never touch BAR or call end unless begin granted a lease.
@@ -190,7 +192,7 @@ int main()
     assert(d._regs.read32(0x100, v) && v == 42);
     sleeper.join();
     onSync = nullptr;
-    assert(asleep);
+    assert(!asleep && d._runtimePower.awake); // target idle sleep is disabled by default
     d.blocked = true;
     assert(d._regs.read32Result(0x100, v) == Ath10kRegisterIO::AccessResult::Denied);
     assert(!d._runtimeWakeLock->held);

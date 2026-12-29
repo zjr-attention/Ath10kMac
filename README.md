@@ -4,6 +4,10 @@
 
 ## 中文
 
+### QCA9377 性能、稳定性与安全审计计划
+
+本轮审计的完整中文问题清单、源码定位、修复子任务和验收测试见 [ATH10K-QCA9377-完整问题清单与实施计划.md](ATH10K-QCA9377-完整问题清单与实施计划.md)。英文工作流摘要见 [ATH10K-QCA9377-PERFORMANCE-PLAN.md](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。计划文档会记录实施状态。当前 P0-01 已加入默认禁用 Target Idle Sleep 的临时稳定性保护；P0-02 与 P0-03 尚未完成，详情见中文主清单。
+
 ### 概述
 
 高通Atheros QCA9377和QCA6174无线适配器的实验性本地macOS内核扩展（KEXT）。
@@ -473,3 +477,7 @@ MacKernelSDK is vendored directly in the repository and keeps the license provid
 ### Acknowledgements
 
 This fork is based on [jonasw8/Ath10kMac](https://github.com/jonasw8/Ath10kMac) and the broader community work the project already credits. See source files and the firmware directory for component licenses, provenance, and detailed acknowledgements.
+
+## QCA9377 optimization status
+
+- P0 remediation status: `P0-REMEDIATION-STATUS.md` (current completion state and blockers).

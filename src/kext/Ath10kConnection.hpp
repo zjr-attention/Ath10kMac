@@ -538,7 +538,12 @@ inline bool runtimeStateErrorRetryable(const char *reason)
            sameText(reason, "scan-stop-ce3-state") ||
            sameText(reason, "scan-stop-index") ||
            sameText(reason, "rx-setup-ce-state") ||
-           sameText(reason, "rx-setup-credit-outstanding");
+           sameText(reason, "rx-setup-credit-outstanding") ||
+           // Refill is transactional: descriptors/index are not published until
+           // every replacement buffer is allocated and synchronized. A partial
+           // allocation remains owned by the host and is reused on the next
+           // attempt, so transient memory pressure can be retried safely.
+           sameText(reason, "htt-refill-allocation");
 }
 // 关联级错误：本机状态机无法构造出下一条命令（参数/阶段不自洽）。这类错误
 // 只说明本次关联失败，不代表固件或运行时损坏；拆掉整个 WMI/HTT 运行时意味

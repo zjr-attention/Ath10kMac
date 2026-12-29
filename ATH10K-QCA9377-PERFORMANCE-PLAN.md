@@ -1,0 +1,128 @@
+# Ath10k QCA9377 Performance, Reliability & Security Plan
+
+**Revision:** 2026-12-29  
+**Status:** P0 remediation in progress (2026-12-29). P0-01 safe fallback is implemented; P0-02 has bounded retry for transactional RX refill allocation only; P0-03 remains blocked pending native macOS KEXT symbol/link/load validation. This is not a claim that all P0 items are complete.
+
+## Goals and priorities
+
+| Priority | Workstream | Intended outcome | Status |
+|---|---|---|---|
+| P0 | Runtime wake locking | No wake polling in MMIO hook/cleanup lock; target idle sleep hard-disabled until lock-free wake exists | Safe fallback implemented; async sleep/wake not implemented |
+| P0 | Runtime fault recovery | Classify drop/retry/rebuild; protect DMA ownership; reserve RX buffers | Partial: bounded retry for transactional `htt-refill-allocation`; reserve pool and full classification pending |
+| P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Blocked: native macOS KEXT toolchain validation required; `-fno-stack-protector` remains |
+| P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Not started |
+| P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Not started |
+| P1 | TX window | Raise software slot window, test 128 then 256 | Not started |
+| P1 | Runtime fairness | Time-bounded RX/TX/WMI service and lost-wakeup protection | Not started |
+| P1 | RX efficiency | Compact reorder storage, faster DMA-address lookup, measured copy/sync reduction | Not started |
+| P2 | HT/VHT negotiation | Advertise only verified QCA9377 capabilities and correct peer intersection | Not started |
+
+Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1 pool and TX changes; then scheduling and RX efficiency; finally PHY capability tuning. Validate stack-protector feasibility in parallel, but enable it only after target KEXT link/load checks.
+
+## P0-A — Wake polling must not hold an interrupt-disabled lock
+
+**Finding:** `src/runtime/Ath10kRuntime.cpp` `runtimeMMIOBegin()` acquires `_runtimeWakeLock` with local interrupts disabled and calls `RuntimePowerState::wake()` while holding it. `src/kext/Ath10kRuntimePower.hpp` sets `kRuntimeWakeTimeoutUs = 30000`; the interrupt-context budget is 200 us. `wake()` polls RTC state and delays between polls. The 30-ms delay occurs only when waking is needed, not on every MMIO access. The 200-us interrupt path is bounded but is not no-wait.
+
+**Risk:** long local-interrupt masking, lock contention, latency spikes and watchdog pressure. A panic is a possible system-level consequence to test, not proven by this source alone.
+
+**Plan:** move SOC_WAKE/RTC polling to deferred WorkLoop context outside the short interrupt-disabled lock; introduce serialized AWAKE/WAKING/ASLEEP/FAILED states and a single wake owner; return Deferred to concurrent MMIO requests while WAKING; retry them after wake completion. Preserve the invariant that non-wake MMIO cannot run until wake is confirmed and sleep cannot race an active wake/MMIO lease. Keep ISR/filter paths bounded and nonblocking. Drain/cancel deferred work during teardown.
+
+**Tests:** `test_runtime_wake_lock_free.cpp`, `test_runtime_wake_race.cpp`, `test_runtime_wake_timeout.cpp`, IRQ/timer interleave, sleep/wake and teardown stress. Measure maximum interrupt-disabled duration.
+
+**Acceptance:** no RTC polling or `IODelay()` under the interrupt-disabled wake lock; no MMIO while asleep; no lost deferred request or wake/sleep race; bounded ISR execution.
+
+## P0-B — Runtime error classification and RX refill resilience
+
+**Finding:** runtime HTT/RX refill errors can propagate to the worker and end the entire runtime. `htt-refill-allocation` is returned from the runtime refill path in `src/kext/Ath10kPCIDevice.cpp` (audited near line 3128). Initial RX pool allocation has bounded retries, but runtime refill allocation/sync/index failures do not all have a safe local recovery policy.
+
+**Plan:** classify errors into (1) drop-and-continue for an individual malformed frame only when descriptor state and DMA ownership remain provably valid; (2) deferred bounded retry for temporary allocation pressure or transient CE/MMIO uncertainty while ownership remains retained; (3) controlled subsystem/runtime rebuild for ring corruption, firmware crash, invalid DMA mapping, duplicate/unknown buffer identity or uncertain ownership. Add a preallocated RX refill reserve to avoid packet-critical-path allocations. On reserve exhaustion, apply bounded backpressure/drop and schedule refill; never reuse a device-owned buffer. Audit all `htt-*` and `runtime-*` return paths and callers. Preserve DMA sync direction, descriptor ordering, ring indices and quarantine. Add counters for each reason, retry age, reserve occupancy, drops and escalation.
+
+**Tests:** `test_rx_refill_allocation_retry.cpp`, `test_rx_refill_reserve_pool.cpp`, `test_htt_malformed_frame_recovery.cpp`, `test_runtime_fault_classification.cpp`, DMA quarantine and firmware-crash recovery tests.
+
+**Acceptance:** transient pressure does not unnecessarily stop runtime; malformed frames are isolated only when safe; uncertain ownership fails closed into controlled recovery; no double-free, premature reuse or descriptor leak.
+
+## P0-C — Stack protector and untrusted-input hardening
+
+**Finding:** `Makefile` globally places `-fno-stack-check -fno-stack-protector` in `KFLAGS`. The driver parses untrusted firmware and wireless data, including WMI/HTT/TLV/RX metadata, peer and aggregation fields.
+
+**Plan:** validate Apple Clang, target kernel and KEXT runtime support for `-fstack-protector-strong` or strongest supported equivalent. Inspect generated objects for canary instrumentation and ensure runtime symbols resolve. If supported, remove the global disable and enable protection consistently for eligible KEXT code. If unsupported, document the exact limitation and retain explicit parser bounds checks; do not ship unresolved canary symbols. Evaluate `-fno-stack-check` separately; it is not the same as disabling canaries. Expand tests for truncated/oversized/nested/inconsistent TLVs, integer overflow, offset arithmetic and fixed-size stack arrays.
+
+**Tests:** `test_stack_protector_build.sh`, KEXT symbol/link/load check, parser boundary tests and malformed-input fuzz corpus.
+
+**Acceptance:** target KEXT builds and links with canary symbols resolved, loads successfully, and hostile-input tests pass; unsupported protection is documented with compensating controls.
+
+## P1-A — CE1 multi-buffer RX pool and batched repost
+
+**Finding:** CE1 has a 512-entry destination ring but runtime receive uses one reusable `_htcReadyBuffer` / runtime RX buffer slot and reposts it. Repost work includes DMA/descriptor synchronization and doorbell activity. CE2 also uses a reusable WMI receive buffer and needs a separate review. The 1-ms deferred reschedule tick is not evidence that every packet waits 1 ms; measure IRQ and deferred latency independently.
+
+**Plan:** introduce independently tracked DMA buffers (initial experiment 64, compare 128); use producer/consumer indices and batch descriptor replenishment/doorbells where ordering permits. Review CE2 separately. Integrate every buffer with stop/reset, firmware crash, sleep/wake, DMA quarantine and restart. Preserve strict ownership transitions.
+
+**Tests:** `test_ce1_rx_pool.cpp`, `test_ce1_ring_wrap.cpp`, `test_ce1_batch_repost.cpp`, `test_ce1_quarantine.cpp`, CE2 repost and teardown/restart tests.
+
+**Acceptance:** no descriptor points to a free/CPU-owned buffer; no duplicate repost; no restart leaks; throughput and p99 latency improve without extra drops.
+
+## P1-B — Reduce TX hot-path MMIO
+
+**Finding:** `submitDataPacket()` calls `readCESnapshot()` for CE4; the audited helper reads 14 registers, then the path writes the doorbell and reads it back. `serviceDataTX()` also snapshots CE state, but is a service cycle and is not necessarily a second snapshot per packet.
+
+**Plan:** identify minimum hardware state required per packet; cache software producer state and read only necessary consumer/index state. Move broad snapshots/diagnostics to bounded service cadence. Remove per-packet doorbell readback only after validating PCIe/MMIO ordering and posted-write completion semantics. Preserve typed MMIO outcomes, Deferred handling, rollback for definitely rejected writes and reconciliation for ambiguous/stale readback. Measure real MMIO latency; do not assume 1 us/read.
+
+**Tests:** `test_board_flow.cpp`, `test_connection.cpp`, `test_tx_watchdog.cpp`, `test_dma_policy.cpp`, `test_tx_mmio_fastpath.cpp`.
+
+**Acceptance:** fewer MMIO operations and lower CPU cost without lost doorbells, duplicate submissions, premature slot release or watchdog regressions.
+
+## P1-C — Increase TX software slot window safely
+
+**Finding:** `ATH10K_DATA_TX_SLOTS` is constrained to 16/32/64. CE4 source ring has 8192 entries and HTT TX IDs have a larger namespace; the software slot pool is the immediate window constraint, not the CE ring size.
+
+**Plan:** implement/measure 128 first and evaluate 256 separately. Update slot arrays, backing buffers, static assertions, ID allocation/collision handling, completion parsing, admission/backpressure, queue wakeups, watchdog, teardown and DMA quarantine together. Validate wraparound and delayed/out-of-order completions. Treat slot count as a window influenced by completion latency and traffic, not a direct bandwidth cap.
+
+**Tests:** `test_connection.cpp`, `test_tx_watchdog.cpp`, `test_board_flow.cpp`, `test_tx_window_128.cpp`, `test_tx_window_256.cpp`.
+
+**Acceptance:** higher sustained throughput at target load, bounded memory, no ID collision, stale completion acceptance, slot leak or teardown race.
+
+## P1-D — Runtime scheduling fairness
+
+**Finding:** IRQ/timer processing shares a WorkLoop; RX draining uses `kHTTRxBudget = 64`. A fixed packet budget can still be unfair when packet/service costs vary.
+
+**Plan:** use a bounded time budget per service pass and explicit per-class quotas/weighted round-robin for RX, TX completion and WMI. Recheck pending IRQ/cause state at handoff and order unmask/recheck to prevent lost wakeups. Avoid unbounded `while (pending)` loops; do not simply raise the RX budget without latency measurements. Keep deferred/timer continuation bounded and observable.
+
+**Tests:** `test_runtime_irq_timer_interleave.py`, `test_runtime_irq.cpp`, `test_rx_pipeline.cpp`, `test_runtime_budget_fairness.cpp`, `test_runtime_lost_wakeup.cpp`.
+
+**Acceptance:** bounded service duration, no starvation/lost work, stable p99 latency under mixed RX/TX/WMI load.
+
+## P1-E — RX copy, reorder memory and DMA-address lookup
+
+**Findings:** RX pool uses 1023 buffers in 64-KiB DMA chunks, not one contiguous 2-MiB allocation. RX service tracks per-chunk sync with `poolSynced`; whole-chunk sync per MPDU is not established. The audit did not establish a fixed three-copy-per-frame path or volatile byte wipe; do not treat those as facts. Reorder copies a fixed-size `RXBatch`; the global held-batch cap derived from a 1-MiB budget is 62. `Ath10kRxSetup.hpp` linearly searches up to 1023 buffers for returned DMA addresses, potentially repeated for many addresses per message.
+
+**Plan:** profile actual copies, syncs and allocations. If ownership permits, use compact variable-length reorder storage, charge actual bytes to the global cap and add per-BA-session fairness. Replace repeated linear DMA lookup with a validated reverse map/hash or safe arithmetic mapping if layout guarantees it. Preserve duplicate/stale/invalid address checks, restart generation and DMA quarantine. Keep global memory bounded.
+
+**Tests:** `test_rx_pipeline.cpp`, `test_rx_refill.cpp`, `test_rx_reorder_delivery_contract.py`, `test_rx_compact_reorder.cpp`, `test_rx_address_lookup.cpp`, `test_rx_memory_budget.cpp`.
+
+**Acceptance:** lower measured CPU/copy cost, bounded reorder memory, unchanged ordering/BA semantics and safe rejection of invalid/stale addresses.
+
+## P2-A — HT/VHT capability correctness
+
+**Finding:** local VHT capability construction is conservative and omits some beamforming/STBC claims; MPDU/A-MPDU limits are constrained. Local capability, peer advertisement and negotiated intersection must not be conflated.
+
+**Plan:** verify QCA9377 silicon/firmware support for RX/TX LDPC, RX/TX STBC, SU beamformer/beamformee, max MPDU and A-MPDU exponent. Advertise only local support; negotiate direction-specific local/peer intersection. Never fabricate or rewrite AP-advertised capabilities. Confirm RX buffers/parser limits before increasing MPDU maximum. Treat A-MPDU exponent as a maximum capability, not a promise of aggregate size.
+
+**Tests:** `test_capability_limits.cpp`, `test_connection.cpp`, `test_rx_rate.cpp`, HT/VHT intersection and QCA9377 LDPC/STBC tests.
+
+**Acceptance:** valid negotiation across APs, no oversized-frame overrun, and measured PHY throughput improvement without stability regression.
+
+## Cross-cutting validation and release gates
+
+- Record baseline/candidate throughput, p50/p95/p99 latency, loss, CPU, MMIO operations/packet, DMA allocation failures, recovery count and maximum interrupt-disabled duration.
+- Run focused C++ tests under ASan/UBSan where host-testable, Python regressions, static checks, KEXT build and symbol checks.
+- On target Intel Mac, test KEXT load/unload, repeated sleep/wake, reconnect, firmware restart, bidirectional load and long soak.
+- Exercise DMA quarantine and teardown for every pool/window configuration.
+- Keep each workstream in a separate patch/commit with rollback; host tests cannot establish RF throughput or PCIe timing.
+
+## Decisions still open before implementation
+
+- CE1 pool: start with 64; compare 128 after correctness and baseline measurements.
+- TX window: implement/test 128 first; evaluate 256 separately.
+- Delivery: focused patch preserving original source, or complete updated source package.
+
+**This document and its index entry are documentation-only changes. No driver behavior, Makefile flags, firmware or tests have been changed or claimed as implemented.**
