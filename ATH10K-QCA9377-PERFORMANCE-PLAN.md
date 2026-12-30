@@ -9,7 +9,7 @@
 |---|---|---|---|
 | P0 | Runtime wake locking | No wake polling in MMIO hook/cleanup lock; target idle sleep hard-disabled until lock-free wake exists | Safe fallback implemented; async sleep/wake not implemented |
 | P0 | Runtime fault recovery | Classify drop/retry/rebuild; protect DMA ownership; reserve RX buffers | Partial: bounded retry for transactional `htt-refill-allocation`; reserve pool and full classification pending |
-| P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Blocked: native macOS KEXT toolchain validation required; `-fno-stack-protector` remains |
+| P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Feasibility verified on the build host: kernel exports both canary symbols, `STACK_PROTECTOR=1` builds and passes the symbol gate; default remains off pending a hardware load test |
 | P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Not started |
 | P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Not started |
 | P1 | TX window | Raise software slot window, test 128 then 256 | Not started |
@@ -50,6 +50,8 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 **Tests:** `test_stack_protector_build.sh`, KEXT symbol/link/load check, parser boundary tests and malformed-input fuzz corpus.
 
 **Acceptance:** target KEXT builds and links with canary symbols resolved, loads successfully, and hostile-input tests pass; unsupported protection is documented with compensating controls.
+
+**Status 2026-12-30 (feasibility only):** the build host now has Xcode 26.3. `/System/Library/Kernels/kernel` exports `___stack_chk_fail` and `___stack_chk_guard`; `make kext-variant STACK_PROTECTOR=1` compiles with `-fstack-protector-strong`, links, and passes `check-kext-symbols.py --allow-kernel-canary`. The default build still uses `-fno-stack-protector`, so nothing ships protected yet. Remaining: hardware load/unload proof, minimum-kernel export check, default-flip decision, and the hostile-input corpus.
 
 ## P1-A — CE1 multi-buffer RX pool and batched repost
 

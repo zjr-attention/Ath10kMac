@@ -19,6 +19,13 @@ class P0RemediationContractTests(unittest.TestCase):
         self.assertIn("-fno-stack-protector", makefile)
         self.assertIn("P0 is not complete", status)
 
+    def test_stack_protector_stays_opt_in_and_gated(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("STACK_PROTECTOR ?= 0", makefile)
+        self.assertIn("STACK_PROTECTOR_FLAGS := -fstack-protector-strong", makefile)
+        self.assertIn("STACK_PROTECTOR_SYMBOL_ARGS := --allow-kernel-canary", makefile)
+        self.assertIn("check-kext-symbols.py $(STACK_PROTECTOR_SYMBOL_ARGS)", makefile)
+
     def test_status_marks_remaining_p0_blockers(self):
         status = (ROOT / "P0-REMEDIATION-STATUS.md").read_text()
         self.assertIn("P0-02", status)

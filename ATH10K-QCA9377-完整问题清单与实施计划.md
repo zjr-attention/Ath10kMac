@@ -13,7 +13,7 @@
 |---|---|---|---|---|
 | P0-01 | P0 | 电源唤醒锁 | 锁内唤醒轮询最长 30 ms | 已实施安全回退：MMIO hook 不再唤醒/延时；Target Idle Sleep 硬禁用；异常 asleep 返回 Deferred。异步省电唤醒未实现 |
 | P0-02 | P0 | Runtime 故障恢复 | 部分运行时 HTT/RX refill 错误向上传播并结束整个 Runtime | 部分修复：事务性 `htt-refill-allocation` 可有限重试 1 秒；DMA reserve pool、更多可恢复错误分类及重连流程未完成 |
-| P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 未修复；Linux 环境无 Apple `xcrun`/KEXT 链接运行环境，不能安全推断 canary 符号支持 |
+| P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 可行性已验证：内核导出两处 canary 符号，`STACK_PROTECTOR=1` 可编译/链接并通过符号门禁；默认仍关闭，等待实机加载验证 |
 | P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 待实施 |
 | P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 待评估 |
 | P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 待实施 |
@@ -79,11 +79,13 @@
 
 **确认事实：** 当前全局参数包含 `-fno-stack-check -fno-stack-protector`。这关闭了常规 Stack Canary 栈保护生成。驱动解析无线空口和固件输入，包括 WMI/HTT/TLV/RX metadata、Peer 和聚合字段。
 
-**当前实施状态：** 尚未启用。仓库 `scripts/check-kext-symbols.py` / `tests/test_kext_symbols.py` 当前明确拒绝 unresolved `___stack_chk_fail` / stack-check 符号；本环境不是 macOS Apple Clang + KEXT SDK，无法完成真实目标链接与加载验证。贸然删除 `-fno-stack-protector` 可能产生 KEXT 无法加载的未解析符号。
+**当前实施状态（2026-12-30）：** 可行性已验证，尚未默认启用。本机 Xcode 26.3 + `MacOSX.sdk` 的 `Kernel.framework` 可用；`xcrun nm -m /System/Library/Kernels/kernel` 显示内核导出 `___stack_chk_fail`（external `__TEXT,__text`）与 `___stack_chk_guard`（external `__DATA,__common`）。`Makefile` 新增 `STACK_PROTECTOR` 开关（默认 0 保持原样），设为 1 时用 `-fstack-protector-strong` 编译/链接成功，`otool -tV` 显示 140 处 canary 失败分支（共 486 个 text 符号），体积增加约 17.5 KB。`scripts/check-kext-symbols.py` 仅在显式 `--allow-kernel-canary` 且符号名完全匹配时放行这两个内核符号，weak/`___chkstk_darwin`/其它 stack 符号仍拒绝；默认构建仍走严格门禁。
+
+**尚未完成：** 实机 load/unload 验证（构建期符号检查不等于加载证明）、最小支持内核 11.0 的导出复核、是否把 `STACK_PROTECTOR=1` 设为默认、以及恶意输入语料。
 
 **实施任务：**
-- [ ] 在目标 Apple Clang、目标 macOS kernel 和 KEXT 链接环境验证 `-fstack-protector-strong` 或最强受支持选项。
-- [ ] 检查目标对象文件是否生成 canary 检查，确认运行时符号解析。
+- [x] 在目标 Apple Clang、目标 macOS kernel 和 KEXT 链接环境验证 `-fstack-protector-strong` 或最强受支持选项。
+- [x] 检查目标对象文件是否生成 canary 检查，确认运行时符号解析。
 - [ ] 在目标机器完成 KEXT link/load 验证后，才移除全局禁用项并启用保护。
 - [ ] 单独评估 `-fno-stack-check`；它与 `-fno-stack-protector` 不等价，不可混为一谈。
 - [ ] 若目标内核不支持，记录精确限制和补偿措施，不得交付 unresolved canary symbols。

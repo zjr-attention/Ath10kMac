@@ -33,6 +33,10 @@
 | `test-info.sh` | 只读启动诊断（kext 元数据、加载状态、IORegistry、日志），由 `test-runtime.sh` 多次采样调用 |
 | `summarize-runtime.py` | 对比多份 `test-runtime.sh` 快照：计数器增量、RX/TX 速率估算、CE/HTT 均耗时、worker 开销。用法 `python3 scripts/summarize-runtime.py snap1.txt snap2.txt [--interval 10]`。输出为驱动字节计数/名义间隔，非实测 PHY 速率 |
 | `pm-trace.py` | 解码 kext `PMTraceEvent` 环形缓冲（电源事件序列），用于睡眠/唤醒问题的取证；有独立解码器测试 `tests/test_pm_trace_decoder.py` |
+| `capture-intx.py` | 从 IORegistry 采集 INTx/IRQ 诊断属性为 JSONL；要求每个快照恰好一个 `Ath10kPCIDevice` 实例；由 `tests/test_intx_capture.py` 校验 |
+| `analyze-intx.py` | 分析 `capture-intx.py` 的 JSONL 快照（计数增量、驱动代次、前后对比）；只做快照推断，不推断物理 IRQ 线状态；由 `tests/test_intx_analysis.py` 校验 |
+| `capture-security.py` | 采集 WPA2 命令/CE3/SEC_IND 元数据为 JSONL，白名单刻意排除密钥材料与 EAPOL/MIC/PN；由 `tests/test_security_trace.py` 校验 |
+| `analyze-security.py` | 离线分析上述安全快照，区分采集会话与主机单调时钟重置；由 `tests/test_analyze_security.py` 校验 |
 
 ### 构建前配置（修改源码/模板，从不改动已加载的 kext）
 
@@ -40,6 +44,7 @@
 | --- | --- |
 | `configure-regulatory.py` | 配置国家码、安装环境与既有 10 dBm 功率上限；DFS 默认关闭，可显式使用 `--station-dfs` 开启；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_regulatory_config.py` 校验 |
 | `configure-open-network.py` | 构建前显式配置开放网络测试 AP；旧本地覆盖层会升级到当前 fork 标识和版本；由 `tests/test_connection_config.py` 校验 |
+| `verify-osatomic-sdk.sh` | 在目标 macOS 主机按 Kext 头文件搜索顺序解析并语法校验原子 API（仅语法，不构建）；由 `tests/test_osatomic_sdk_probe.py` 校验 |
 
 ### 数据生成（手动触发，产物已提交）
 
@@ -71,11 +76,16 @@ All entry points and tool scripts live here; unit tests and fixtures stay in `te
 - `test-info.sh` — read-only boot diagnostics, sampled multiple times by `test-runtime.sh`.
 - `summarize-runtime.py` — compares test-runtime snapshots: counter deltas, RX/TX rate estimates, CE/HTT mean latencies, worker overhead. Driver byte counters over a nominal interval — not a measured PHY rate.
 - `pm-trace.py` — decodes the kext `PMTraceEvent` ring buffer for sleep/wake forensics; covered by `tests/test_pm_trace_decoder.py`.
+- `capture-intx.py` — captures INTx/IRQ diagnostic properties from IORegistry as JSONL; requires exactly one `Ath10kPCIDevice` instance per snapshot; covered by `tests/test_intx_capture.py`.
+- `analyze-intx.py` — analyses `capture-intx.py` JSONL snapshots (counter deltas, driver generation, before/after); snapshot inference only, never physical IRQ line state; covered by `tests/test_intx_analysis.py`.
+- `capture-security.py` — captures WPA2 command/CE3/SEC_IND metadata as JSONL; the allowlist deliberately excludes key material, EAPOL frames, MIC, PN and replay counters; covered by `tests/test_security_trace.py`.
+- `analyze-security.py` — offline analysis of those security snapshots, keeping capture sessions and host monotonic-clock resets separate; covered by `tests/test_analyze_security.py`.
 
 ### Pre-build configuration (edits sources/templates, never a loaded kext)
 
 - `configure-regulatory.py` — sets country code, installation environment and the existing 10 dBm ceiling; station DFS is disabled by default and can be explicitly enabled with `--station-dfs`; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_regulatory_config.py`.
 - `configure-open-network.py` — configures an explicit OPEN test AP before building; legacy local overlays are upgraded to the current fork identity/version; verified by `tests/test_connection_config.py`.
+- `verify-osatomic-sdk.sh` — resolves and syntax-checks the atomic APIs on a target macOS host using the exact Kext header search order (syntax only, no build); covered by `tests/test_osatomic_sdk_probe.py`.
 
 ### Data generation (manual; outputs are committed)
 

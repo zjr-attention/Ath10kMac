@@ -30,6 +30,22 @@ class SymbolTests(unittest.TestCase):
             3,
         )
 
+    def test_kernel_canary_allowlist_accepts_only_exact_symbols(self):
+        listing = (
+            "                 (undefined) external ___stack_chk_fail (dynamically looked up)\n"
+            "                 (undefined) external ___stack_chk_guard (dynamically looked up)"
+        )
+        self.assertEqual(symbols.rejected_symbols(listing, allow_kernel_canary=True), [])
+        self.assertEqual(len(symbols.rejected_symbols(listing)), 2)
+
+    def test_kernel_canary_allowlist_keeps_other_rejections(self):
+        listing = (
+            "                 (undefined) weak external _optional (dynamically looked up)\n"
+            "                 (undefined) external ___chkstk_darwin\n"
+            "                 (undefined) external ___stack_chk_fail_extra"
+        )
+        self.assertEqual(len(symbols.rejected_symbols(listing, allow_kernel_canary=True)), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
