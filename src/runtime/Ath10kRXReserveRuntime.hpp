@@ -133,11 +133,16 @@ public:
         if (_timer) {
             _timer->cancelTimeout();
             _timer->disable();
-            if (_eventSourceAdded && _workLoop)
-                _workLoop->removeEventSource(_timer);
+            if (_eventSourceAdded) {
+                // A failed detach must keep the timer, WorkLoop and lock alive:
+                // the event source may still dispatch into its callback owner.
+                if (!_workLoop ||
+                    _workLoop->removeEventSource(_timer) != kIOReturnSuccess)
+                    return false;
+                _eventSourceAdded = false;
+            }
             _timer->release();
             _timer = nullptr;
-            _eventSourceAdded = false;
         }
         if (_workLoop) {
             _workLoop->release();

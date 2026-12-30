@@ -498,13 +498,20 @@ void Ath10kPCIDevice::quarantineRuntimeWithoutMMIO(const char *reason)
     }
     // Remove the bootstrap handler without restoring PCI config registers.
     if (_pci && _irqRegistered && _irqIndex >= 0) {
-        if (_irqEnabled)
-            _pci->disableInterrupt(_irqIndex);
-        _pci->unregisterInterrupt(_irqIndex);
-        _irqRegistered = false;
+        if (_irqEnabled && _pci->disableInterrupt(_irqIndex) != kIOReturnSuccess) {
+            ATH10K_LOG_ERROR("irq", "PM quarantine could not disable IRQ index=%d", _irqIndex);
+        } else if (_pci->unregisterInterrupt(_irqIndex) == kIOReturnSuccess) {
+            _irqRegistered = false;
+            _irqEnabled = false;
+            _irqPrepared = false;
+        } else {
+            // Keep registration identity intact so teardown can retry.
+            ATH10K_LOG_ERROR("irq", "PM quarantine could not unregister IRQ index=%d", _irqIndex);
+        }
+    } else {
+        _irqEnabled = false;
+        _irqPrepared = false;
     }
-    _irqEnabled = false;
-    _irqPrepared = false;
     _wmiLive.active = false;
     _wmiLive.prepared = false;
     _wmiLive.status = reason;

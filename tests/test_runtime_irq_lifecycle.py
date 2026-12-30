@@ -46,8 +46,8 @@ class RuntimeIRQLifecycleTests(unittest.TestCase):
         self.assertIn("!self->_runtimeIRQArmed", action)
 
     def test_release_serializes_then_cancels_timer_before_removing_sources(self):
-        release = body(DEVICE, "void Ath10kPCIDevice::releaseWMIRuntime()")
-        run_action = release.index("_wmiWorkLoop->runAction(controlWMIRuntime")
+        release = body(DEVICE, "bool Ath10kPCIDevice::releaseWMIRuntime()")
+        run_action = release.index("_wmiWorkLoop->runAction(")
         cancel_timer = release.index("_wmiTimer->cancelTimeout()")
         disable_timer = release.index("_wmiTimer->disable()")
         remove_timer = release.index("removeEventSource(_wmiTimer)")
@@ -72,11 +72,30 @@ class RuntimeIRQLifecycleTests(unittest.TestCase):
         self.assertNotIn("IOSimpleLockFree", stop)
 
     def test_release_clears_attachment_state_after_removal(self):
-        release = body(DEVICE, "void Ath10kPCIDevice::releaseWMIRuntime()")
+        release = body(DEVICE, "bool Ath10kPCIDevice::releaseWMIRuntime()")
         self.assertIn("_runtimeIRQAdded = false", release)
         self.assertIn("_runtimeIRQ = nullptr", release)
         self.assertIn("_runtimeIRQLock = nullptr", release)
         self.assertIn("_wmiWorkLoop = nullptr", release)
+
+    def test_teardown_failures_preserve_callback_owners_and_block_service_free(self):
+        release = body(DEVICE, "bool Ath10kPCIDevice::releaseWMIRuntime()")
+        self.assertIn("if (gate != kIOReturnSuccess)", release)
+        self.assertIn("removeEventSource(_wmiTimer) != kIOReturnSuccess", release)
+        self.assertIn("removeEventSource(_runtimeIRQ) != kIOReturnSuccess", release)
+        self.assertLess(release.index("removeEventSource(_runtimeIRQ) != kIOReturnSuccess"),
+                        release.index("_runtimeIRQ->release()"))
+        stop = body(DEVICE, "void Ath10kPCIDevice::stop(IOService *provider)")
+        self.assertIn("retain();", stop)
+        self.assertIn("_teardownSelfHold = true", stop)
+        self.assertLess(stop.index("_teardownSelfHold = true"), stop.index("super::stop(provider)"))
+        self.assertIn("!releaseDMA || _dmaQuarantine || !wmiReleased || !rxReleased", stop)
+        self.assertIn("return;", stop)
+        reserve = (ROOT / "src/runtime/Ath10kRXReserveRuntime.hpp").read_text()
+        handles = body(reserve, "bool releaseHandles()")
+        self.assertIn("removeEventSource(_timer) != kIOReturnSuccess", handles)
+        self.assertLess(handles.index("removeEventSource(_timer) != kIOReturnSuccess"),
+                        handles.index("_timer->release()"))
 
 
 if __name__ == "__main__":

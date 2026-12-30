@@ -509,8 +509,12 @@ bool Ath10kPCIDevice::prepareRXReserve()
     // Preparation is called before the data path is enabled. If a previous
     // attempt left a partial resource set (or a caller retries preparation),
     // drain it before replacing any pointer. releaseRXReserve() is idempotent.
-    if (_rxReserveRuntime.hasResources() || _rxReserveRuntime.count())
-        releaseRXReserve();
+    if (_rxReserveRuntime.hasResources() || _rxReserveRuntime.count()) {
+        if (!releaseRXReserve()) {
+            _dmaQuarantine = true;
+            return false;
+        }
+    }
     if (!_rxReserveRuntime.beginPrepare())
         return false;
 
@@ -520,14 +524,15 @@ bool Ath10kPCIDevice::prepareRXReserve()
             _rxReserveTimerContext->release();
         _rxReserveTimerContext = nullptr;
         _rxReserveRuntime.beginRelease();
-        _rxReserveRuntime.drain(this);
-        _rxReserveRuntime.releaseHandles();
+        if (!_rxReserveRuntime.drain(this) || !_rxReserveRuntime.releaseHandles())
+            _dmaQuarantine = true;
         return false;
     }
     _rxReserveTimerContext->device = this;
 
     auto rollback = [this]() {
-        releaseRXReserve();
+        if (!releaseRXReserve())
+            _dmaQuarantine = true;
         return false;
     };
 
@@ -594,23 +599,24 @@ bool Ath10kPCIDevice::pauseRXReserve()
     // may retry teardown; the Runtime keeps its handles intact until drained.
     return _rxReserveRuntime.drain(this);
 }
-void Ath10kPCIDevice::releaseRXReserve()
+bool Ath10kPCIDevice::releaseRXReserve()
 {
     // Caller contract: the WMI/runtime WorkLoop has already been stopped and
     // drained before this method is entered. RX consumers call takeRXPacket()
     // only from that serialized runtime path. First drain the independent
     // reserve WorkLoop; only then may timer, mbufs, and lock be destroyed.
     if (!_rxReserveRuntime.releasing() && !_rxReserveRuntime.beginRelease())
-        return;
+        return !_rxReserveRuntime.hasResources() && !_rxReserveRuntime.count();
     if (!pauseRXReserve())
-        return;
+        return false;
     // Runtime is already stopped and the reserve worker has been drained.
     _rxReserveRuntime.releasePackets(*this);
     if (!_rxReserveRuntime.releaseHandles())
-        return;
+        return false;
     if (_rxReserveTimerContext) {
         _rxReserveTimerContext->device = nullptr;
         _rxReserveTimerContext->release();
         _rxReserveTimerContext = nullptr;
     }
+    return true;
 }

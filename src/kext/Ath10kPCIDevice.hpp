@@ -37,6 +37,7 @@
 
 class Ath10kPMProviderObserver;
 class Ath10kRXReserveTimerContext;
+class Ath10kIRQCallbackContext;
 class Ath10kPCIDevice : public IOEthernetController,
                         public Ath10kRXReserveDelegate<mbuf_t> {
 OSDeclareDefaultStructors(Ath10kPCIDevice)
@@ -92,6 +93,9 @@ private:
     bool _pmRegistrationSubmitted = false;
     // Accessed only under the hardware gate (or before registration).
     bool _pmStopping = false, _pmTeardownSafe = false;
+    // Retains the service if asynchronous teardown cannot be proven complete.
+    // This intentionally prevents free()/BAR destruction on an unsafe stop path.
+    bool _teardownSelfHold = false;
     static bool pmPropertyPresent(IOService *);
     bool pmReadyForRuntime();
     bool pmCanQuiesce();
@@ -140,7 +144,7 @@ private:
     bool prepareNetwork();
     bool prepareRXReserve();
     bool pauseRXReserve();
-    void releaseRXReserve();
+    bool releaseRXReserve();
     void refillRXReserve();
     mbuf_t takeRXPacket(UInt32);
     mbuf_t allocateRXReservePacket(UInt32) override;
@@ -200,7 +204,7 @@ private:
     bool disableASPMForBringup();
     void restoreASPM();
     bool prepareIRQParity();
-    void teardownIRQParity();
+    bool teardownIRQParity();
     void logMSIState(const char *stage);
     static void interruptHandler(OSObject *target, void *refCon,
                                  IOService *nub, int source);
@@ -244,7 +248,7 @@ private:
     bool prepareWMIRuntime();
     const char *drainWMIRuntime();
     void endWMIRuntime(const char *reason);
-    void releaseWMIRuntime();
+    bool releaseWMIRuntime();
     void publishWMIRuntimeProperties();
     static void wmiTimerFired(OSObject *owner, IOTimerEventSource *timer);
     const char *serviceRuntime();
@@ -452,6 +456,8 @@ private:
     SInt32 _irqIndex = -1;
     UInt32 _irqType = 0;
     volatile UInt32 _irqObservedCount = 0;
+    Ath10kIRQCallbackContext *_irqCallbackContext = nullptr;
+    bool _irqCallbackContextEverRegistered = false;
     volatile UInt32 _runtimeIRQIntxCauseReadFailureCount = 0;
     volatile UInt32 _runtimeIRQIntxCauseDeferredCount = 0;
     volatile UInt32 _runtimeIRQIntxCauseDeniedCount = 0;

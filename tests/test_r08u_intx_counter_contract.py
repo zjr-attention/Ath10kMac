@@ -82,6 +82,13 @@ class R08UIntxCounterContractTests(unittest.TestCase):
         self.assertIn("_irqObservedCount = 0;", self.device.split(
             "bool Ath10kPCIDevice::prepareIRQParity()", 1
         )[1].split("\n}", 1)[0])
-        self.assertIn("OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_irqObservedCount))", self.device)
+        raw_handler = self.device.split("void Ath10kPCIDevice::interruptHandler(", 1)[1].split("\nbool Ath10kPCIDevice::prepareIRQParity()", 1)[0]
+        self.assertIn("OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&context->observedCount))", raw_handler)
+        self.assertNotIn("Ath10kPCIDevice", raw_handler)
         self.assertIn("OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_irqObservedCount))", self.runtime)
+        self.assertIn("rawIRQCount", self.device)
+        self.assertIn("registerInterrupt(msi, _irqCallbackContext", self.device)
+        self.assertIn("registerInterrupt(legacy, _irqCallbackContext", self.device)
+        self.assertIn("_irqCallbackContextEverRegistered", self.device)
+        self.assertIn("Intentional bounded leak", self.device)
         self.assertNotIn("_irqObservedCount", " ".join(self.fields))

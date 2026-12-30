@@ -7,17 +7,23 @@ using UInt16 = uint16_t;
 using UInt32 = uint32_t;
 using SInt32 = int32_t;
 using IOReturn = int;
-constexpr int kIOReturnSuccess = 0, kIOInterruptTypePCIMessaged = 0x10000;
+constexpr int kIOReturnSuccess = 0, kIOReturnError = 0xe00002bc, kIOInterruptTypePCIMessaged = 0x10000;
 constexpr UInt16 kIOPCIConfigCommand = 4, kMSIMessageControlOffset = 2, kMSIControlEnable = 1;
 // The extracted irq_prepare_methods.inc uses ATH10K_LOG_RAW_AT(Ath10k::LogLevel…);
 // this header compiles those macros to no-ops on host (UInt32 must exist first).
 #include "Ath10kDebug.hpp"
 class Ath10kPCIDevice;
+struct Ath10kIRQCallbackContext {
+    UInt32 observedCount = 0;
+    bool initializeContext() { return true; }
+    void release() { delete this; }
+};
 struct PCI {
     std::vector<int> sources { 1, 0x10000 };
     std::map<UInt16, UInt16> config { { 4, 0x407 }, { 0x52, 0 } };
     int failRegistration = -1;
     bool enableMSI = true, ignoreINTx = false;
+    int failUnregister = -1, failDisable = -1;
     std::vector<int> registered, unregistered, disabled;
     int getInterruptType(int i, int *type)
     {
@@ -26,8 +32,8 @@ struct PCI {
         *type = sources[i];
         return 0;
     }
-    template <class T>
-    int registerInterrupt(int i, Ath10kPCIDevice *, T, void *)
+    template <class Target, class Handler>
+    int registerInterrupt(int i, Target *, Handler, void *)
     {
         if (i == failRegistration)
             return 1;
@@ -39,12 +45,12 @@ struct PCI {
     int unregisterInterrupt(int i)
     {
         unregistered.push_back(i);
-        return 0;
+        return i == failUnregister ? kIOReturnError : kIOReturnSuccess;
     }
     int disableInterrupt(int i)
     {
         disabled.push_back(i);
-        return 0;
+        return i == failDisable ? kIOReturnError : kIOReturnSuccess;
     }
     UInt16 configRead16(UInt16 a) { return config[a]; }
     void configWrite16(UInt16 a, UInt16 v)
@@ -63,11 +69,13 @@ public:
     bool _dmaQuarantine = false;
     SInt32 _irqIndex = -1;
     UInt32 _irqType = 0, _irqObservedCount = 0;
+    Ath10kIRQCallbackContext *_irqCallbackContext = nullptr;
+    bool _irqCallbackContextEverRegistered = false;
     UInt16 _msiControlBefore = 0, _msiControlAfterRegister = 0, _msiControlPostReset = 0, _msiControlAfterWait = 0;
     static void interruptHandler() { }
     void logMSIState(const char *) { }
     bool prepareIRQParity();
-    void teardownIRQParity();
+    bool teardownIRQParity();
 };
 #include "irq_prepare_methods.inc"
 int main()
@@ -131,8 +139,27 @@ int main()
         assert(d.prepareIRQParity());
         d._dmaQuarantine = true;
         d.pci.config[4] &= ~UInt16(4);
-        d.teardownIRQParity();
+        assert(d.teardownIRQParity());
         assert(!d._intxConfigChanged && (d.pci.config[4] & 0x400) && !(d.pci.config[4] & 4) && !(d.pci.config[0x52] & 1));
+    }
+    {
+        Ath10kPCIDevice d;
+        assert(d.prepareIRQParity());
+        const int registeredIndex = d._irqIndex;
+        assert(!d.prepareIRQParity());
+        assert(d._irqRegistered && d._irqIndex == registeredIndex);
+        assert(d.pci.registered.size() == 1 && d._dmaQuarantine);
+        assert(d.teardownIRQParity());
+    }
+    {
+        Ath10kPCIDevice d;
+        assert(d.prepareIRQParity());
+        d.pci.failUnregister = d._irqIndex;
+        assert(!d.teardownIRQParity());
+        assert(d._irqRegistered && d._dmaQuarantine);
+        d.pci.failUnregister = -1;
+        assert(d.teardownIRQParity());
+        assert(!d._irqRegistered);
     }
     puts("IRQ fallback passed: actual MSI preference, absent/registration/enable failure to INTx, configuration readback, no source, rollback after filter handoff and bus-master quarantine preserved.");
 }

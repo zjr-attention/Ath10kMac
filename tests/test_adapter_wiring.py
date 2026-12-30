@@ -494,7 +494,7 @@ class AdapterWiringTests(unittest.TestCase):
     def test_rx_reserve_teardown_drains_both_consumer_workloops_before_free(self):
         runtime = (ROOT / "src/runtime/Ath10kRuntime.cpp").read_text()
         device = (ROOT / "src/kext/Ath10kPCIDevice.cpp").read_text()
-        release = runtime[runtime.index("void Ath10kPCIDevice::releaseRXReserve()") :]
+        release = runtime[runtime.index("bool Ath10kPCIDevice::releaseRXReserve()") :]
         runtime_owner = (ROOT / "src/runtime/Ath10kRXReserveRuntime.hpp").read_text()
         self.assertIn("_workLoop->runAction(barrierAction, owner)", runtime_owner)
         self.assertIn("stopTimer();\n        if (!pause())", runtime_owner)
@@ -552,7 +552,7 @@ class AdapterWiringTests(unittest.TestCase):
         self.assertIn("OSDynamicCast(Ath10kRXReserveTimerContext, owner)", callback)
         self.assertNotIn("OSDynamicCast(Ath10kPCIDevice, owner)", callback)
         self.assertIn("_rxReserveTimerContext->device = nullptr", runtime)
-        release_reserve = runtime[runtime.index("void Ath10kPCIDevice::releaseRXReserve()"):]
+        release_reserve = runtime[runtime.index("bool Ath10kPCIDevice::releaseRXReserve()"):]
         self.assertLess(release_reserve.index("_rxReserveRuntime.releaseHandles()"),
                         release_reserve.index("_rxReserveTimerContext->release()"))
         self.assertNotIn("rearm(", callback)

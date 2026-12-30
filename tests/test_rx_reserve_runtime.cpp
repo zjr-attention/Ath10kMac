@@ -39,10 +39,18 @@ IOTimerEventSource *IOTimerEventSource::created = nullptr;
 struct IOWorkLoop {
     unsigned barriers = 0;
     bool failBarrier = false;
+    bool failRemove = false;
+    unsigned removals = 0;
+    static unsigned totalRemovals;
     static IOWorkLoop *created;
     static IOWorkLoop *workLoop() { return created = new IOWorkLoop; }
     IOReturn addEventSource(IOTimerEventSource *) { return kIOReturnSuccess; }
-    void removeEventSource(IOTimerEventSource *) {}
+    IOReturn removeEventSource(IOTimerEventSource *)
+    {
+        ++removals;
+        ++totalRemovals;
+        return failRemove ? -1 : kIOReturnSuccess;
+    }
     IOReturn runAction(IOReturn (*action)(OSObject *, void *, void *, void *, void *), OSObject *owner)
     {
         ++barriers;
@@ -53,6 +61,7 @@ struct IOWorkLoop {
     void release() { delete this; }
 };
 IOWorkLoop *IOWorkLoop::created = nullptr;
+unsigned IOWorkLoop::totalRemovals = 0;
 #include "../src/runtime/Ath10kRXReserveRuntime.hpp"
 
 struct TestReserveDelegate : Ath10kRXReserveDelegate<int *> {
@@ -141,6 +150,11 @@ int main()
     assert(IOWorkLoop::created->barriers == 2);
     assert(!timer->armed && !timer->enabled);
     assert(!runtime.active());
+    IOWorkLoop::created->failRemove = true;
+    assert(!runtime.releaseHandles());
+    assert(runtime.hasResources());
+    assert(timer->enabled == false);
+    IOWorkLoop::created->failRemove = false;
     UInt32 rejectedRefills = 0;
     runtime.refill(1, 1500, delegate, allocationFailures, successfulRefills);
     assert(rejectedRefills == 0 && runtime.count() == 0);
@@ -149,5 +163,6 @@ int main()
     delete pausedFallback;
     assert(queueHits == 2 && queueMisses == 1);
     assert(runtime.releaseHandles());
+    assert(IOWorkLoop::totalRemovals == 2);
     assert(!runtime.hasResources());
 }

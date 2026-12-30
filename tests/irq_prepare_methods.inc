@@ -1,5 +1,22 @@
 bool Ath10kPCIDevice::prepareIRQParity()
 {
+    // Never overwrite a live provider registration or an outstanding INTx
+    // configuration rollback. A second prepare attempt must first complete
+    // teardown; otherwise the original handler identity is lost.
+    if (_irqRegistered || _intxConfigChanged) {
+        _dmaQuarantine = true;
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: refusing IRQ prepare with outstanding registration/configuration\n");
+        return false;
+    }
+    if (!_irqCallbackContext) {
+        _irqCallbackContext = new Ath10kIRQCallbackContext;
+        if (!_irqCallbackContext || !_irqCallbackContext->initializeContext()) {
+            if (_irqCallbackContext)
+                _irqCallbackContext->release();
+            _irqCallbackContext = nullptr;
+            return false;
+        }
+    }
     _irqPrepareAttempted = true;
     _irqPrepared = _irqRegistered = _irqEnabled = false;
     _irqMessaged = false;
@@ -31,8 +48,9 @@ bool Ath10kPCIDevice::prepareIRQParity()
         _irqIndex = msi;
         _irqType = msiType;
         _irqMessaged = true;
-        if (_pci->registerInterrupt(msi, this, &Ath10kPCIDevice::interruptHandler, nullptr) == kIOReturnSuccess) {
+        if (_pci->registerInterrupt(msi, _irqCallbackContext, &Ath10kPCIDevice::interruptHandler, nullptr) == kIOReturnSuccess) {
             _irqRegistered = true;
+            _irqCallbackContextEverRegistered = true;
             if (_hasMSI && _msiCapOffset)
                 _msiControlAfterRegister = _pci->configRead16(_msiCapOffset + kMSIMessageControlOffset);
             if (!_hasMSI || !_msiCapOffset || (_msiControlAfterRegister & kMSIControlEnable)) {
@@ -40,7 +58,12 @@ bool Ath10kPCIDevice::prepareIRQParity()
                 logMSIState("msi-ready");
                 return true;
             }
-            _pci->unregisterInterrupt(msi);
+            const IOReturn unregisterResult = _pci->unregisterInterrupt(msi);
+            if (unregisterResult != kIOReturnSuccess) {
+                _dmaQuarantine = true;
+                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: MSI rollback unregister failed result=0x%x\n", unregisterResult);
+                return false;
+            }
             _irqRegistered = false;
         }
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MSI unavailable; trying INTx index=%d\n", legacy);
@@ -73,7 +96,7 @@ bool Ath10kPCIDevice::prepareIRQParity()
         teardownIRQParity();
         return false;
     }
-    if (_pci->registerInterrupt(legacy, this, &Ath10kPCIDevice::interruptHandler, nullptr) != kIOReturnSuccess) {
+    if (_pci->registerInterrupt(legacy, _irqCallbackContext, &Ath10kPCIDevice::interruptHandler, nullptr) != kIOReturnSuccess) {
         teardownIRQParity();
         return false;
     }
@@ -90,14 +113,26 @@ bool Ath10kPCIDevice::prepareIRQParity()
     return true;
 }
 
-void Ath10kPCIDevice::teardownIRQParity()
+bool Ath10kPCIDevice::teardownIRQParity()
 {
     if (!_pci)
-        return;
+        return !_irqRegistered;
     if (_irqRegistered && _irqIndex >= 0) {
-        if (_irqEnabled)
-            _pci->disableInterrupt(_irqIndex);
-        _pci->unregisterInterrupt(_irqIndex);
+        if (_irqEnabled) {
+            const IOReturn disableResult = _pci->disableInterrupt(_irqIndex);
+            if (disableResult != kIOReturnSuccess) {
+                _dmaQuarantine = true;
+                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: IRQ disable failed result=0x%x\n", disableResult);
+                return false;
+            }
+        }
+        const IOReturn unregisterResult = _pci->unregisterInterrupt(_irqIndex);
+        if (unregisterResult != kIOReturnSuccess) {
+            _dmaQuarantine = true;
+            _irqEnabled = false;
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: IRQ unregister failed index=%d result=0x%x\n", _irqIndex, unregisterResult);
+            return false;
+        }
         _irqRegistered = false;
     }
     _irqEnabled = false;
@@ -128,7 +163,8 @@ void Ath10kPCIDevice::teardownIRQParity()
         if (restored)
             _intxConfigChanged = false;
         else
-            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: INTx config restoration unverified\n");
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: INTx config restoration unverified\n");
     }
+    return !_irqRegistered && !_intxConfigChanged;
 }
 

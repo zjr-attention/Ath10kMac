@@ -6,9 +6,22 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/OSAtomic.h>
 
 #define super IOEthernetController
 OSDefineMetaClassAndStructors(Ath10kPCIDevice, IOEthernetController)
+
+// The raw PCI interrupt provider has no documented in-flight callback drain
+// guarantee. This context deliberately contains no device pointer: a late
+// callback can only update its own counter. Once it has ever been registered,
+// its small OSObject allocation is intentionally retained past device teardown.
+class Ath10kIRQCallbackContext : public OSObject {
+    OSDeclareDefaultStructors(Ath10kIRQCallbackContext)
+public:
+    bool initializeContext() { return OSObject::init(); }
+    volatile UInt32 observedCount = 0;
+};
+OSDefineMetaClassAndStructors(Ath10kIRQCallbackContext, OSObject)
 
     // Standard PCI configuration-space offsets/capability IDs.
     static constexpr UInt8 kPCIConfigProgIf
@@ -387,11 +400,27 @@ void Ath10kPCIDevice::stop(IOService *provider)
     // releaseWMIRuntime() drains the WMI WorkLoop, the sole RX consumer of
     // takeRXPacket(). Keep it ahead of releaseRXReserve() so the reserve lock
     // cannot be freed while a data-path consumer is still entering it.
-    releaseWMIRuntime();
+    const bool wmiReleased = releaseWMIRuntime();
+    const bool rxReleased = wmiReleased && releaseRXReserve();
+    if (!releaseDMA || _dmaQuarantine || !wmiReleased || !rxReleased) {
+        _dmaQuarantine = true;
+        if (!_teardownSelfHold) {
+            retain();
+            _teardownSelfHold = true;
+        }
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error,
+                          "Ath10kMac: stop teardown incomplete; retaining service, BAR, PCI and DMA ownership (DMA=%s WMI=%s RX=%s)\n",
+                          releaseDMA ? "safe" : "blocked",
+                          wmiReleased ? "released" : "blocked",
+                          rxReleased ? "released" : "blocked");
+        super::stop(provider);
+        if (rematch)
+            rematch->release();
+        return;
+    }
     _ethernetAdapter.interfaceWillDetach();
     Ath10k::wipeConnectionSecrets(_connection);
     wipeSecurityCommand();
-    releaseRXReserve();
 
     if (_reprobeRequested) {
         ath10kSetRecoveryStatus(provider,
@@ -476,12 +505,14 @@ void Ath10kPCIDevice::free()
     // releaseWMIRuntime() drains the WMI WorkLoop, the sole RX consumer of
     // takeRXPacket(). Keep it ahead of releaseRXReserve() so the reserve lock
     // cannot be freed while a data-path consumer is still entering it.
-    releaseWMIRuntime();
+    const bool wmiReleased = releaseWMIRuntime();
+    const bool rxReleased = wmiReleased && releaseRXReserve();
+    if (!wmiReleased || !rxReleased)
+        _dmaQuarantine = true;
     _ethernetAdapter.interfaceWillDetach();
     Ath10k::wipeConnectionSecrets(_connection);
     wipeSecurityCommand();
-    releaseRXReserve();
-    if (releaseDMA) {
+    if (releaseDMA && wmiReleased && rxReleased) {
         _ceDiagBounce.release();
         _bmiRequestBuffer.release();
         _bmiResponseBuffer.release();
@@ -526,6 +557,16 @@ void Ath10kPCIDevice::free()
         _controlPortLock = nullptr;
     }
     _controlPortOwner = nullptr;
+    if (_irqCallbackContext) {
+        if (_irqCallbackContextEverRegistered) {
+            // Intentional bounded leak: the raw provider API does not document
+            // a completion barrier for callbacks already in flight.
+            _irqCallbackContext = nullptr;
+        } else {
+            _irqCallbackContext->release();
+            _irqCallbackContext = nullptr;
+        }
+    }
     super::free();
 }
 
@@ -817,25 +858,33 @@ void Ath10kPCIDevice::interruptHandler(OSObject *target, void *refCon,
     (void)refCon;
     (void)nub;
     (void)source;
-    auto *self = OSDynamicCast(Ath10kPCIDevice, target);
-    if (self) {
-        // 多 CPU 上可能并发进入：用原子自增，避免诊断计数丢失。
-        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&self->_irqObservedCount));
-        // Keep the interrupt path bounded: a later work-loop/HTC step will
-        // synchronize and consume the descriptor.  This MMIO read is enough
-        // to prove that the CE1 read pointer moved without doing DMA mapping
-        // work from interrupt context.
-        if (self->_runtimeActive) {
-            UInt32 ceRead = 0xffffffffu;
-            if (self->_regs.read32(Ath10k::ceBaseAddress(Ath10k::kBMICENumToHost) + Ath10k::kCECurrentDstRead,
-                                   ceRead))
-                self->_runtimeLastCE1Read = ceRead;
-        }
+    auto *context = OSDynamicCast(Ath10kIRQCallbackContext, target);
+    if (context) {
+        // Never dereference the device, BAR, locks, or deferred-work owner here.
+        // A provider callback already in flight may outlive unregister/stop.
+        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&context->observedCount));
     }
 }
 
 bool Ath10kPCIDevice::prepareIRQParity()
 {
+    // Never overwrite a live provider registration or an outstanding INTx
+    // configuration rollback. A second prepare attempt must first complete
+    // teardown; otherwise the original handler identity is lost.
+    if (_irqRegistered || _intxConfigChanged) {
+        _dmaQuarantine = true;
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: refusing IRQ prepare with outstanding registration/configuration\n");
+        return false;
+    }
+    if (!_irqCallbackContext) {
+        _irqCallbackContext = new Ath10kIRQCallbackContext;
+        if (!_irqCallbackContext || !_irqCallbackContext->initializeContext()) {
+            if (_irqCallbackContext)
+                _irqCallbackContext->release();
+            _irqCallbackContext = nullptr;
+            return false;
+        }
+    }
     _irqPrepareAttempted = true;
     _irqPrepared = _irqRegistered = _irqEnabled = false;
     _irqMessaged = false;
@@ -867,8 +916,9 @@ bool Ath10kPCIDevice::prepareIRQParity()
         _irqIndex = msi;
         _irqType = msiType;
         _irqMessaged = true;
-        if (_pci->registerInterrupt(msi, this, &Ath10kPCIDevice::interruptHandler, nullptr) == kIOReturnSuccess) {
+        if (_pci->registerInterrupt(msi, _irqCallbackContext, &Ath10kPCIDevice::interruptHandler, nullptr) == kIOReturnSuccess) {
             _irqRegistered = true;
+            _irqCallbackContextEverRegistered = true;
             if (_hasMSI && _msiCapOffset)
                 _msiControlAfterRegister = _pci->configRead16(_msiCapOffset + kMSIMessageControlOffset);
             if (!_hasMSI || !_msiCapOffset || (_msiControlAfterRegister & kMSIControlEnable)) {
@@ -876,7 +926,12 @@ bool Ath10kPCIDevice::prepareIRQParity()
                 logMSIState("msi-ready");
                 return true;
             }
-            _pci->unregisterInterrupt(msi);
+            const IOReturn unregisterResult = _pci->unregisterInterrupt(msi);
+            if (unregisterResult != kIOReturnSuccess) {
+                _dmaQuarantine = true;
+                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: MSI rollback unregister failed result=0x%x\n", unregisterResult);
+                return false;
+            }
             _irqRegistered = false;
         }
         ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: MSI unavailable; trying INTx index=%d\n", legacy);
@@ -909,11 +964,12 @@ bool Ath10kPCIDevice::prepareIRQParity()
         teardownIRQParity();
         return false;
     }
-    if (_pci->registerInterrupt(legacy, this, &Ath10kPCIDevice::interruptHandler, nullptr) != kIOReturnSuccess) {
+    if (_pci->registerInterrupt(legacy, _irqCallbackContext, &Ath10kPCIDevice::interruptHandler, nullptr) != kIOReturnSuccess) {
         teardownIRQParity();
         return false;
     }
     _irqRegistered = true;
+    _irqCallbackContextEverRegistered = true;
     // Provider registration may restore PCI configuration; verify the fence
     // again before ROM initialization can raise any target cause.
     _pci->configWrite16(kIOPCIConfigCommand, _intxCommandBefore | UInt16(0x400));
@@ -926,14 +982,26 @@ bool Ath10kPCIDevice::prepareIRQParity()
     return true;
 }
 
-void Ath10kPCIDevice::teardownIRQParity()
+bool Ath10kPCIDevice::teardownIRQParity()
 {
     if (!_pci)
-        return;
+        return !_irqRegistered;
     if (_irqRegistered && _irqIndex >= 0) {
-        if (_irqEnabled)
-            _pci->disableInterrupt(_irqIndex);
-        _pci->unregisterInterrupt(_irqIndex);
+        if (_irqEnabled) {
+            const IOReturn disableResult = _pci->disableInterrupt(_irqIndex);
+            if (disableResult != kIOReturnSuccess) {
+                _dmaQuarantine = true;
+                ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: IRQ disable failed result=0x%x\n", disableResult);
+                return false;
+            }
+        }
+        const IOReturn unregisterResult = _pci->unregisterInterrupt(_irqIndex);
+        if (unregisterResult != kIOReturnSuccess) {
+            _dmaQuarantine = true;
+            _irqEnabled = false;
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: IRQ unregister failed index=%d result=0x%x\n", _irqIndex, unregisterResult);
+            return false;
+        }
         _irqRegistered = false;
     }
     _irqEnabled = false;
@@ -966,6 +1034,7 @@ void Ath10kPCIDevice::teardownIRQParity()
         else
             ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: INTx config restoration unverified\n");
     }
+    return !_irqRegistered && !_intxConfigChanged;
 }
 
 bool Ath10kPCIDevice::startRuntimeCEIRQ()
@@ -1156,10 +1225,14 @@ bool Ath10kPCIDevice::prepareWMIRuntime()
         return false;
     _wmiTimer = IOTimerEventSource::timerEventSource(
         kIOTimerEventSourceOptionsPriorityWorkLoop, this, wmiTimerFired);
-    if (!_wmiTimer)
+    if (!_wmiTimer) {
+        if (!releaseWMIRuntime()) _dmaQuarantine = true;
         return false;
-    if (_wmiWorkLoop->addEventSource(_wmiTimer) != kIOReturnSuccess)
+    }
+    if (_wmiWorkLoop->addEventSource(_wmiTimer) != kIOReturnSuccess) {
+        if (!releaseWMIRuntime()) _dmaQuarantine = true;
         return false;
+    }
     _wmiTimerAdded = true;
     _wmiLive.prepared = true;
     _wmiLive.status = "prepared";
@@ -1452,30 +1525,49 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     publishDiagnosticProperties();
 }
 
-void Ath10kPCIDevice::releaseWMIRuntime()
+bool Ath10kPCIDevice::releaseWMIRuntime()
 {
-    if (_wmiWorkLoop)
-        _wmiWorkLoop->runAction(controlWMIRuntime, this, const_cast<char *>("stopped"));
+    // The WorkLoop gate is the serialization barrier for WMI bottom halves.
+    // A failed gate means callbacks may still be using the device: retain every
+    // dependent object and let stop() quarantine the service rather than detach BAR.
+    if (_wmiWorkLoop) {
+        const IOReturn gate = _wmiWorkLoop->runAction(
+            controlWMIRuntime, this, const_cast<char *>("stopped"));
+        if (gate != kIOReturnSuccess) {
+            _dmaQuarantine = true;
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error,
+                              "Ath10kMac: WMI WorkLoop teardown gate failed result=0x%x\n", gate);
+            return false;
+        }
+    }
     if (_wmiTimer) {
         _wmiTimer->cancelTimeout();
         _wmiTimer->disable();
-        if (_wmiWorkLoop && _wmiTimerAdded)
-            _wmiWorkLoop->removeEventSource(_wmiTimer);
-        _wmiTimerAdded = false;
+        if (_wmiTimerAdded) {
+            if (!_wmiWorkLoop ||
+                _wmiWorkLoop->removeEventSource(_wmiTimer) != kIOReturnSuccess) {
+                _dmaQuarantine = true;
+                return false;
+            }
+            _wmiTimerAdded = false;
+        }
         _wmiTimer->release();
         _wmiTimer = nullptr;
     }
     // Disarm under the same lock used by the filter before detaching it.
     stopRuntimeWorkerIRQ();
     if (_runtimeIRQ) {
-        if (_runtimeIRQAdded && _wmiWorkLoop)
-            _wmiWorkLoop->removeEventSource(_runtimeIRQ);
-        _runtimeIRQAdded = false;
+        if (_runtimeIRQAdded) {
+            if (!_wmiWorkLoop ||
+                _wmiWorkLoop->removeEventSource(_runtimeIRQ) != kIOReturnSuccess) {
+                _dmaQuarantine = true;
+                return false;
+            }
+            _runtimeIRQAdded = false;
+        }
         _runtimeIRQ->release();
         _runtimeIRQ = nullptr;
     }
-    // The event source has unregistered its provider handler. Its lock must
-    // outlive the source, including partial initialization failures.
     if (_runtimeIRQLock) {
         IOSimpleLockFree(_runtimeIRQLock);
         _runtimeIRQLock = nullptr;
@@ -1489,6 +1581,7 @@ void Ath10kPCIDevice::releaseWMIRuntime()
         _wmiWorkLoop->release();
         _wmiWorkLoop = nullptr;
     }
+    return true;
 }
 
 IOReturn Ath10kPCIDevice::setPowerState(unsigned long state, IOService *device)
@@ -3963,10 +4056,10 @@ bool Ath10kPCIDevice::preparePCIeBringupParity()
 
 void Ath10kPCIDevice::restorePCIeBringupParity()
 {
-    teardownIRQParity();
+    const bool irqRestored = teardownIRQParity();
     restoreASPM();
     if (_pcieParityAttempted) {
-        _pcieParityRestored = (!_irqRegistered && !_intxConfigChanged && (!_aspmDisableAttempted || _aspmRestoreSucceeded));
+        _pcieParityRestored = (irqRestored && !_irqRegistered && !_intxConfigChanged && (!_aspmDisableAttempted || _aspmRestoreSucceeded));
     }
 }
 
@@ -8423,7 +8516,8 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kPLLPolls", UInt64(_pll.polls), 32);
     setProperty("Ath10kIRQIndex", (UInt64)(_irqIndex < 0 ? 0xffffffffu : (UInt32)_irqIndex), 32);
     setProperty("Ath10kIRQType", (UInt64)_irqType, 32);
-    setProperty("Ath10kIRQObservedCount", (UInt64)_irqObservedCount, 32);
+    const UInt32 rawIRQCount = _irqCallbackContext ? static_cast<UInt32>(OSAddAtomic(0, reinterpret_cast<volatile SInt32 *>(&_irqCallbackContext->observedCount))) : 0;
+    setProperty("Ath10kIRQObservedCount", (UInt64)(_irqObservedCount + rawIRQCount), 32);
     setProperty("Ath10kMSIControlBefore", (UInt64)_msiControlBefore, 16);
     setProperty("Ath10kMSIControlAfterRegister", (UInt64)_msiControlAfterRegister, 16);
     setProperty("Ath10kMSIControlPostReset", (UInt64)_msiControlPostReset, 16);
