@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -16,7 +16,7 @@
 | P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 已完成并默认启用（2026-12-31）：`STACK_PROTECTOR ?= 1`，栈保护 KEXT 经 OpenCore 加载成功、符号正常解析、无 canary 故障；最低内核 11.0 目前仅有 xnu 源码级证据 |
 | P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 已实施（2026-12-31）：64 Buffer 独立池 + 批量重投递 + 生命周期/统计；CE2 审计结论为维持单 Buffer；128 对比待硬件实测 |
 | P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 已评估（2026-12-31）：WMI 事件低速率且同批解析后立即重投递，维持单 Buffer（见 P1-01 任务） |
-| P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 待实施 |
+| P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 已实施（2026-12-31）：每包只读 CE4 producer/consumer 两个索引，完整 snapshot 降为 64 包有界周期，doorbell readback 暂保留；诊断计数已加 |
 | P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 待实施 |
 | P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 待实施 |
 | P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 待实施 |
@@ -123,18 +123,20 @@
 
 ### P1-02 减少 TX 热路径 MMIO 读取
 
-**源码位置：** `src/network/ethernet/Ath10kNetwork.cpp:2118`、`submitDataPacket()`；`src/kext/Ath10kCE.hpp:124–151` 的 `readCESnapshot()`；doorbell 写入及 readback 位于 submit 路径附近。
+**源码位置：** `src/network/ethernet/Ath10kNetwork.cpp` 的 `submitDataPacket()`；`src/kext/Ath10kCE.hpp` 的 `readCESnapshot()`；`src/kext/Ath10kConnection.hpp` 的 `kDataTXStructCheckInterval`、`ConnectionState::dataStructCheckCountdown/dataStructChecks`；doorbell 写入及 readback 位于 submit 路径内。
 
-**确认事实：** `submitDataPacket()` 调用 `readCESnapshot()`，该 helper 读取 14 个寄存器；提交路径还写 doorbell 并读回。`serviceDataTX()` 也有 snapshot，但它是服务周期工作，不能误算为每包必然执行第二次 snapshot。
+**确认事实：** `submitDataPacket()` 热路径读取 CE4 的 `src_write_index` 与 `current_src_read` 两个索引；完整 `readCESnapshot()`（14 个寄存器）按 `kDataTXStructCheckInterval`（64 包）有界周期执行；提交路径还写 doorbell 并读回。`serviceDataTX()` 也有 snapshot，但它是服务周期工作，不能误算为每包必然执行第二次 snapshot。
 
 **未证实项：** 每次 MMIO 是否必然关闭中断/自旋锁，以及单次读取是否耗时 1 μs，均须测量，不能当成事实。
 
+**当前实施状态（2026-12-31）：** `submitDataPacket()` 每包只读取 CE4 的 `src_write_index`（producer）与 `current_src_read`（consumer）两个寄存器，不再每包执行 14 寄存器 `readCESnapshot()`。完整 snapshot（含 `validateBMIPipeStructure` 的 base/size/ctrl1/字节序校验）改为每 `kDataTXStructCheckInterval`（64）个包执行一次，因此硬件被复位/重编程最多在一个有界窗口内被发现并 fail-closed；`serviceDataTX()` 每个服务周期仍做完整 snapshot，是结构主校验。producer/consumer 值复用原有的 idle/full 判据（`data-tx-ce-not-idle`、`data-tx-ce-producer`）。逐包 doorbell readback 按计划默认保留，模糊写入 reconciliation 不变；Deferred 写仍回滚 slot/写指针/高水位；watchdog 语义未改。热路径 MMIO 明细通过 debug-only `Ath10kPerfDataTx*` 计数与常驻 `Ath10kDataTxStructChecks` 发布。**尚未完成：** 在真实硬件上测量 MMIO 延迟与 CPU 成本，并在取得 PCIe/MMIO ordering 与 posted-write completion 证据后再评估是否可移除逐包 readback。
+
 **实施任务：**
-- [ ] 确认每包真正必需的硬件状态，软件缓存 producer/index 状态。
-- [ ] 热路径只读取必要的 consumer/index，完整 snapshot 移至有界服务周期或诊断路径。
-- [ ] 只有在验证 PCIe/MMIO ordering 和 posted-write completion 语义后，才移除逐包 doorbell readback。
-- [ ] 保留 Deferred、失败回滚、模糊写入结果 reconciliation 和 watchdog 语义。
-- [ ] 统计 MMIO reads/writes per packet、实际延迟和 CPU 占用。
+- [x] 确认每包真正必需的硬件状态，软件缓存 producer/index 状态。（2026-12-31：每包真正必需的是 CE4 的 `src_write_index` 与 `current_src_read`；软件写指针 `dataWrite` 继续缓存，producer 每包直读用于与软件写指针比对。）
+- [x] 热路径只读取必要的 consumer/index，完整 snapshot 移至有界服务周期或诊断路径。（2026-12-31：`submitDataPacket()` 快路径只读 2 个寄存器；完整 14 寄存器 snapshot + `validateBMIPipeStructure` 按 `kDataTXStructCheckInterval = 64` 包的有界周期执行，`serviceDataTX()` 每个服务周期仍做完整 snapshot 作为结构主校验。）
+- [ ] 只有在验证 PCIe/MMIO ordering 和 posted-write completion 语义后，才移除逐包 doorbell readback。（默认保留：本轮未移除逐包 doorbell readback，模糊写入仍由 readback 与 `serviceDataTX` 观察，未测得 ordering 证据前不得删除。）
+- [x] 保留 Deferred、失败回滚、模糊写入结果 reconciliation 和 watchdog 语义。（2026-12-31：Deferred 写仍回滚 slot/写指针/高水位并返回 `data-tx-doorbell-retryable`；读回不一致仍记 `dataDoorbellUnconfirmed` 并保留 pending；watchdog 判定与超时路径未改。）
+- [x] 统计 MMIO reads/writes per packet、实际延迟和 CPU 占用。（2026-12-31：debug 构建新增 `Ath10kPerfDataTxSubmits`、`Ath10kPerfDataTxIndexReads`、`Ath10kPerfDataTxSnapshotReads`、`Ath10kPerfDataTxDoorbellWrites`、`Ath10kPerfDataTxDoorbellReads` 与常驻的 `Ath10kDataTxStructChecks`；release 不生成这些计数。真实 MMIO 延迟/CPU 仍需硬件测量。）
 
 **验收：** MMIO 次数和 CPU 成本下降；无丢 doorbell、重复提交、过早释放 slot 或 watchdog 回归。
 
@@ -263,7 +265,7 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；下一步 P1-02 TX MMIO、P1-03 TX window（先 128 后评估 256）。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；下一步 P1-03 TX window（先 128 后评估 256）。
 3. P1-04 Runtime 公平性与 Lost Wakeup。
 4. P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
 5. P2-01 HT/VHT 能力协商。

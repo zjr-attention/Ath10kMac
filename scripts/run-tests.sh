@@ -288,6 +288,12 @@ echo 'Open STA connection and traffic tests passed (actual state machine, simula
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_tx_watchdog.cpp -o "$test_tmp_dir/tx-watchdog"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/tx-watchdog"
 
+# P1-02：TX 热路径 MMIO 收敛（2 索引快路径 + 有界结构 snapshot）。
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_tx_mmio_fastpath.cpp -o "$test_tmp_dir/tx-mmio-fastpath"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/tx-mmio-fastpath"
+echo 'TX MMIO fast-path tests passed (2-index hot path, bounded snapshot, not-idle/producer, readback and deferred rollback).'
+
 # Same production connection/DMA lifecycle with the larger transmit window.
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -DATH10K_DATA_TX_SLOTS=32 -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_connection.cpp -o "$test_tmp_dir/connection32"

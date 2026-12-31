@@ -75,6 +75,10 @@ enum class DisconnectStage : UInt32 { None,
 #endif
 static constexpr UInt32 kDataTxSlots = ATH10K_DATA_TX_SLOTS;
 static_assert(kDataTxSlots == 16 || kDataTxSlots == 32 || kDataTxSlots == 64, "TX supports 16, 32 or 64 slots");
+// P1-02：数据热路径每包只读 CE4 的 producer/consumer 两个索引；环结构
+// （srcBase/srcSize/ctrl1/字节序）改为按此包数的完整 snapshot 有界复验，
+// 把每包的 14 次 snapshot MMIO 读取降到 2 次。64 包约等于一次完整校验。
+static constexpr UInt32 kDataTXStructCheckInterval = 64;
 struct DataTxSlot {
     bool owned = false, ceConsumed = false, complete = false;
     UInt16 id = 0;
@@ -265,6 +269,9 @@ struct ConnectionState {
     UInt32 stallTransient = 0;
     UInt32 txTransientRetries = 0;
     UInt32 dataDoorbellDeferred = 0, dataDoorbellUnconfirmed = 0;
+    // P1-02 热路径结构复验：倒计时到 0 的提交才做完整 CE snapshot，
+    // 其余提交只读 producer/consumer。dataStructChecks 记录触发次数。
+    UInt32 dataStructCheckCountdown = 0, dataStructChecks = 0;
     UInt32 dataCompleted = 0, dataNoAck = 0, dataDiscard = 0;
     UInt64 txBytes = 0, rxBytes = 0, dataLatencyMs = 0, dataLatencyMaxMs = 0;
     DisconnectStage disconnect = DisconnectStage::None;

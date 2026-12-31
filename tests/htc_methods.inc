@@ -3445,15 +3445,34 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data, UInt32 bytes, U
     if (!Ath10k::dmaSpan32(buf.payload.dmaAddress(), 2048) || !Ath10k::dmaSpan32(buf.command.dmaAddress(), 256) || !Ath10k::dmaSpan32(buf.fragments.dmaAddress(), 16))
         return "data-tx-dma-span";
     const UInt32 entries = Ath10k::kCEHostConfig[4].srcEntries;
-    Ath10k::CESnapshot snap {};
-    if (!Ath10k::readCESnapshot(_regs, 4, snap) || !validateBMIPipeStructure(4, snap) || snap.srcWriteIndex >= entries || snap.currentSrcRead >= entries)
+    // P1-02：热路径只读 CE4 的 producer(index) 与 consumer，避免每包读取
+    // 14 个寄存器的完整 snapshot。环结构（srcBase/srcSize/ctrl1/字节序）
+    // 建立时已校验，这里按 kDataTXStructCheckInterval 的有界周期重新做一次
+    // 完整 snapshot 复验：硬件被复位/重编程最多在一个周期内被发现并 fail-closed。
+    UInt32 producer = 0xffffffffu, consumer = 0xffffffffu;
+    if (!s.dataStructCheckCountdown) {
+        Ath10k::CESnapshot snap {};
+        if (!Ath10k::readCESnapshot(_regs, 4, snap) || !validateBMIPipeStructure(4, snap))
+            return "data-tx-ce-state";
+        producer = snap.srcWriteIndex;
+        consumer = snap.currentSrcRead;
+        s.dataStructCheckCountdown = Ath10k::kDataTXStructCheckInterval;
+        ++s.dataStructChecks;
+    } else {
+        const UInt32 ceBase = Ath10k::ceBaseAddress(4);
+        if (!_regs.read32(ceBase + Ath10k::kCESrcWriteIndex, producer) || !_regs.read32(ceBase + Ath10k::kCECurrentSrcRead, consumer))
+            return "data-tx-ce-state";
+    }
+    if (s.dataStructCheckCountdown)
+        --s.dataStructCheckCountdown;
+    if (producer >= entries || consumer >= entries)
         return "data-tx-ce-state";
     if (!s.dataPending) {
-        if (snap.currentSrcRead != snap.srcWriteIndex)
+        if (consumer != producer)
             return "data-tx-ce-not-idle";
-        s.dataWrite = s.dataRead = snap.srcWriteIndex;
+        s.dataWrite = s.dataRead = producer;
     }
-    if (snap.srcWriteIndex != s.dataWrite || Ath10k::ceRingNext(s.dataWrite, entries) == snap.currentSrcRead)
+    if (producer != s.dataWrite || Ath10k::ceRingNext(s.dataWrite, entries) == consumer)
         return "data-tx-ce-producer";
     if (!_ceSrcRings[4].syncFromDevice())
         return "data-tx-ring-sync";
@@ -3506,7 +3525,8 @@ const char *Ath10kPCIDevice::submitDataPacket(const UInt8 *data, UInt32 bytes, U
         ++s.dataDoorbellDeferred;
         return "data-tx-doorbell-retryable";
     }
-    if (_regs.read32Result(address, back) != Ath10kRegisterIO::AccessResult::Granted || back != next) {
+    const auto readbackResult = _regs.read32Result(address, back);
+    if (readbackResult != Ath10kRegisterIO::AccessResult::Granted || back != next) {
         ++s.dataDoorbellUnconfirmed;
         ATH10K_LOG_WARN_RL("tx", 64, "doorbell-unconfirmed next=%u readback=%u pending=%u",
                            next, back, s.dataPending);

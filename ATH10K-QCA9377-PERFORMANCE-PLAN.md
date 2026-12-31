@@ -1,7 +1,7 @@
 # Ath10k QCA9377 Performance, Reliability & Security Plan
 
 **Revision:** 2026-12-29  
-**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. This is not a claim that all P0 items are complete.
+**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. P1-B (TX hot-path MMIO) is implemented: the per-packet CE4 path now reads two indices and runs the full snapshot on a bounded cadence, keeping the doorbell readback. This is not a claim that all P0 items are complete.
 
 ## Goals and priorities
 
@@ -11,7 +11,7 @@
 | P0 | Runtime fault recovery | Classify drop/retry/rebuild; protect DMA ownership; reserve RX buffers | Implemented (2026-12-31): reserve pool, explicit fault table with fatal default, verified packet-level drops, bounded App-triggered rebuild policy |
 | P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Enabled by default (2026-12-31, `STACK_PROTECTOR ?= 1`): load-verified on one machine (Darwin 24.6.0), symbols resolve, no canary fault; minimum-kernel export is source-level evidence only |
 | P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Implemented (2026-12-31): 64-buffer independent pool, batched repost, lifecycle + counters; CE2 review keeps the single reusable buffer; the 64-vs-128 comparison still needs hardware measurements |
-| P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Not started |
+| P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Implemented (2026-12-31): per-packet CE4 hot path reduced to two index reads, full snapshot on a bounded 64-packet cadence, doorbell readback retained; MMIO counters added (debug only) |
 | P1 | TX window | Raise software slot window, test 128 then 256 | Not started |
 | P1 | Runtime fairness | Time-bounded RX/TX/WMI service and lost-wakeup protection | Not started |
 | P1 | RX efficiency | Compact reorder storage, faster DMA-address lookup, measured copy/sync reduction | Not started |
@@ -72,6 +72,8 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 **Finding:** `submitDataPacket()` calls `readCESnapshot()` for CE4; the audited helper reads 14 registers, then the path writes the doorbell and reads it back. `serviceDataTX()` also snapshots CE state, but is a service cycle and is not necessarily a second snapshot per packet.
 
 **Plan:** identify minimum hardware state required per packet; cache software producer state and read only necessary consumer/index state. Move broad snapshots/diagnostics to bounded service cadence. Remove per-packet doorbell readback only after validating PCIe/MMIO ordering and posted-write completion semantics. Preserve typed MMIO outcomes, Deferred handling, rollback for definitely rejected writes and reconciliation for ambiguous/stale readback. Measure real MMIO latency; do not assume 1 us/read.
+
+**Status (2026-12-31):** `submitDataPacket()` now reads only the CE4 `src_write_index` (producer) and `current_src_read` (consumer) on the fast path — two registers instead of the 14-register `readCESnapshot()`. The full snapshot (with `validateBMIPipeStructure`) runs once per `kDataTXStructCheckInterval` (64) packets, so a hardware reset/reprogram is still caught within one bounded window; `serviceDataTX()` keeps its full snapshot per service cycle and remains the primary structural validator. The producer/consumer values drive the same idle/full checks (`data-tx-ce-not-idle`, `data-tx-ce-producer`) that previously consumed the snapshot fields. The per-packet doorbell readback is retained until PCIe/MMIO ordering and posted-write completion are proven, so ambiguous-write reconciliation is unchanged. Deferred writes still roll back the slot, write index and high-water mark, and the watchdog semantics are untouched. Hot-path MMIO detail is exposed as `Ath10kPerfDataTxSubmits`, `Ath10kPerfDataTxIndexReads`, `Ath10kPerfDataTxSnapshotReads`, `Ath10kPerfDataTxDoorbellWrites`, `Ath10kPerfDataTxDoorbellReads` and `Ath10kDataTxStructChecks` (perf counters are compiled out in release). Remaining: measure real MMIO latency/CPU on hardware and decide whether the doorbell readback can be dropped.
 
 **Tests:** `test_board_flow.cpp`, `test_connection.cpp`, `test_tx_watchdog.cpp`, `test_dma_policy.cpp`, `test_tx_mmio_fastpath.cpp`.
 

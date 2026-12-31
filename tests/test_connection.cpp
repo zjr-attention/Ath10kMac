@@ -1667,6 +1667,10 @@ static void pipelineTests()
     assert(deferredDoorbell && !strcmp(deferredDoorbell, "data-tx-doorbell-retryable"));
     assert(d._connection.dataPending == 1 && d._connection.dataDoorbellDeferred == 1);
     d._regs.tx4DeferWrite = false;
+    // P1-02 后热路径会先直读 producer 索引：若计数溢出到快路径，override 会被
+    // 索引读消费而不是 doorbell readback。强制下一次提交走完整 snapshot 分支，
+    // 保持本段“隔离验证 doorbell readback”的原始意图。
+    d._connection.dataStructCheckCountdown = 0;
     d._regs.tx4ReadbackOverrideCount = 1;
     d._regs.tx4ReadbackOverrideValue = d._regs.tx4Written;
     assert(!d.submitDataPacket(frame, sizeof(frame), 1871));

@@ -34,6 +34,11 @@ struct PerformanceState {
 #if ATH10K_PERF_COUNTERS
     // R09-D 侦测计数：只在 debug 构建存在，仅用于采样判断，不参与任何状态决策。
     UInt32 serviceTxCalls = 0, ceSnapshots = 0, ceDoorbells = 0, ceDoorbellMismatches = 0;
+    // P1-02：TX 热路径每包 MMIO 明细。dataTxIndexReads 每个快路径包 +2，
+    // dataTxSnapshotReads 每个结构复验包 +1，doorbell 写/读回各 +1，
+    // 结合 dataTxSubmits 可算出每包平均 MMIO 读写次数。
+    UInt32 dataTxSubmits = 0, dataTxIndexReads = 0, dataTxSnapshotReads = 0;
+    UInt32 dataTxDoorbellWrites = 0, dataTxDoorbellReads = 0;
     UInt32 rxRefillBuffers = 0, rxRefillSyncFrames = 0;
     UInt64 rxRefillClearBytes = 0;
 #endif

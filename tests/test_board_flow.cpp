@@ -131,6 +131,8 @@ struct Registers {
     bool deferRead = false;
     UInt32 written = 0, read = 0;
     UInt32 tx3Written = 0, tx3Read = 0, tx4Written = 0, tx4Read = 0;
+    // P1-02 热路径计量：CE4 索引寄存器直读次数与完整 snapshot 次数。
+    unsigned ce4IndexReads = 0, ce4SnapshotCalls = 0;
     UInt32 tx3ReadOverrideCount = 0, tx3ReadOverrideValue = 0xffffffffu;
     UInt32 tx3ReadFailCount = 0;
     bool tx4Fail = false, tx4Timeout = false, tx4DeferWrite = false;
@@ -195,6 +197,7 @@ struct Registers {
             return !mmioFails;
         }
         if (address == 0x103c || address == 0x1044) {
+            ++ce4IndexReads;
             if (address == 0x103c && tx4ReadbackOverrideCount) {
                 --tx4ReadbackOverrideCount;
                 value = tx4ReadbackOverrideValue;
@@ -298,6 +301,7 @@ bool readCESnapshot(Registers &r, UInt32 ce, CESnapshot &s)
 {
     assert(ce <= 4);
     if (ce == 4) {
+        ++r.ce4SnapshotCalls;
         s = { r.tx4Written, r.tx4Read, 0, 0, 256 };
         return r.snapshotOK;
     }
