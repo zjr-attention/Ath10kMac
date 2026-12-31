@@ -1620,9 +1620,15 @@ static void pipelineTests()
     auto bad = batch({ ids[0], ids[0] });
     assert(Ath10k::parseHTTSetup(bad.data(), bad.size(), 1, d._wmi.credits, d._rxSetup, &d._connection));
     assert(!d._connection.dataTX[0].complete);
-    auto p = batch(ids);
-    d.deliver(1, p);
-    d.tick(1810);
+    // HTC 数据管道单条消息最多 256 字节（12 字节头 + 2 字节/ID），满窗 completion
+    // 必须拆成多条消息；每条消息后立即服务一次。P1-03 的窗口大于 122 时生效。
+    std::vector<UInt8> p;
+    const unsigned perMessage = (256 - 12) / 2;
+    for (unsigned i = 0; i < ids.size(); i += perMessage) {
+        const unsigned last = i + perMessage < ids.size() ? i + perMessage : static_cast<unsigned>(ids.size());
+        d.deliver(1, batch(std::vector<UInt16>(ids.begin() + i, ids.begin() + last)));
+        d.tick(1810);
+    }
     assert(d._connection.dataPending == Ath10k::kDataTxSlots && d._connection.dataTX[0].complete);
     assert(d._connection.dataCECount == 0 && d._connection.dataHTTCount == Ath10k::kDataTxSlots);
     assert(d._connection.dataHTTTimeMs == 10 * Ath10k::kDataTxSlots);

@@ -68,13 +68,20 @@ enum class DisconnectStage : UInt32 { None,
                                       Stop,
                                       Barrier };
 #ifndef ATH10K_DATA_TX_SLOTS
-#define ATH10K_DATA_TX_SLOTS 64
+#define ATH10K_DATA_TX_SLOTS 128
 #endif
 #ifndef ATH10K_AMSDU_LIMIT
 #define ATH10K_AMSDU_LIMIT 3
 #endif
 static constexpr UInt32 kDataTxSlots = ATH10K_DATA_TX_SLOTS;
-static_assert(kDataTxSlots == 16 || kDataTxSlots == 32 || kDataTxSlots == 64, "TX supports 16, 32 or 64 slots");
+// P1-03：软件 TX 窗口默认 128（此前上限 64）。16/32/64 保留为回归配置，
+// 256 只用于后续评估，不是预先认定的最优值。CE4 源环是 8192 项，环索引按
+// 掩码推进，因此窗口必须是 2 的幂；窗口大小只受软件 slot 池与 DMA 内存约束。
+static_assert(kDataTxSlots >= 16 && kDataTxSlots <= 256 && (kDataTxSlots & (kDataTxSlots - 1)) == 0,
+              "TX supports power-of-two windows from 16 to 256 slots");
+// HTT TX ID/MSDU 描述符数由驱动在 WMI TLV INIT 中配置为 1056（cfg[28]）。
+// 窗口必须严格小于它，txId 轮转才保证能在有限步内找到空闲 ID；1024 是保守上界。
+static_assert(kDataTxSlots <= 1024, "TX window must stay below the 1056-ID HTT namespace");
 // P1-02：数据热路径每包只读 CE4 的 producer/consumer 两个索引；环结构
 // （srcBase/srcSize/ctrl1/字节序）改为按此包数的完整 snapshot 有界复验，
 // 把每包的 14 次 snapshot MMIO 读取降到 2 次。64 包约等于一次完整校验。
@@ -2951,12 +2958,15 @@ inline const char *validateConnectionHTT(const ConnectionState &s, const UInt8 *
             return "security-indication-unexpected";
         break;
     case 7: {
-        if (end < 16 || !f[10] || f[10] > kDataTxSlots || 12u + 2u * f[10] > end)
+        // ID 计数是 1 字节字段：窗口大于 255 时该上界由字段宽度本身保证，
+        // 因此统一提升为 UInt32 再比较，避免无意义的恒假比较。
+        const UInt32 completionIDs = f[10];
+        if (end < 16 || !completionIDs || completionIDs > kDataTxSlots || 12u + 2u * completionIDs > end)
             return "data-completion-length";
         if ((f[9] & 7) > 4)
             return "data-completion-status";
         // Validate the entire ID list before mutating ownership or HTC credits.
-        for (UInt32 i = 0; i < f[10]; ++i) {
+        for (UInt32 i = 0; i < completionIDs; ++i) {
             const UInt16 id = htcReadLE16(f + 12 + 2 * i);
             for (UInt32 j = 0; j < i; ++j)
                 if (htcReadLE16(f + 12 + 2 * j) == id)
@@ -2965,7 +2975,7 @@ inline const char *validateConnectionHTT(const ConnectionState &s, const UInt8 *
             if (slot >= 0) {
                 if (s.dataTX[slot].complete)
                     return "data-completion-id";
-            } else if (!s.txOwned || s.txComplete || id != s.txId || f[10] != 1)
+            } else if (!s.txOwned || s.txComplete || id != s.txId || completionIDs != 1)
                 return "data-completion-id";
         }
         break;

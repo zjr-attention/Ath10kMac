@@ -1,7 +1,7 @@
 # Ath10k QCA9377 Performance, Reliability & Security Plan
 
 **Revision:** 2026-12-29  
-**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. P1-B (TX hot-path MMIO) is implemented: the per-packet CE4 path now reads two indices and runs the full snapshot on a bounded cadence, keeping the doorbell readback. This is not a claim that all P0 items are complete.
+**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. P1-B (TX hot-path MMIO) is implemented: the per-packet CE4 path now reads two indices and runs the full snapshot on a bounded cadence, keeping the doorbell readback. P1-C (TX software slot window) is implemented: 128 slots is the default, 16/32/64 stay as regression configurations and 256 is configurable for evaluation only; the throughput benefit still needs hardware measurements. This is not a claim that all P0 items are complete.
 
 ## Goals and priorities
 
@@ -12,7 +12,7 @@
 | P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Enabled by default (2026-12-31, `STACK_PROTECTOR ?= 1`): load-verified on one machine (Darwin 24.6.0), symbols resolve, no canary fault; minimum-kernel export is source-level evidence only |
 | P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Implemented (2026-12-31): 64-buffer independent pool, batched repost, lifecycle + counters; CE2 review keeps the single reusable buffer; the 64-vs-128 comparison still needs hardware measurements |
 | P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Implemented (2026-12-31): per-packet CE4 hot path reduced to two index reads, full snapshot on a bounded 64-packet cadence, doorbell readback retained; MMIO counters added (debug only) |
-| P1 | TX window | Raise software slot window, test 128 then 256 | Not started |
+| P1 | TX window | Raise software slot window, test 128 then 256 | Implemented 128 as the default (16/32/64 remain regression configs); 256 is configurable for evaluation only, throughput still needs hardware measurement |
 | P1 | Runtime fairness | Time-bounded RX/TX/WMI service and lost-wakeup protection | Not started |
 | P1 | RX efficiency | Compact reorder storage, faster DMA-address lookup, measured copy/sync reduction | Not started |
 | P2 | HT/VHT negotiation | Advertise only verified QCA9377 capabilities and correct peer intersection | Not started |
@@ -81,11 +81,13 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 
 ## P1-C — Increase TX software slot window safely
 
-**Finding:** `ATH10K_DATA_TX_SLOTS` is constrained to 16/32/64. CE4 source ring has 8192 entries and HTT TX IDs have a larger namespace; the software slot pool is the immediate window constraint, not the CE ring size.
+**Finding:** `ATH10K_DATA_TX_SLOTS` was constrained to 16/32/64 by a single `static_assert`. CE4 source ring has 8192 entries and the HTT TX ID/MSDU descriptor count is configured as 1056 in the WMI TLV INIT (`cfg[28]`), so the software slot pool was the immediate window constraint, not the CE ring size. Slot bookkeeping is already capacity-agnostic: linear slot allocation, mask-based CE index advance, `dataPending >= kDataTxSlots` admission, `dataHigh` and the watchdog scan. A single HTT data completion is bounded twice by the protocol: the HTC data pipe message limit is 256 bytes (12-byte header + 2 bytes/ID → 122 IDs) and the ID count field itself is one byte.
+
+**Status (2026-12-31):** `TX_SLOTS` now defaults to 128 and the header fallback default matches it. The assertion was widened to "power of two in 16..256" and a second assertion keeps the window below the 1056-ID HTT namespace (1024 as a conservative bound), so the `txId` rotation always finds a free ID in a bounded number of steps. 16/32/64 remain regression configurations; 256 compiles and passes the window tests but is not the default and is not yet justified by measurements. The completion parser now promotes the ID count to `UInt32` before comparing it with `kDataTxSlots`, which keeps the check meaningful for windows ≥255 without changing behavior. `tests/test_tx_window.cpp` covers the full window at 128 and 256: admission/backpressure, CE4 and ID namespace wraparound, out-of-order and split completions, independent CE/HTT release conditions, late/duplicate ID rejection, the full-window watchdog and teardown that must not fake completion. The full-window flow in `test_connection.cpp` now splits completions by the 256-byte HTC message limit. DMA memory stays bounded at 128 × (2048 + 256 + 16) ≈ 290 KiB for the default window. Remaining: measure the window benefit (completion latency, frame sizes, airtime conditions) on target hardware and decide whether 256 should ever become the default.
 
 **Plan:** implement/measure 128 first and evaluate 256 separately. Update slot arrays, backing buffers, static assertions, ID allocation/collision handling, completion parsing, admission/backpressure, queue wakeups, watchdog, teardown and DMA quarantine together. Validate wraparound and delayed/out-of-order completions. Treat slot count as a window influenced by completion latency and traffic, not a direct bandwidth cap.
 
-**Tests:** `test_connection.cpp`, `test_tx_watchdog.cpp`, `test_board_flow.cpp`, `test_tx_window_128.cpp`, `test_tx_window_256.cpp`.
+**Tests:** `test_connection.cpp` (16/32/128), `test_tx_watchdog.cpp`, `test_board_flow.cpp`, `test_tx_window.cpp` (compiled for both 128 and 256).
 
 **Acceptance:** higher sustained throughput at target load, bounded memory, no ID collision, stale completion acceptance, slot leak or teardown race.
 
@@ -130,7 +132,7 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 ## Decisions still open before implementation
 
 - CE1 pool: start with 64; compare 128 after correctness and baseline measurements.
-- TX window: implement/test 128 first; evaluate 256 separately.
+- TX window: the source default is now 128; raising it to 256 requires measured completion latency, memory and throughput data first.
 - Delivery: focused patch preserving original source, or complete updated source package.
 
-**This document and its index entry are documentation-only changes. No driver behavior, Makefile flags, firmware or tests have been changed or claimed as implemented.**
+**Per-workstream status in this document covers only the committed changes and host tests it names. Real RF throughput, airtime behavior and PCIe/MMIO timing still require target-hardware measurements, and planned test names are not evidence that a test exists or passes.**

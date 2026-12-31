@@ -30,7 +30,9 @@ HT_VHT ?= 1
 MAX_WIDTH ?= 80
 MAX_NSS ?= 2
 VHT_RELAX_BASIC ?= 1
-TX_SLOTS ?= 64
+# P1-03：软件数据 TX 窗口（2 的幂，16..256）。默认 128；16/32/64 保留为回归
+# 配置，256 需在完成延迟/内存/吞吐实测后单独评估。
+TX_SLOTS ?= 128
 AMPDU_LIMIT ?= 64
 AMSDU_LIMIT ?= 3
 OPT ?= -O2

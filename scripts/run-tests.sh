@@ -294,7 +294,8 @@ ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/tx-watchdog"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/tx-mmio-fastpath"
 echo 'TX MMIO fast-path tests passed (2-index hot path, bounded snapshot, not-idle/producer, readback and deferred rollback).'
 
-# Same production connection/DMA lifecycle with the larger transmit window.
+# Same production connection/DMA lifecycle with the larger transmit window. The
+# default build above already runs 128 (P1-03); 32/16 stay as narrow-window regressions.
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -DATH10K_DATA_TX_SLOTS=32 -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_connection.cpp -o "$test_tmp_dir/connection32"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/connection32"
@@ -303,7 +304,15 @@ echo '32-slot connection/traffic and Block ACK tests passed.'
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -DATH10K_DATA_TX_SLOTS=16 -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_connection.cpp -o "$test_tmp_dir/connection16"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/connection16"
-echo '16/32/64-slot connection/traffic regressions passed (64 is default).'
+echo '16/32/128-slot connection/traffic regressions passed (128 is default).'
+
+# P1-03：软件 TX 窗口 128（默认）与 256（评估）的满窗语义。
+for slots in 128 256; do
+    "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
+        -DATH10K_DATA_TX_SLOTS="$slots" -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_tx_window.cpp -o "$test_tmp_dir/tx-window-$slots"
+    ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/tx-window-$slots"
+done
+echo 'TX window tests passed (128 default and 256 evaluation: full-window admission, CE4/ID wrap, out-of-order completion, independent CE/HTT release, late-ID rejection, watchdog and teardown).'
 
 "${CXX:-c++}" -std=c++17 -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_review_regressions.cpp -o "$test_tmp_dir/review-regressions"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/review-regressions"

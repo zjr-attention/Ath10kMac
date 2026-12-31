@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -17,7 +17,7 @@
 | P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 已实施（2026-12-31）：64 Buffer 独立池 + 批量重投递 + 生命周期/统计；CE2 审计结论为维持单 Buffer；128 对比待硬件实测 |
 | P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 已评估（2026-12-31）：WMI 事件低速率且同批解析后立即重投递，维持单 Buffer（见 P1-01 任务） |
 | P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 已实施（2026-12-31）：每包只读 CE4 producer/consumer 两个索引，完整 snapshot 降为 64 包有界周期，doorbell readback 暂保留；诊断计数已加 |
-| P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 待实施 |
+| P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 已实施 128 并设为默认（16/32/64 保留为回归配置），256 可配置但仅作评估；窗口收益待硬件实测 |
 | P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 待实施 |
 | P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 待实施 |
 | P1-07 | P1 | RX DMA 地址查找 | 每个返回 DMA 地址可能在线性数组中查找最多 1023 项 | 待实施 |
@@ -144,20 +144,22 @@
 
 ### P1-03 扩大 TX 软件 slot window
 
-**源码位置：** `src/kext/Ath10kConnection.hpp:73–77,261`；`src/network/ethernet/Ath10kNetwork.cpp:2110–2118`；CE4 ring 和 HTT TX ID 相关定义。
+**源码位置：** `src/kext/Ath10kConnection.hpp:70–84,269`（`ATH10K_DATA_TX_SLOTS` 默认值、两条 `static_assert`、`DataTxSlot dataTX[kDataTxSlots]`）；`Makefile:33–35`（`TX_SLOTS ?= 128`）；`src/network/ethernet/Ath10kNetwork.cpp` 的 `submitDataPacket()`／`serviceDataTX()`；`tests/test_tx_window.cpp`。
 
-**确认事实：** `ATH10K_DATA_TX_SLOTS` 当前限制为 16/32/64；CE4 source ring 为 8192 项，HTT TX ID namespace 大于 64。当前直接限制是软件 slot pool，而非 CE ring 项数。
+**确认事实：** 原 `ATH10K_DATA_TX_SLOTS` 只允许 16/32/64，唯一硬限制是 `static_assert`；CE4 source ring 为 8192 项，HTT TX ID/MSDU 描述符数由驱动在 WMI TLV INIT 中配置为 1056（`cfg[28]`）。其余路径（slot 线性分配、CE 掩码推进、`dataPending >= kDataTxSlots` 的 admission、`dataHigh`、watchdog 扫描、`3/4` 唤醒门限）都与容量无关，因此扩大窗口不需要改记账逻辑。单条 HTT data completion 的批量上限受两个协议事实约束：HTC 数据管道消息最大 256 字节（12 字节头 + 2 字节/ID → 122 个 ID），且 ID 计数字段本身只有 1 字节。128 窗口的 DMA 内存为 128×(2048+256+16) ≈ 290 KiB，仍是常量上界。
+
+**当前实施状态（2026-12-31）：** `TX_SLOTS` 默认值改为 128，头文件回退默认值同步为 128；`static_assert` 放宽为“16..256 的 2 的幂”，并新增“窗口必须小于 1056 个 HTT ID”的独立断言（取 1024 为保守上界），使 txId 轮转在有限步内一定能找到空闲 ID。16/32/64 继续作为回归配置，256 可编译但仅用于评估，不改变默认值。completion 解析器的 ID 计数比较提升为 `UInt32`，避免窗口 ≥255 时的恒假比较告警，语义不变。新增 `tests/test_tx_window.cpp`，在 128 与 256 两种配置下覆盖满窗 admission/backpressure、CE4 与 ID 双回绕、乱序与分批 completion、CE/HTT 两个释放条件独立推进、迟到/重复 ID 拒绝、满窗看门狗和 teardown 不伪造完成；`test_connection.cpp` 的满窗 flow 改为按 256 字节消息上限拆分 completion。**尚未完成：** 真实硬件上的窗口收益（completion latency、包长、空口条件）测量，以及据此决定 256 是否值得成为默认。
 
 **实施任务：**
-- [ ] 先完整实现 128 slots 并验证，再单独评估 256；256 不是预先认定的最优值。
-- [ ] 同步修改 `DataTxSlot`、backing buffers、static_assert、ID 分配/冲突处理。
-- [ ] 审计 completion parser、队列 admission/backpressure、队列唤醒和 watchdog。
-- [ ] 覆盖 wraparound、乱序/延迟 completion、stop/restart、DMA quarantine 和内存释放。
+- [x] 先完整实现 128 slots 并验证，再单独评估 256；256 不是预先认定的最优值。（2026-12-31：128 为默认并被全部回归覆盖；256 可通过 `TX_SLOTS=256` 编译并通过 `test_tx_window.cpp`。）
+- [x] 同步修改 `DataTxSlot`、backing buffers、static_assert、ID 分配/冲突处理。（2026-12-31：`DataTxSlot` 与 `_dataBuffers[kDataTxSlots]` 本身按容量声明，只需放宽断言；ID 轮转 `(txId+1) % 1056` 跳过已占用 ID，窗口 <1056 时必然收敛。）
+- [x] 审计 completion parser、队列 admission/backpressure、队列唤醒和 watchdog。（2026-12-31：parser 增加 `UInt32` 计数比较；admission 仍是 `dataPending >= kDataTxSlots`，唤醒门限仍是 3/4 窗口；watchdog 的 5 s 上界与 pause 语义未变。）
+- [x] 覆盖 wraparound、乱序/延迟 completion、stop/restart、DMA quarantine 和内存释放。（2026-12-31：`test_tx_window.cpp` 覆盖 CE4 环尾回绕、ID 命名空间回绕、乱序/分批 completion、teardown 保留；stop/restart 与 DMA quarantine 由 `test_connection.cpp`、`test_tx_watchdog.cpp` 既有用例覆盖。）
 - [ ] 以实际 completion latency、包长、固件队列和空口条件测量窗口收益。
 
 **验收：** 吞吐提升且内存有界；无 ID collision、stale completion 误接收、slot 泄漏或 teardown race。
 
-**回归：** `test_connection.cpp`、`test_tx_watchdog.cpp`、`test_board_flow.cpp`、`test_tx_window_128.cpp`、`test_tx_window_256.cpp`。
+**回归：** `test_connection.cpp`（16/32/128）、`test_tx_watchdog.cpp`、`test_board_flow.cpp`、`test_tx_window.cpp`（128 默认与 256 两种编译配置）。
 
 ### P1-04 Runtime 调度公平性与 Lost Wakeup
 
@@ -265,8 +267,8 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；下一步 P1-03 TX window（先 128 后评估 256）。
-3. P1-04 Runtime 公平性与 Lost Wakeup。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）。
+3. 下一步 P1-04 Runtime 公平性与 Lost Wakeup。
 4. P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
 5. P2-01 HT/VHT 能力协商。
 6. 完成跨平台构建、目标硬件回归和长时间稳定性测试后再发布。
@@ -274,9 +276,9 @@
 ## 7. 需要用户确认的实施参数
 
 - CE1 Buffer Pool：先 64，再按测量决定是否扩至 128。
-- TX Window：先 128，再按完成延迟、内存和吞吐数据决定是否扩至 256。
+- TX Window：源码默认已改为 128；256 需按完成延迟、内存和吞吐实测数据决定是否切换默认。
 - 交付方式：建议独立 Patch，保留原始源码和可回滚差异；也可同时提供完整源码包。
 
 ## 8. 本次审计边界声明
 
-本文完整整理的是本轮对话中提出并复核的 QCA9377 性能、Runtime 稳定性和安全问题（六项初始性能问题加三项新增问题，并拆分为可执行子任务）。它不表示整个 Ath10kMac 仓库不存在其他历史问题，也不替代 `Ath10kMac-REFACTOR-PLAN.md` 中既有 R 系列维护记录。源码实现尚未因本文而修改；新增测试名称是计划项，不代表测试文件已经创建或通过。
+本文完整整理的是本轮对话中提出并复核的 QCA9377 性能、Runtime 稳定性和安全问题（六项初始性能问题加三项新增问题，并拆分为可执行子任务）。它不表示整个 Ath10kMac 仓库不存在其他历史问题，也不替代 `Ath10kMac-REFACTOR-PLAN.md` 中既有 R 系列维护记录。各条目的“当前实施状态”只覆盖其中列出的已提交改动与主机测试；真实硬件吞吐、空口条件和 PCIe/MMIO 时序仍必须实测，计划中未标注已实施的测试名称不代表测试已存在或通过。

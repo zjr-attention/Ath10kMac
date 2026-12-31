@@ -20,7 +20,7 @@ for test_case in power control recovery station_maintenance channel_switch revie
         -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext "tests/test_$test_case.cpp" -o "$test_tmp_dir/$test_case"
     ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/$test_case"
 done
-for slots in 16 32 64; do
+for slots in 16 32 64 128; do
     "${CXX:-c++}" -std=c++17 -pthread -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
         -DATH10K_DATA_TX_SLOTS="$slots" -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_connection.cpp -o "$test_tmp_dir/connection$slots"
     ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/connection$slots"
@@ -47,4 +47,4 @@ echo 'Debug log switch, lifecycle gate and Error/Warn/Info/Verbose level matrix 
 python3 -m unittest discover -s tests -p 'test_kernel_stack.py' -v
 ASAN_OPTIONS=detect_leaks=0 python3 tests/test-user-access.py
 ASAN_OPTIONS=detect_leaks=0 python3 tests/test_control_port_close.py
-echo 'Final-source maintenance, CSA, control/Info, connection 16/32/64 and stack/access regressions passed.'
+echo 'Final-source maintenance, CSA, control/Info, connection 16/32/64/128 and stack/access regressions passed.'

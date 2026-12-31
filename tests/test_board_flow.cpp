@@ -563,7 +563,10 @@ public:
 #endif
 
     Ath10k::WMIEchoState _filterEcho {};
-    Buffer _httRecycled[Ath10k::kHTTRxPosted] {};
+    // ASan 不会复用不同作用域的栈槽，P1-03 扩大 TX 窗口后，多个 host 驱动
+    // double 叠加会超出主线程栈。1023 个 RX Buffer 描述符改用堆分配，与生产
+    // IOService 的分配方式一致；下标访问语义不变。
+    std::unique_ptr<Buffer[]> _httRecycled = std::make_unique<Buffer[]>(Ath10k::kHTTRxPosted);
     Buffer _httTxBuffer {}, _httRxIndex {}, _httRxRing {}, _httRxPool[Ath10k::kHTTRxChunks] {};
     const char *serviceWMIScan(UInt64 nowMs);
     Ath10k::WMIScanState _wmiScan {};
