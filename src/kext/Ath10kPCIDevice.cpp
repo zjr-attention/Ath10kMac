@@ -51,6 +51,10 @@ static constexpr UInt16 kMSIControlPerVectorMask = 0x0100;
 // wipe the only forensic trace of why the WMI runtime stopped.
 static const char *g_wmiRuntimeLastStopReason = "none";
 
+// 受控重建策略的唯一实例：固件崩溃后的重建会销毁并重新匹配设备实例，
+// 因此计数必须存放在 KEXT 作用域，否则每次重建都会把预算清零。
+Ath10k::RecoveryPolicy Ath10k::g_recoveryPolicy {};
+
 static void ath10kSetRecoveryStatus(IOService *provider, const char *phase, const char *detail)
 {
     if (!provider)
@@ -1279,6 +1283,7 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
     if (self->powerIOBlocked() || !self->pmReadyForRuntime())
         return kIOReturnNotReady;
     self->_wmiLive.active = true;
+    Ath10k::recoveryNoteRuntimeActive(Ath10k::g_recoveryPolicy, Ath10k::uptimeNS() / 1000000u);
     self->_rxSetup.allocationAttempts = 0;
     self->_rxSetup.allocationRetryMs = 0;
     self->_wmiLive.status = self->_runtimeIRQArmed ? (self->_irqMessaged ? "active-msi-worker" : "active-intx-worker") : "active-polling";
@@ -1465,8 +1470,12 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     if (!_wmiLive.prepared && !_wmiLive.active)
         return;
     g_wmiRuntimeLastStopReason = reason;
-    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: RUNTIME STOP context reason=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u tx-pending=%u tx-watchdog-timeouts=%u tx-retries=%u doorbell-deferred=%u doorbell-unconfirmed=%u first-error=%s\n",
-                      reason, static_cast<UInt32>(_connection.stage), _connection.securityPhase, static_cast<UInt32>(_connection.disconnect),
+    // 运行时停止是重建预算的观察点：只有“稳定运行过一段时间之后才停”才算
+    // 崩溃循环被打破并归还预算；反复立即停止说明上次重建没有解决问题。
+    Ath10k::recoveryNoteRuntimeStop(Ath10k::g_recoveryPolicy, Ath10k::uptimeNS() / 1000000u);
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: RUNTIME STOP context reason=%s fault=%s stage=%u security=%u disconnect=%u peers=%u cmd=0x%x wmi-owned=%u credit-pending=%u tx-owned=%u tx-pending=%u tx-watchdog-timeouts=%u tx-retries=%u doorbell-deferred=%u doorbell-unconfirmed=%u first-error=%s\n",
+                      reason, Ath10k::runtimeFaultClassName(Ath10k::classifyRuntimeFault(reason)),
+                      static_cast<UInt32>(_connection.stage), _connection.securityPhase, static_cast<UInt32>(_connection.disconnect),
                       _connection.peerCount, _connection.diagnostics.lastCommand, _connection.wmiOwned, _wmi.credits.outstanding, _connection.txOwned,
                       _connection.dataPending, _connection.dataTimeouts, _connection.txTransientRetries, _connection.dataDoorbellDeferred,
                       _connection.dataDoorbellUnconfirmed, _connection.error);
@@ -8386,6 +8395,10 @@ void Ath10kPCIDevice::publishDiagnosticProperties()
     setProperty("Ath10kOTPMilestoneSucceeded", _otpDownloadSucceeded && _otpExecuteSucceeded && _otpResultAccepted && (_bmiQuiesceSucceeded || _runtimeActive) && !_dmaQuarantine);
     setProperty("Ath10kBMIDoneSent", _boot.doneSent);
     setProperty("Ath10kDriverVersion", "1.0.16");
+    // 受控重建策略只用于诊断：预算与冷却都由 KEXT 作用域的计数器决定。
+    setProperty("Ath10kRecoveryRestarts", (UInt64)Ath10k::g_recoveryPolicy.restarts, 32);
+    setProperty("Ath10kRecoveryExhausted", Ath10k::g_recoveryPolicy.exhausted);
+    setProperty("Ath10kRuntimeStopReason", g_wmiRuntimeLastStopReason);
     setProperty("Ath10kHTCAttempted", _htcAttempted);
     setProperty("Ath10kWMIInitStatus", _wmiInit.status);
     setProperty("Ath10kWMIInitSubmitted", _wmiInit.submitted);

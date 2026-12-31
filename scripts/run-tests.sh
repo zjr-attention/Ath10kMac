@@ -76,6 +76,10 @@ echo 'Control API tests passed (production gated handler, lengths, ownership, ke
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_recovery.cpp -o "$test_tmp_dir/recovery"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/recovery"
 echo 'Recovery/Info API regression passed (actual methods, host mocks; native termination/rematching not exercised).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -Isrc/kext tests/test_recovery_policy.cpp -o "$test_tmp_dir/recovery-policy"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/recovery-policy"
+echo 'Recovery policy passed (bounded rebuild attempts, cooldown boundary, exhaustion and stability reset).'
 
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_power.cpp -o "$test_tmp_dir/power"

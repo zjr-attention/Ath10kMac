@@ -19,7 +19,16 @@ Implemented in this revision:
 - This retry is safe for this specific path because RX refill is transactional: replacement descriptors and producer index are not published until all replacement buffers are allocated/synchronized; partial host-owned allocations remain available for the next attempt; the RX batch/defrag transaction is aborted on failure.
 - DMA sync, invalid address, ring sync/index sync, duplicate ID, and ownership-integrity errors remain fatal/fail-closed. They must not be converted to packet drops without a proven ownership recovery.
 
-Remaining: preallocated DMA reserve pool, broader error taxonomy, safe drop paths for packet-local malformed frames, and controlled device/firmware reconnect policy. This P0 item is therefore only partially remediated.
+Closed on 2026-12-31:
+
+- **Preallocated DMA reserve pool — already present, now recorded here.** `Ath10kRXReserveRuntime.hpp` owns a bounded pool of `Ath10k::kRXReserveCapacity` preallocated packets with a low-water refill timer, `hits/misses/refills/failures` accounting and a WorkLoop barrier drain; `take()` still falls back to a direct allocation on a miss, so a drained reserve degrades to bounded backpressure instead of a runtime stop. Covered by `tests/test_rx_reserve.cpp` and `tests/test_rx_reserve_runtime.cpp`.
+- **Broader error taxonomy — implemented.** `Ath10kConnection.hpp` now has one explicit `RuntimeFaultEntry` table plus `classifyRuntimeFault()`, and `runtimeStateErrorRetryable()` / `associationLevelError()` are thin wrappers over it. Classes are `deferred-retry` (CE snapshot/index lag or a transaction that never handed buffers to the device), `association` (link-only failure that must keep the runtime), and `fatal` (DMA/ring/ownership uncertainty). An unregistered reason classifies as `fatal`, so a new error code can never become retryable by accident. Every runtime stop now logs `fault=<class>`, `tests/test_connection.cpp` asserts table uniqueness plus the fail-closed default, and `tests/test_p0_remediation_contract.py` pins the table as the only source of truth.
+- **Safe drop paths for packet-local malformed frames — verified, no code change needed.** Malformed WMI/HTT TLVs, malformed RX indications and per-frame security/replay failures were already converted into packet-level drops (`rxBatchDrop` → `rxDrop` with a reason, staged inside the RX batch transaction so a dropped MPDU cannot corrupt credit or ownership bookkeeping) instead of returning a runtime error. Fatal returns in the same functions are only the DMA/ownership checks (`htt-rx-buffer-id`, `htt-rx-duplicate-buffer`, `htt-paddr-*`). Evidence: `tests/test_hostile_input.cpp`, `tests/test_rx_refill.cpp` (malformed indications) and the new static contract in `tests/test_p0_remediation_contract.py`.
+- **Controlled rebuild/reconnect policy — implemented.** `Ath10kRecoveryPolicy.hpp` holds a kext-scope budget (survives the PCI rematch that recreates the device instance): at most `kRecoveryMaxRestarts` (3) consecutive rebuilds, `kRecoveryCooldownMs` (20 s) between attempts, and the budget is returned only after a runtime stayed up for `kRecoveryStableMs` (60 s). `requestDeviceRestart()` refuses inside the cooldown or after the budget is spent (fail-closed, `Ath10kRecoveryPhase=recovery-cooldown|recovery-exhausted`), and a failed IOService termination keeps its charge so retrying termination neither waits for the cooldown nor consumes a second attempt. Diagnostics: `Ath10kRecoveryRestarts`, `Ath10kRecoveryExhausted`, `Ath10kRuntimeStopReason`. Tests: `tests/test_recovery_policy.cpp` and the gated `tests/test_recovery.cpp`.
+
+Deliberate limitation: the driver does not start a rebuild on its own. Recovery stays App-triggered through the existing guarded termination/rematch path; what changed is that this path can no longer reseat the device in a loop. An autonomous post-crash rebuild would need its own owner/lifetime design and is not claimed here.
+
+P0-02 is now fully implemented against its own acceptance criteria (transient allocation pressure no longer kills the runtime, malformed single frames are isolated, ownership uncertainty stays fail-closed, and recovery is bounded and observable). P0-03 still keeps the overall P0 gate open, so **P0 is not complete**.
 
 ## P0-03 — Stack Protector
 
@@ -49,7 +58,7 @@ P0-03 is now "verified and default-on": canaries build, symbolize, and load on h
 - Full `scripts/run-tests.sh` did not complete within the execution window; it was terminated after the runtime-power regression.
 - Native macOS KEXT build/load and QCA9377 hardware tests: not run (`xcrun` unavailable on this Linux host). Superseded by the 2026-12-30 environment update below.
 
-**Release gate:** P0 is not complete until P0-02 reserve/recovery work and P0-03 native stack-protector validation are complete.
+**Release gate:** P0 is not complete until P0-03's remaining evidence (macOS 11 binary export) is resolved.
 
 ## 2026-12-30 environment update — native toolchain unblocked
 

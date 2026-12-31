@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 仅对事务性 `htt-refill-allocation` 增加有限重试，尚未完成 DMA reserve pool 和全面故障分级；P0-03 尚未启用 Stack Protector，必须在 macOS KEXT 工具链验证内核符号和加载行为。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -12,7 +12,7 @@
 | ID | 优先级 | 问题域 | 已确认的核心问题 | 计划状态 |
 |---|---|---|---|---|
 | P0-01 | P0 | 电源唤醒锁 | 锁内唤醒轮询最长 30 ms | 已实施安全回退：MMIO hook 不再唤醒/延时；Target Idle Sleep 硬禁用；异常 asleep 返回 Deferred。异步省电唤醒未实现 |
-| P0-02 | P0 | Runtime 故障恢复 | 部分运行时 HTT/RX refill 错误向上传播并结束整个 Runtime | 部分修复：事务性 `htt-refill-allocation` 可有限重试 1 秒；DMA reserve pool、更多可恢复错误分类及重连流程未完成 |
+| P0-02 | P0 | Runtime 故障恢复 | 部分运行时 HTT/RX refill 错误向上传播并结束整个 Runtime | 已实施（2026-12-31）：RX reserve pool、`RuntimeFaultEntry` 故障分级表（未登记项 fail-closed）、畸形帧包级丢弃验证、受控重建预算（3 次 / 20 s 冷却 / 60 s 稳定窗口） |
 | P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 已完成并默认启用（2026-12-31）：`STACK_PROTECTOR ?= 1`，栈保护 KEXT 经 OpenCore 加载成功、符号正常解析、无 canary 故障；最低内核 11.0 目前仅有 xnu 源码级证据 |
 | P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 待实施 |
 | P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 待评估 |
@@ -58,20 +58,25 @@
 
 **确认事实：** 初始 RX Pool 分配有有限重试；运行时 refill 分配失败（例如 `htt-refill-allocation`）以及部分 sync/index/解析错误仍可能向上传播，最终结束整个 Runtime。不能将所有 `htt-*` 错误统一视为可恢复。
 
-**当前实施状态：** 尚未修改错误传播策略。审计确认 `htt-refill-allocation` 发生在 transactional RX 阶段；失败前可能已有部分 `_httRecycled[]` buffer 分配并进入暂存状态。直接把该错误加入通用 retry 列表可能导致重试时读取错误的数据映射或破坏 completion ownership，因此暂不做“所有 htt 错误重试”这种不安全改动。
+**当前实施状态（2026-12-31）：** 已完成分级与受控重建。
+- 故障分级表：`src/kext/Ath10kConnection.hpp` 的 `RuntimeFaultEntry` 表是唯一事实来源，`runtimeStateErrorRetryable()`/`associationLevelError()` 只是它的派生查询；类别为 `deferred-retry`（CE 快照/读索引滞后，或事务尚未把缓冲区交给硬件）、`association`（只结束本次关联）和 `fatal`（DMA/环/所有权不确定）。**未登记的 reason 一律判为 `fatal`**，新增错误码不可能“默认安全”。运行时停止日志新增 `fault=<类别>`。
+- RX reserve：`src/runtime/Ath10kRXReserveRuntime.hpp` 预分配 `Ath10k::kRXReserveCapacity` 个 packet，带低水位异步补充、`hits/misses/refills/failures` 计数和 WorkLoop barrier drain；reserve 未命中时仍回退为直接分配，因此耗尽退化为有界背压而不是停运行时。
+- 畸形帧丢弃：`appendRXBatch`/`recordWMIBSS`/`parseHTTSetup` 与 RX indication 的帧级畸形（peer/长度/安全/重放）本来就走 `rxBatchDrop`→`rxDrop` 记 reason，并在 RX 批次事务内暂存，丢帧不会破坏 credit/所有权事务；同一路径里的致命返回只剩 DMA/所有权不变量（`htt-rx-buffer-id`、`htt-rx-duplicate-buffer`、`htt-paddr-*`）。
+- 受控重建：`src/kext/Ath10kRecoveryPolicy.hpp` 在 KEXT 作用域保存预算（重建会重建设备实例，计数必须跨实例存活）：最多 `kRecoveryMaxRestarts`(3) 次连续重建、两次之间 `kRecoveryCooldownMs`(20 s) 冷却，只有运行时长达到 `kRecoveryStableMs`(60 s) 才归还预算。`requestDeviceRestart()` 在冷却期或预算用尽时拒绝并置 `Ath10kRecoveryPhase=recovery-cooldown|recovery-exhausted`；IOService termination 失败的重试保留已扣预算，既不等冷却也不重复扣费。
+- 明确限制：驱动不会自行发起重建，恢复仍由 App 通过既有的受控终止/rematch 路径触发；本轮只保证这条路不会被固件崩溃循环无限复用。自主重建需要独立的 owner/生命周期设计，未在此声明完成。
 
 **实施任务：**
-- [ ] 枚举所有 `htt-*`、`runtime-*` 返回值及其调用者，建立错误分类表。
-- [ ] **Drop-and-continue：** 仅对单帧畸形输入使用；必须先证明 descriptor 状态和 DMA ownership 仍可信。
-- [ ] **Deferred retry：** 对临时资源压力、暂态 CE/MMIO 状态使用有界重试；重试期间保留原有 Buffer 所有权。
-- [ ] **Controlled rebuild：** DMA mapping 不可信、环损坏、固件崩溃、未知/重复 Buffer ID 或 ownership 不确定时进入受控重建，不得盲目继续。
-- [ ] 为 RX refill 增加预分配 reserve pool；reserve 耗尽时实施有界 backpressure/drop 并异步补充。
-- [ ] 增加错误计数、重试时长、reserve 占用、丢帧数和升级恢复原因诊断。
-- [ ] 审计 stop/reset/restart/quarantine，禁止重复释放、提前复用设备持有的 DMA Buffer。
+- [x] 枚举所有 `htt-*`、`runtime-*` 返回值及其调用者，建立错误分类表。（2026-12-31：`RuntimeFaultEntry` 表 + `classifyRuntimeFault()`，未登记项 Fatal）
+- [x] **Drop-and-continue：** 仅对单帧畸形输入使用；必须先证明 descriptor 状态和 DMA ownership 仍可信。（2026-12-31：核实帧级畸形只经 `rxBatchDrop` 记 reason，`tests/test_hostile_input.cpp`、`tests/test_rx_refill.cpp` 与新增静态契约覆盖）
+- [x] **Deferred retry：** 对临时资源压力、暂态 CE/MMIO 状态使用有界重试；重试期间保留原有 Buffer 所有权。（2026-12-31：`deferred-retry` 类别 + `kRuntimeStateRetryMs` 窗口）
+- [x] **Controlled rebuild：** DMA mapping 不可信、环损坏、固件崩溃、未知/重复 Buffer ID 或 ownership 不确定时进入受控重建，不得盲目继续。（2026-12-31：`fatal` 类别 fail-closed + `Ath10kRecoveryPolicy` 预算/冷却/稳定窗口；重建仍由 App 触发的受控终止/rematch 执行）
+- [x] 为 RX refill 增加预分配 reserve pool；reserve 耗尽时实施有界 backpressure/drop 并异步补充。（`Ath10kRXReserveRuntime.hpp`，低水位异步补充 + take() 回退分配）
+- [x] 增加错误计数、重试时长、reserve 占用、丢帧数和升级恢复原因诊断。（`stateRetries`/`stateRetryReason`、reserve hits/misses/refills/failures、`rxDropName`、`fault=<类别>`、`Ath10kRecoveryRestarts`/`Ath10kRecoveryExhausted`/`Ath10kRuntimeStopReason`）
+- [x] 审计 stop/reset/restart/quarantine，禁止重复释放、提前复用设备持有的 DMA Buffer。（既有 quarantine/DMA 门禁 + 本次重建预算：预算耗尽即拒绝 rematch）
 
 **验收：** 临时分配压力不再无必要地终止 Runtime；畸形单帧能安全隔离；ownership 不确定时 fail-closed 并受控恢复；无 double-free、过早复用或 descriptor 泄漏。
 
-**回归：** `test_rx_refill_allocation_retry.cpp`、`test_rx_refill_reserve_pool.cpp`、`test_htt_malformed_frame_recovery.cpp`、`test_runtime_fault_classification.cpp`、DMA quarantine 与 firmware crash recovery 测试。
+**回归：** `tests/test_rx_refill.cpp`、`tests/test_rx_reserve.cpp`、`tests/test_rx_reserve_runtime.cpp`、`tests/test_hostile_input.cpp`、`tests/test_connection.cpp`（分级表一致性/唯一性/fail-closed 默认）、`tests/test_recovery.cpp`、`tests/test_recovery_policy.cpp`、DMA quarantine 与 firmware crash recovery 测试。
 
 ### P0-03 验证并启用 KEXT 栈保护
 
@@ -257,7 +262,7 @@
 
 ## 6. 实施顺序建议
 
-1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 当前只对事务性 refill allocation 进行有限重试；仍需实现 RX DMA reserve pool、完整错误分级与受控重连。P0-03 尚未修复，必须在 macOS KEXT 工具链上验证 canary 符号和加载行为后启用。
+1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
 2. P1-01 CE1 pool（先 64 后比较 128）；P1-02 TX MMIO；P1-03 TX window（先 128 后评估 256）。
 3. P1-04 Runtime 公平性与 Lost Wakeup。
 4. P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。

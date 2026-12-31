@@ -510,49 +510,111 @@ inline bool dataTxErrorRetryable(const char *reason)
 {
     return sameText(reason, "data-tx-ce-state") || sameText(reason, "data-tx-ce-not-idle") || sameText(reason, "data-tx-ce-producer") || sameText(reason, "data-tx-ring-sync") || sameText(reason, "data-tx-buffer-sync") || sameText(reason, "data-tx-ring-publish") || sameText(reason, "data-tx-doorbell-retryable");
 }
-// 这些返回点只观察到 CE 快照/读索引暂时不匹配，没有把缓冲区交给硬件。
-// 逐拍重试由 serviceRuntime/wmiTimerFired 负责；异常持续超过
-// kRuntimeStateRetryMs 仍会走原有 endWMIRuntime 复位路径。
+// 运行时故障分级（P0-02）。所有可能从 serviceRuntime/serviceConnection 上报的
+// reason 都必须出现在下表且只能属于一个类别：未登记的 reason 一律按 Fatal
+// 处理（fail-closed），因此新增错误码时不能靠“默认安全”。
+// - DeferredRetry：只观察到 CE 快照/读索引滞后一拍，或事务尚未把缓冲区交给
+//   硬件；逐拍重试由 serviceRuntime/wmiTimerFired 负责，超过
+//   kRuntimeStateRetryMs 仍会走原有 endWMIRuntime 复位路径。
+// - Association：只结束本次关联，保留 WMI/HTT 运行时，由 App 重新发起连接。
+// - Fatal：DMA/环/所有权不可信或运行时无法继续推进，必须受控拆除运行时。
+enum class RuntimeFaultClass : UInt32 { Fatal,
+                                        DeferredRetry,
+                                        Association };
+inline const char *runtimeFaultClassName(RuntimeFaultClass c)
+{
+    const char *names[] = { "fatal", "deferred-retry", "association" };
+    return names[static_cast<UInt32>(c)];
+}
+struct RuntimeFaultEntry {
+    const char *reason;
+    RuntimeFaultClass faultClass;
+};
+inline const RuntimeFaultEntry *runtimeFaultTable(UInt32 &count)
+{
+    static const RuntimeFaultEntry entries[] = {
+        // 关联级：本机状态机无法构造出下一条命令（参数/阶段不自洽）。这类错误
+        // 只说明本次关联失败，不代表固件或运行时损坏；拆掉整个 WMI/HTT 运行时
+        // 意味着重载固件、重建环与中断，代价远大于让 App 重新发起一次连接。
+        // 注意：WMI 引导链（wmi-echo/vdev-create/rx-setup/radio）的构建失败不
+        // 在此列，那些说明运行时无法继续推进，必须拆除。
+        { "connection-command-build", RuntimeFaultClass::Association },
+        { "management-build", RuntimeFaultClass::Association },
+        { "ap-probe-build", RuntimeFaultClass::Association },
+        { "ap-maintenance-build", RuntimeFaultClass::Association },
+        { "security-command-build", RuntimeFaultClass::Association },
+        { "disconnect-command-build", RuntimeFaultClass::Association },
+        { "channel-switch-build", RuntimeFaultClass::Association },
+        { "stats-maintenance-build", RuntimeFaultClass::Association },
+        { "radio-maintenance-build", RuntimeFaultClass::Association },
+        { "scan-build", RuntimeFaultClass::Association },
+        { "scan-stop-build", RuntimeFaultClass::Association },
+        { "scan-channels-build", RuntimeFaultClass::Association },
+        // 有界延迟重试：这些返回点只观察到 CE 快照/读索引暂时不匹配，没有把
+        // 缓冲区交给硬件。
+        { "connection-ce-not-idle", RuntimeFaultClass::DeferredRetry },
+        { "connection-wmi-state", RuntimeFaultClass::DeferredRetry },
+        { "packet-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "cancel-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "security-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "ap-maintenance-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "stats-maintenance-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "radio-maintenance-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "channel-switch-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "disconnect-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "wmi-echo-ce3-state", RuntimeFaultClass::DeferredRetry },
+        { "wmi-echo-tx-index", RuntimeFaultClass::DeferredRetry },
+        { "vdev-create-ce3-state", RuntimeFaultClass::DeferredRetry },
+        { "vdev-create-tx-index", RuntimeFaultClass::DeferredRetry },
+        { "radio-ce3-state", RuntimeFaultClass::DeferredRetry },
+        { "radio-tx-index", RuntimeFaultClass::DeferredRetry },
+        { "scan-channels-ce3-state", RuntimeFaultClass::DeferredRetry },
+        { "scan-channels-tx-index", RuntimeFaultClass::DeferredRetry },
+        { "scan-ce3-state", RuntimeFaultClass::DeferredRetry },
+        { "scan-tx-index", RuntimeFaultClass::DeferredRetry },
+        { "scan-stop-ce3-state", RuntimeFaultClass::DeferredRetry },
+        { "scan-stop-index", RuntimeFaultClass::DeferredRetry },
+        { "rx-setup-ce-state", RuntimeFaultClass::DeferredRetry },
+        { "rx-setup-credit-outstanding", RuntimeFaultClass::DeferredRetry },
+        // Refill is transactional: descriptors/index are not published until
+        // every replacement buffer is allocated and synchronized. A partial
+        // allocation remains owned by the host and is reused on the next
+        // attempt, so transient memory pressure can be retried safely.
+        { "htt-refill-allocation", RuntimeFaultClass::DeferredRetry },
+        // 显式登记的致命项：DMA 同步、地址、环/索引同步和 buffer 所有权一旦
+        // 不确定就必须拆运行时，不能转成丢包或重试。未登记项同样是 Fatal，
+        // 这里列出的是最容易被误判为可恢复的那些。
+        { "htt-refill-address", RuntimeFaultClass::Fatal },
+        { "htt-refill-buffer-sync", RuntimeFaultClass::Fatal },
+        { "htt-refill-ring-sync", RuntimeFaultClass::Fatal },
+        { "htt-refill-index-sync", RuntimeFaultClass::Fatal },
+        { "htt-rx-buffer-id", RuntimeFaultClass::Fatal },
+        { "htt-rx-duplicate-buffer", RuntimeFaultClass::Fatal },
+        { "htt-paddr-not-pending", RuntimeFaultClass::Fatal },
+        { "htt-paddr-pending-underflow", RuntimeFaultClass::Fatal },
+        { "htt-rx-missing-last-msdu", RuntimeFaultClass::Fatal },
+        { "htt-rx-chain-too-many-buffers", RuntimeFaultClass::Fatal },
+        { "data-tx-doorbell", RuntimeFaultClass::Fatal },
+    };
+    count = sizeof(entries) / sizeof(entries[0]);
+    return entries;
+}
+inline RuntimeFaultClass classifyRuntimeFault(const char *reason)
+{
+    UInt32 count = 0;
+    const RuntimeFaultEntry *entries = runtimeFaultTable(count);
+    for (UInt32 i = 0; i < count; ++i)
+        if (sameText(reason, entries[i].reason))
+            return entries[i].faultClass;
+    return RuntimeFaultClass::Fatal;
+}
 inline bool runtimeStateErrorRetryable(const char *reason)
 {
-    return sameText(reason, "connection-ce-not-idle") ||
-           sameText(reason, "connection-wmi-state") ||
-           sameText(reason, "packet-ce-state") ||
-           sameText(reason, "cancel-ce-state") ||
-           sameText(reason, "security-ce-state") ||
-           sameText(reason, "ap-maintenance-ce-state") ||
-           sameText(reason, "stats-maintenance-ce-state") ||
-           sameText(reason, "radio-maintenance-ce-state") ||
-           sameText(reason, "channel-switch-ce-state") ||
-           sameText(reason, "disconnect-ce-state") ||
-           sameText(reason, "wmi-echo-ce3-state") ||
-           sameText(reason, "wmi-echo-tx-index") ||
-           sameText(reason, "vdev-create-ce3-state") ||
-           sameText(reason, "vdev-create-tx-index") ||
-           sameText(reason, "radio-ce3-state") ||
-           sameText(reason, "radio-tx-index") ||
-           sameText(reason, "scan-channels-ce3-state") ||
-           sameText(reason, "scan-channels-tx-index") ||
-           sameText(reason, "scan-ce3-state") ||
-           sameText(reason, "scan-tx-index") ||
-           sameText(reason, "scan-stop-ce3-state") ||
-           sameText(reason, "scan-stop-index") ||
-           sameText(reason, "rx-setup-ce-state") ||
-           sameText(reason, "rx-setup-credit-outstanding") ||
-           // Refill is transactional: descriptors/index are not published until
-           // every replacement buffer is allocated and synchronized. A partial
-           // allocation remains owned by the host and is reused on the next
-           // attempt, so transient memory pressure can be retried safely.
-           sameText(reason, "htt-refill-allocation");
+    return classifyRuntimeFault(reason) == RuntimeFaultClass::DeferredRetry;
 }
-// 关联级错误：本机状态机无法构造出下一条命令（参数/阶段不自洽）。这类错误
-// 只说明本次关联失败，不代表固件或运行时损坏；拆掉整个 WMI/HTT 运行时意味
-// 着重载固件、重建环与中断，代价远大于让 App 重新发起一次连接。
-// 注意：WMI 引导链（wmi-echo/vdev-create/rx-setup/radio）的构建失败不在此列，
-// 那些说明运行时无法继续推进，必须拆除。
 inline bool associationLevelError(const char *reason)
 {
-    return sameText(reason, "connection-command-build") || sameText(reason, "management-build") || sameText(reason, "ap-probe-build") || sameText(reason, "ap-maintenance-build") || sameText(reason, "security-command-build") || sameText(reason, "disconnect-command-build") || sameText(reason, "channel-switch-build") || sameText(reason, "stats-maintenance-build") || sameText(reason, "radio-maintenance-build") || sameText(reason, "scan-build") || sameText(reason, "scan-stop-build") || sameText(reason, "scan-channels-build");
+    return classifyRuntimeFault(reason) == RuntimeFaultClass::Association;
 }
 inline int dataTxSlotForID(const ConnectionState &s, UInt16 id)
 {

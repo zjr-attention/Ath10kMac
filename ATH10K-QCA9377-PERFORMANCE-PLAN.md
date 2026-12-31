@@ -1,14 +1,14 @@
 # Ath10k QCA9377 Performance, Reliability & Security Plan
 
 **Revision:** 2026-12-29  
-**Status:** P0 remediation in progress (2026-12-29). P0-01 safe fallback is implemented; P0-02 has bounded retry for transactional RX refill allocation only; P0-03 remains blocked pending native macOS KEXT symbol/link/load validation. This is not a claim that all P0 items are complete.
+**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. This is not a claim that all P0 items are complete.
 
 ## Goals and priorities
 
 | Priority | Workstream | Intended outcome | Status |
 |---|---|---|---|
 | P0 | Runtime wake locking | No wake polling in MMIO hook/cleanup lock; target idle sleep hard-disabled until lock-free wake exists | Safe fallback implemented; async sleep/wake not implemented |
-| P0 | Runtime fault recovery | Classify drop/retry/rebuild; protect DMA ownership; reserve RX buffers | Partial: bounded retry for transactional `htt-refill-allocation`; reserve pool and full classification pending |
+| P0 | Runtime fault recovery | Classify drop/retry/rebuild; protect DMA ownership; reserve RX buffers | Implemented (2026-12-31): reserve pool, explicit fault table with fatal default, verified packet-level drops, bounded App-triggered rebuild policy |
 | P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Enabled by default (2026-12-31, `STACK_PROTECTOR ?= 1`): load-verified on one machine (Darwin 24.6.0), symbols resolve, no canary fault; minimum-kernel export is source-level evidence only |
 | P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Not started |
 | P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Not started |
@@ -40,6 +40,8 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 **Tests:** `test_rx_refill_allocation_retry.cpp`, `test_rx_refill_reserve_pool.cpp`, `test_htt_malformed_frame_recovery.cpp`, `test_runtime_fault_classification.cpp`, DMA quarantine and firmware-crash recovery tests.
 
 **Acceptance:** transient pressure does not unnecessarily stop runtime; malformed frames are isolated only when safe; uncertain ownership fails closed into controlled recovery; no double-free, premature reuse or descriptor leak.
+
+**Implementation status (2026-12-31):** the three-way classification lives in `src/kext/Ath10kConnection.hpp` as one `RuntimeFaultEntry` table (`deferred-retry` / `association` / `fatal`, unregistered reasons default to `fatal`). RX refill uses the preallocated reserve in `src/runtime/Ath10kRXReserveRuntime.hpp`, malformed packet-local frames were verified to drop through `rxBatchDrop` instead of stopping the runtime, and `src/kext/Ath10kRecoveryPolicy.hpp` bounds the App-triggered rebuild (3 consecutive attempts, 20 s cooldown, 60 s stability window before the budget returns). The driver still does not start a rebuild on its own.
 
 ## P0-C — Stack protector and untrusted-input hardening
 

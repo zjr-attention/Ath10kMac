@@ -1537,6 +1537,26 @@ static void pipelineTests()
     assert(!Ath10k::runtimeStateErrorRetryable("wmi-echo-submit-failed"));
     assert(!Ath10k::runtimeStateErrorRetryable("runtime-mmio-failed"));
     assert(!Ath10k::runtimeStateErrorRetryable(nullptr));
+    // 故障分级表是唯一事实来源：同一条 reason 不能同时属于两个类别，未登记的
+    // reason 必须回落到 Fatal（fail-closed）。
+    UInt32 faultCount = 0;
+    const Ath10k::RuntimeFaultEntry *faults = Ath10k::runtimeFaultTable(faultCount);
+    assert(faultCount >= 40);
+    for (UInt32 i = 0; i < faultCount; ++i) {
+        assert(faults[i].reason && Ath10k::classifyRuntimeFault(faults[i].reason) == faults[i].faultClass);
+        for (UInt32 j = i + 1; j < faultCount; ++j)
+            assert(strcmp(faults[i].reason, faults[j].reason) != 0);
+        const bool deferred = faults[i].faultClass == Ath10k::RuntimeFaultClass::DeferredRetry;
+        const bool association = faults[i].faultClass == Ath10k::RuntimeFaultClass::Association;
+        assert(Ath10k::runtimeStateErrorRetryable(faults[i].reason) == deferred);
+        assert(Ath10k::associationLevelError(faults[i].reason) == association);
+    }
+    assert(Ath10k::classifyRuntimeFault("htt-refill-allocation") == Ath10k::RuntimeFaultClass::DeferredRetry);
+    assert(Ath10k::classifyRuntimeFault("htt-refill-buffer-sync") == Ath10k::RuntimeFaultClass::Fatal);
+    assert(Ath10k::classifyRuntimeFault("runtime-irq-mask") == Ath10k::RuntimeFaultClass::Fatal);
+    assert(Ath10k::classifyRuntimeFault("unregistered-reason") == Ath10k::RuntimeFaultClass::Fatal);
+    assert(Ath10k::classifyRuntimeFault(nullptr) == Ath10k::RuntimeFaultClass::Fatal);
+    assert(!strcmp(Ath10k::runtimeFaultClassName(Ath10k::RuntimeFaultClass::DeferredRetry), "deferred-retry"));
     Ath10k::WMIRuntimeState retry {};
     assert(Ath10k::deferRetryableRuntimeState(retry, "connection-wmi-state", 1000));
     assert(Ath10k::deferRetryableRuntimeState(retry, "connection-wmi-state", 1999));

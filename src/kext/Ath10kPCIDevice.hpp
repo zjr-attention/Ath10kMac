@@ -32,6 +32,7 @@
 #include "Ath10kWMI.hpp"
 #include "Ath10kRxSetup.hpp"
 #include "Ath10kRX.hpp"
+#include "Ath10kRecoveryPolicy.hpp"
 #include <IOKit/IOUserClient.h>
 #include "../shared/Ath10kControl.hpp"
 
@@ -80,6 +81,10 @@ private:
     bool _reprobeRequested = false, _systemSuspended = false;
     // Restart attempt/failure bookkeeping is serialized by the hardware gate.
     UInt32 _restartTerminationFailures = 0;
+    // True once this instance charged the shared recovery budget. A failed
+    // IOService termination keeps the runtime stopped, so retrying termination
+    // must not wait for the cooldown or consume a second attempt.
+    bool _restartPolicyCharged = false;
     bool requestDeviceRestart();
     static IOReturn controlRestartFailed(OSObject *, void *, void *, void *, void *);
     friend class Ath10kPMProviderObserver;

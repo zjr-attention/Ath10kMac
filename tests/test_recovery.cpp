@@ -2,6 +2,7 @@
 #include <cstring>
 #include "Ath10kWMI.hpp"
 #include "Ath10kPower.hpp"
+#include "Ath10kRecoveryPolicy.hpp"
 #include "../src/shared/Ath10kControl.hpp"
 using IOReturn = int;
 constexpr unsigned kIOServiceRequired = 1, kIOServiceSynchronous = 2;
@@ -10,6 +11,12 @@ struct IOUserClient { };
 class Ath10kPCIDevice;
 using OSObject = Ath10kPCIDevice;
 #define OSDynamicCast(type, p) (p)
+// 重建策略状态在生产 KEXT 中只有一处定义；host 测试自己提供一个副本。
+static UInt64 mockNowMs = 1000;
+namespace Ath10k {
+RecoveryPolicy g_recoveryPolicy;
+UInt64 uptimeNS() { return mockNowMs * 1000000u; }
+}
 struct Gate {
     bool inside = false;
     unsigned actions = 0;
@@ -41,6 +48,7 @@ public:
     Ath10k::PowerState _power {};
     bool _systemSuspended = false, _reprobeRequested = false, _dmaQuarantine = false, inactive = false, _pmStopping = false;
     UInt32 _restartTerminationFailures = 0, reportedFailures = 0;
+    bool _restartPolicyCharged = false;
     bool reportedFailure = false;
     const char *reportedRuntime = "active", *reportedError = "none";
     MockProvider provider;
@@ -162,27 +170,39 @@ int main()
     AthControl::Response response {};
     IOUserClient client;
     auto restart = [&](Ath10kPCIDevice &d) { return d.controlRequest(&client, &request, &response); };
+    // 重建预算跨实例共享（真实重建会重新匹配设备），每个场景单独复位。
+    auto resetPolicy = []() {
+        Ath10k::g_recoveryPolicy = Ath10k::RecoveryPolicy {};
+        mockNowMs = 1000;
+    };
+    resetPolicy();
     Ath10kPCIDevice preparing;
     preparing._wmiLive.active = false;
     preparing._wmiLive.prepared = true;
     assert(restart(preparing) == kIOReturnNotReady && !preparing.resets && !preparing.terminations);
+    resetPolicy();
     Ath10kPCIDevice asleep;
     asleep._systemSuspended = true;
     assert(restart(asleep) == kIOReturnNotReady && !asleep.resets && !asleep.terminations);
+    resetPolicy();
     Ath10kPCIDevice waiting;
     waiting.powerBlock = 1;
     assert(restart(waiting) == kIOReturnNotReady && !waiting.resets && !waiting.terminations);
+    resetPolicy();
     Ath10kPCIDevice woke;
     woke.powerBlock = 2;
     woke._power.needsRestart = true;
     assert(restart(woke) == 0 && woke.terminations == 1);
+    resetPolicy();
     Ath10kPCIDevice stuck;
     stuck.resetQuarantines = true;
     assert(restart(stuck) == kIOReturnNotReady && stuck.resets == 1 && !stuck.terminations);
+    resetPolicy();
     Ath10kPCIDevice good;
     assert(restart(good) == 0 && good.resets == 1 && good.terminations == 1 && good.options == kIOServiceRequired && good._reprobeRequested && good.refs == 1);
     assert(!(good.options & kIOServiceSynchronous));
     assert(restart(good) == kIOReturnNotReady && good.terminations == 1 && good.refs == 1);
+    resetPolicy();
     Ath10kPCIDevice rejected;
     rejected.terminateOK = false;
     rejected.duplicateDuringTerminate = true;
@@ -205,12 +225,15 @@ int main()
     assert(restart(rejected) == kIOReturnNotReady && rejected._restartTerminationFailures == 2 && rejected.resets == 1 && rejected.terminations == 2);
     rejected.terminateOK = true;
     assert(restart(rejected) == 0 && rejected._reprobeRequested && rejected.resets == 1 && rejected.terminations == 3 && !rejected.reportedFailure && rejected.reportedFailures == 2);
+    resetPolicy();
     Ath10kPCIDevice alreadyQuarantined;
     alreadyQuarantined._dmaQuarantine = true;
     assert(restart(alreadyQuarantined) == kIOReturnNotReady && !alreadyQuarantined.resets && !alreadyQuarantined.terminations);
+    resetPolicy();
     Ath10kPCIDevice resetSleep;
     resetSleep.sleepDuringReset = true;
     assert(restart(resetSleep) == kIOReturnNotReady && resetSleep.resets == 1 && !resetSleep.terminations && !resetSleep._reprobeRequested);
+    resetPolicy();
     Ath10kPCIDevice wakeRejected;
     wakeRejected._wmiLive.active = false;
     wakeRejected.powerBlock = 2;
@@ -220,28 +243,52 @@ int main()
     assert(restart(wakeRejected) == kIOReturnNotReady && wakeRejected.reportedFailure && !wakeRejected._reprobeRequested && wakeRejected._power.needsRestart && wakeRejected._power.dmaIsolated && wakeRejected.powerBlock == 2 && !wakeRejected.resets);
     wakeRejected.terminateOK = true;
     assert(restart(wakeRejected) == 0 && wakeRejected._reprobeRequested && wakeRejected.terminations == 2);
+    resetPolicy();
     Ath10kPCIDevice sleepRejected;
     sleepRejected.terminateOK = false;
     sleepRejected.sleepDuringTerminate = true;
     assert(restart(sleepRejected) == kIOReturnNotReady && sleepRejected.reportedFailure && !sleepRejected._reprobeRequested && sleepRejected._systemSuspended && sleepRejected._power.dmaIsolated);
     assert(!strcmp(sleepRejected.provider.phase, "suspended-quiesced") && !strcmp(sleepRejected._wmiLive.status, "suspended-quiesced"));
     assert(restart(sleepRejected) == kIOReturnNotReady && sleepRejected.terminations == 1);
+    resetPolicy();
     Ath10kPCIDevice quarantineRejected;
     quarantineRejected.terminateOK = false;
     quarantineRejected.quarantineDuringTerminate = true;
     assert(restart(quarantineRejected) == kIOReturnNotReady && quarantineRejected.reportedFailure && quarantineRejected._dmaQuarantine && !quarantineRejected._reprobeRequested);
     assert(!strcmp(quarantineRejected.provider.phase, "pm-quarantined") && restart(quarantineRejected) == kIOReturnNotReady && quarantineRejected.terminations == 1);
+    resetPolicy();
     Ath10kPCIDevice stopped;
     stopped.terminateOK = false;
     stopped.stopDuringTerminate = true;
     assert(restart(stopped) == kIOReturnNotReady && stopped.gate.actions == 2 && stopped._reprobeRequested && stopped.refs == 1 && !stopped.reportedFailure);
     assert(stopped.provider.writes == 2 && !strcmp(stopped.provider.phase, "stop-started") && restart(stopped) == kIOReturnNotReady);
+    resetPolicy();
     Ath10kPCIDevice stopping;
     stopping._pmStopping = true;
     assert(restart(stopping) == kIOReturnNotReady && !stopping.resets && !stopping.terminations);
+    resetPolicy();
     Ath10kPCIDevice noRuntimeGate;
     noRuntimeGate._wmiWorkLoop = nullptr;
     assert(restart(noRuntimeGate) == kIOReturnNotReady && !noRuntimeGate.resets && !noRuntimeGate.terminations);
+    // P0-02 受控重建：预算有上限、两次重建之间有冷却窗口，用尽后 fail-closed。
+    resetPolicy();
+    Ath10kPCIDevice firstRebuild;
+    assert(restart(firstRebuild) == 0 && Ath10k::g_recoveryPolicy.restarts == 1 && firstRebuild.terminations == 1);
+    Ath10kPCIDevice cooldown;
+    assert(restart(cooldown) == kIOReturnNotReady && !cooldown.resets && !cooldown.terminations);
+    assert(!strcmp(cooldown.provider.phase, "recovery-cooldown"));
+    mockNowMs += Ath10k::kRecoveryCooldownMs;
+    Ath10kPCIDevice secondRebuild;
+    assert(restart(secondRebuild) == 0 && Ath10k::g_recoveryPolicy.restarts == 2 && !Ath10k::g_recoveryPolicy.exhausted);
+    mockNowMs += Ath10k::kRecoveryCooldownMs;
+    Ath10kPCIDevice lastRebuild;
+    assert(restart(lastRebuild) == 0 && Ath10k::g_recoveryPolicy.restarts == Ath10k::kRecoveryMaxRestarts);
+    assert(Ath10k::g_recoveryPolicy.exhausted && lastRebuild.terminations == 1);
+    mockNowMs += Ath10k::kRecoveryCooldownMs;
+    Ath10kPCIDevice exhausted;
+    assert(restart(exhausted) == kIOReturnNotReady && !exhausted.resets && !exhausted.terminations);
+    assert(!strcmp(exhausted.provider.phase, "recovery-exhausted"));
+    resetPolicy();
     auto &s = good._connection;
     s.ssidLength = 3;
     memcpy(s.ssid, "abc", 3);

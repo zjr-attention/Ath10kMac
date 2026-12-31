@@ -134,6 +134,25 @@ bool Ath10kPCIDevice::requestDeviceRestart()
     // initialization. Do not terminate it from a wake/status poll.
     if (_wmiLive.prepared && !_wmiLive.active)
         return false;
+    // P0-02 受控重建：重建会复位目标、重载固件并重建 CE/HTT 环，所以必须有
+    // 次数上限和冷却窗口，固件反复崩溃时不能无限重建。预算在本实例受理时扣除；
+    // 若 IOService termination 失败，运行时已经停止且没有发生 rematch，重试
+    // termination 不应再等冷却或重复扣预算。
+    const UInt64 nowMs = Ath10k::uptimeNS() / 1000000u;
+    if (!_restartPolicyCharged) {
+        UInt64 waitMs = 0;
+        if (!Ath10k::recoveryRestartAllowed(Ath10k::g_recoveryPolicy, nowMs, waitMs)) {
+            const char *refusal = Ath10k::recoveryRefusal(Ath10k::g_recoveryPolicy);
+            ATH10K_LOG_WARN_RL("pm", 64, "restart-refused reason=%s restarts=%u wait-ms=%llu",
+                               refusal, Ath10k::g_recoveryPolicy.restarts, static_cast<unsigned long long>(waitMs));
+            ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryPhase", refusal);
+            ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryDetail",
+                                Ath10k::g_recoveryPolicy.exhausted
+                                    ? "Consecutive rebuild budget exhausted; reboot required"
+                                    : "Rebuild requested inside the recovery cooldown window");
+            return false;
+        }
+    }
     if (_wmiLive.active)
         endWMIRuntime("app-restart-requested");
     // A priority sleep notification can block I/O before taking this gate.
@@ -141,6 +160,10 @@ bool Ath10kPCIDevice::requestDeviceRestart()
     if (_dmaQuarantine || (powerIOBlocked() && !powerRestartAllowed()))
         return false;
     _reprobeRequested = true;
+    if (!_restartPolicyCharged) {
+        Ath10k::recoveryNoteRestartAccepted(Ath10k::g_recoveryPolicy, nowMs);
+        _restartPolicyCharged = true;
+    }
     ATH10K_DIAG_PROP("Ath10kRestartTerminationFailed", false);
     ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryPhase", "restart-requested");
     ATH10K_DIAG_PROP_AT(*_pci, "Ath10kRecoveryDetail", "App requested guarded driver termination and PCI rematch");
