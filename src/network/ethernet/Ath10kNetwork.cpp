@@ -594,6 +594,17 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kPerfRxRefillBuffers", _perf.rxRefillBuffers, 32);
     setProperty("Ath10kPerfRxRefillSyncFrames", _perf.rxRefillSyncFrames, 32);
     setProperty("Ath10kPerfRxRefillClearBytes", _perf.rxRefillClearBytes, 64);
+    // P1-07：copy/sync 成本按阶段拆分（assembly / frame / mbuf / payload sync）。
+    setProperty("Ath10kPerfRxAssemblyCopyCalls", _perf.rxAssemblyCopyCalls, 32);
+    setProperty("Ath10kPerfRxAssemblyCopyBytes", _perf.rxAssemblyCopyBytes, 64);
+    setProperty("Ath10kPerfRxFrameCopies", _perf.rxFrameCopies, 32);
+    setProperty("Ath10kPerfRxFrameCopyBytes", _perf.rxFrameCopyBytes, 64);
+    setProperty("Ath10kPerfRxMbufCopies", _perf.rxMbufCopies, 32);
+    setProperty("Ath10kPerfRxMbufCopyBytes", _perf.rxMbufCopyBytes, 64);
+    setProperty("Ath10kPerfRxPayloadSyncs", _perf.rxPayloadSyncs, 32);
+    setProperty("Ath10kPerfRxPayloadSyncBytes", _perf.rxPayloadSyncBytes, 64);
+    setProperty("Ath10kPerfRxRingSyncs", _perf.rxRingSyncs, 32);
+    setProperty("Ath10kPerfRxIndexSyncs", _perf.rxIndexSyncs, 32);
 #endif
     UInt32 count = 0, hits = 0, misses = 0, refills = 0, failures = 0;
     _rxReserveRuntime.snapshot(count, hits, misses, refills, failures);
@@ -744,6 +755,9 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         availableBytes = normalized;
         indicatedLength = 0;
     }
+#if ATH10K_PERF_COUNTERS
+    const UInt32 stagedFrames = _rxBatch.count, stagedBytes = _rxBatch.used;
+#endif
     if (!Ath10k::appendRXBatch(_connection, _rxBatch, data, availableBytes, status, peer, indicatedLength, discardFlagSource)) {
         // 这 6 个属性由对端完全控制的内容触发。每个失败帧都写注册表会被
         // 空口速率放大（每拍最多 64 帧 × 6 次 setProperty），因此只保留
@@ -757,6 +771,12 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         _rxServiceScratch.lastPeer = peer;
         _rxServiceScratch.lastStatus = status;
     }
+#if ATH10K_PERF_COUNTERS
+    // appendRXBatch 逐帧复制到 RXBatch.data：用批次增量度量真实复制字节。
+    // 校验失败时已发生的复制同样计入（字节确实被复制过）。
+    _perf.rxFrameCopies += _rxBatch.count - stagedFrames;
+    _perf.rxFrameCopyBytes += _rxBatch.used - stagedBytes;
+#endif
 }
 void Ath10kPCIDevice::releaseRXFrames(const Ath10k::RXFrames &f)
 {
@@ -837,6 +857,11 @@ void Ath10kPCIDevice::releaseRXFrames(const Ath10k::RXFrames &f)
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::Allocation);
                 continue;
             }
+#if ATH10K_PERF_COUNTERS
+            // 交付拷贝：mbuf 必须拥有自己的存储，这一份复制无法省略。
+            ++_perf.rxMbufCopies;
+            _perf.rxMbufCopyBytes += length;
+#endif
 #if ATH10K_PERF_COUNTERS
             const UInt64 started = Ath10k::uptimeNS();
 #endif

@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布；P1-05 RX reorder 内存已实施（2026-12-31）：固定尺寸 RXBatch 整块复制改为紧凑变长条目（按实际 payload 计费），保留全局 1 MiB 上限并新增每 BA 会话 256 KiB 公平配额，交付统一走 RXFrames 视图，序号/重复/超时/DELBA 语义不变，硬件峰值与耗时待实测；P1-06 RX DMA 地址反查已实施（2026-12-31）：确认算术映射不可行（Buffer 完成后迁移到独立映射），改为 4096 槽反向索引 + 32 次探测上限 + `addresses[id]` 精确确认（越界时回退线性扫描避免误拒），重复地址改位图，索引维护点两处并由静态契约守护，硬件耗时待实测。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布；P1-05 RX reorder 内存已实施（2026-12-31）：固定尺寸 RXBatch 整块复制改为紧凑变长条目（按实际 payload 计费），保留全局 1 MiB 上限并新增每 BA 会话 256 KiB 公平配额，交付统一走 RXFrames 视图，序号/重复/超时/DELBA 语义不变，硬件峰值与耗时待实测；P1-06 RX DMA 地址反查已实施（2026-12-31）：确认算术映射不可行（Buffer 完成后迁移到独立映射），改为 4096 槽反向索引 + 32 次探测上限 + `addresses[id]` 精确确认（越界时回退线性扫描避免误拒），重复地址改位图，索引维护点两处并由静态契约守护，硬件耗时待实测；P1-07 RX copy/sync 成本已测量并优化（2026-12-31）：分阶段 copy/sync 计数（诊断构建）替代“三次复制”的说法，核实普通帧 2 次复制、链式 3 次、乱序再 +1，链式拼装按实际长度裁剪并消除首段重复 sync，硬件耗时占比待实测。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -21,7 +21,7 @@
 | P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 已实施（2026-12-31）：时间预算（默认 3 ms）+ 加权时间片（WMI 25%/RX 75%/TX 100%）+ 每类条目配额；unmask 后重查 cause 消除 Lost Wakeup；耗时/处理量/让出/饥饿统计已加，混合负载 p99 待硬件实测 |
 | P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 已实施（2026-12-31，见 §3 P1-05）：紧凑变长条目按实际 payload 计费、全局 1 MiB 上限保留、新增每 BA 会话 256 KiB 公平配额、交付统一走 RXFrames 视图；序号/重复/超时/DELBA 语义不变，硬件内存峰值与复制耗时待实测 |
 | P1-07 | P1 | RX DMA 地址查找 | 每个返回 DMA 地址可能在线性数组中查找最多 1023 项 | 已实施（2026-12-31，见 §3 P1-06）：算术映射不可行（Buffer 完成后迁移到独立映射），改为 4096 槽反向索引 + 32 次探测上限 + `addresses[id]` 精确确认 + 越界回退；重复地址改为位图，8 KiB 常量内存，硬件耗时待实测 |
-| P1-08 | P1 | RX copy/sync 成本 | 需要实测逐帧 copy、DMA sync 和分配成本，不能沿用未经证实的“三次复制”说法 | 待测量 |
+| P1-08 | P1 | RX copy/sync 成本 | 需要实测逐帧 copy、DMA sync 和分配成本，不能沿用未经证实的“三次复制”说法 | 已测量 + 两处优化（2026-12-31，见 §3 P1-07）：分阶段 copy/sync 计数已加；核实普通帧 2 次复制、链式 3 次、乱序 +1；链式拼装按实际长度裁剪（1500 字节 2 段 4096→2048）并去掉首段重复 sync；硬件耗时占比待实测 |
 | P2-01 | P2 | HT/VHT 能力协商 | 本机能力较保守，需按芯片/固件能力及 peer 交集正确协商 | 待实施 |
 
 ## 2. P0：稳定性与安全
@@ -248,15 +248,24 @@
 - 本轮未找到 RX 路径中的 volatile byte wipe 证据。
 - descriptor/refill/index 是否逐 MPDU 同步，仍需进一步逐调用路径核实。
 
+**当前实施状态（2026-12-31）：** 先测量后优化，已完成计数与两处经源码确认的冗余消除。
+- 计数（仅诊断构建）：`rxAssemblyCopyCalls/Bytes`（链式拼装复制）、`rxFrameCopies/Bytes`（`appendRXBatch` 逐帧复制，用批次 `count/used` 增量度量）、`rxMbufCopies/Bytes`（交付到 mbuf 的 `mbuf_copyback`）、`rxPayloadSyncs/Bytes`（取得 CPU 视图的 DMA sync，按 2 KiB Buffer 或 64 KiB chunk 如实计费）、`rxRingSyncs`/`rxIndexSyncs`，连同既有 `rxRefillBuffers/SyncFrames/ClearBytes` 一起发布为 `Ath10kPerfRx*` 属性。
+- **已核实的每帧复制清单**（不再沿用“三次复制”的说法）：普通非链式帧 = 2 次（`appendRXBatch` 暂存 + `mbuf_copyback` 交付）；链式 MPDU = 3 次（增加拼装复制）；乱序保存再加 1 次紧凑条目复制（P1-05，仅乱序帧）。
+- **已核实的 sync 边界**：每个 Buffer 首次被读取时同步一次（仍迁移到独立映射前是整 64 KiB chunk，迁移后是 2 KiB）；refill 每个 Buffer 先 `bzero(2048)` 再 `syncForDevice()`；每个完成批次同步一次 RX ring 与 write index，并在 ring 更新后执行 `OSSynchronizeIO()`。descriptor 与 payload 在同一个 2 KiB Buffer 内，不需要逐 MPDU 额外同步；没有发现 volatile byte wipe。
+- **优化 1（确认冗余）**：链式拼装原先对每段整块复制 2 KiB，即使最后一段只用到几百字节。新增 `Ath10k::rxAssemblyPartBytes()`：第一段始终整段复制（解码器要读 300 字节描述符与 802.11 头），其余段按 `300 + indicated` 裁剪，用不到的段直接返回 0（连 DMA sync 都省掉），`status == 1` 的 raw/defrag 路径与长度未知时保持整段复制。实测（`tests/test_rx_copy_sync_bytes.cpp`）：1500 字节载荷的 2 段 MPDU 从 4096 字节降到 2048 字节（-50%），2300 字节载荷从 4096 降到 2600。
+- **优化 2（确认冗余）**：链式 MPDU 的第一段在探测循环里已经 `syncFromDevice()`，拼装循环又经 `bufferData()` 同步了一次（同一 2 KiB Buffer 两次失效）。现在复用 `firstPart`，每个 Buffer 每批次只同步一次。
+- 未做（无源码证据支持）：把 `bzero(2048)` 或 mbuf 交付复制去掉；改动 chunk 级同步粒度（迁移后已不再发生，重建为 32 个独立 DMA command 反而增加分配与映射成本）。
+- **尚未完成：** 硬件侧的实际耗时占比（主机侧只固定了每帧复制字节数与 sync 次数）。
+
 **实施任务：**
-- [ ] 加入计数/采样，测量每帧 copy 次数与字节数、DMA sync 次数与范围、分配次数和耗时。
-- [ ] 追踪 descriptor、payload、refill 和 delivery 的 DMA ownership/sync 边界。
-- [ ] 只针对测量确认的冗余复制/同步做优化，维持 cache coherency 与 ownership 语义。
-- [ ] 避免在没有源码证据时将“三次复制”或 volatile wipe 作为修复目标。
+- [x] 加入计数/采样，测量每帧 copy 次数与字节数、DMA sync 次数与范围、分配次数和耗时。（字节级计数 + 既有 `rxRefillBuffers`/`rxReserve*`/`Duration rx`；分配次数在 P1-01/P0-02 已有计数。）
+- [x] 追踪 descriptor、payload、refill 和 delivery 的 DMA ownership/sync 边界。（结论见上；descriptor 与 payload 同 Buffer，ring/index 每批次一次，refill 每 Buffer 一次。）
+- [x] 只针对测量确认的冗余复制/同步做优化，维持 cache coherency 与 ownership 语义。（拼装尾部裁剪 + 首段重复同步；sync 顺序与 `OSSynchronizeIO()` 位置未改。）
+- [x] 避免在没有源码证据时将“三次复制”或 volatile wipe 作为修复目标。（已用分阶段计数替换该说法；未找到 volatile wipe。）
 
-**验收：** 有优化前后数据；无 DMA coherency、数据完整性或交付语义回归。
+**验收：** 有优化前后数据；无 DMA coherency、数据完整性或交付语义回归。主机侧已固定“前后字节数 + sync 次数”并有回归；硬件耗时占比待实测。
 
-**回归：** `test_rx_pipeline.cpp`、`test_rx_refill.cpp`、`test_rx_reorder_delivery_contract.py`，并新增 copy/sync instrumentation regression。
+**回归：** `test_rx_copy_sync_bytes.cpp`（每段复制字节数、raw/未知长度不裁剪、越界截断、节省量固定）、`test_rx_copy_sync_accounting.py`（分阶段计数只在诊断构建、计数点必须紧跟真实复制点、首段不重复同步）、`test_connection.cpp`（真实 RX 服务全链路）、`test_network_rx.cpp`、`test_rx_refill.cpp`、`test_rx_pipeline.cpp`。
 
 ## 4. P2：PHY 能力与协商正确性
 
@@ -291,8 +300,8 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）；P1-05 RX reorder 内存已实施（紧凑变长条目、全局 1 MiB + 每会话 256 KiB 配额、RXFrames 统一交付）；P1-06 RX DMA 地址反查已实施（4096 槽反向索引、50% 负载上限、32 次探测上限、精确确认 + 越界回退、重复地址位图）。
-3. 下一步 P1-07 copy/sync 测量和优化。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）；P1-05 RX reorder 内存已实施（紧凑变长条目、全局 1 MiB + 每会话 256 KiB 配额、RXFrames 统一交付）；P1-06 RX DMA 地址反查已实施（4096 槽反向索引、50% 负载上限、32 次探测上限、精确确认 + 越界回退、重复地址位图）；P1-07 RX copy/sync 已测量并优化（分阶段计数、链式拼装按实际长度裁剪、首段重复 sync 消除）。
+3. 下一步 P2-01 HT/VHT 能力协商核验（P1 中仅剩硬件实测项）。
 4. P2-01 HT/VHT 能力协商。
 5. 完成跨平台构建、目标硬件回归和长时间稳定性测试后再发布。
 
@@ -303,6 +312,7 @@
 - Runtime 服务预算：`ATH10K_RUNTIME_SERVICE_BUDGET_US` 默认 3000（3 ms），可在 500..20000 内整体调整；时间片权重固定 1:2:1（WMI:RX:TX），调整预算不会改变各类的相对份额。
 - RX reorder 预算：全局 `kReorderBudgetBytes = 1 MiB` 与每会话 `kReorderSessionBudgetBytes = kReorderBudgetBytes/4 = 256 KiB` 都是编译期常量，按条目实际 `allocBytes` 计费；如需放宽/收紧必须同时修改两个常量并保持 `static_assert`（会话配额 ≤ 全局预算、且能容纳多个满尺寸批次）。
 - RX 地址反向索引：`kRxAddressSlots = 4096`（8 KiB 常量内存）与 `kRxAddressProbeLimit = 32` 是编译期常量，负载上限 `kRxAddressLoadLimit = 2048`；调小槽位会让 1023 个 Buffer 超过 50% 负载并频繁整体重建，调大探测上限只会增加最坏比较次数，两者都必须保持 `static_assert` 成立。
+- RX 拼装复制裁剪：`Ath10k::rxAssemblyPartBytes()` 只在“非首段 + status != 1 + 指示长度非 0”时裁剪；首段整段复制是硬要求（300 字节描述符 + 802.11 头），放宽这条会让短帧的解码读取越界复制区。
 - 交付方式：建议独立 Patch，保留原始源码和可回滚差异；也可同时提供完整源码包。
 
 ## 8. 本次审计边界声明

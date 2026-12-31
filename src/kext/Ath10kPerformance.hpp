@@ -41,6 +41,14 @@ struct PerformanceState {
     UInt32 dataTxDoorbellWrites = 0, dataTxDoorbellReads = 0;
     UInt32 rxRefillBuffers = 0, rxRefillSyncFrames = 0;
     UInt64 rxRefillClearBytes = 0;
+    // P1-07：RX copy/sync 成本明细。copy 按阶段拆分——assembly（多 buffer
+    // 链接拼装）、frame（appendRXBatch 逐帧复制）与 mbuf（交付拷贝），乱序
+    // 保存的复制在 RXReorder::copiedBytes。sync 拆分 payload（2 KiB Buffer）、
+    // RX ring 与 write index。全部为诊断计数，不参与状态决策。
+    UInt32 rxAssemblyCopyCalls = 0, rxFrameCopies = 0, rxMbufCopies = 0;
+    UInt32 rxPayloadSyncs = 0, rxRingSyncs = 0, rxIndexSyncs = 0;
+    UInt64 rxAssemblyCopyBytes = 0, rxFrameCopyBytes = 0, rxMbufCopyBytes = 0;
+    UInt64 rxPayloadSyncBytes = 0;
 #endif
     Duration worker {}, rx {}, delivery {};
     RXRateState rate {};

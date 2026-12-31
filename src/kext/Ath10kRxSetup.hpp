@@ -41,6 +41,32 @@ static_assert((kRxAddressSlots & (kRxAddressSlots - 1)) == 0, "address index siz
 static_assert(kRxAddressProbeLimit < kRxAddressSlots, "probe limit must stay inside the table");
 inline UInt32 httRxChunkOf(UInt32 id) { return id / kHTTRxBuffersPerChunk; }
 inline UInt32 httRxChunkOffset(UInt32 id) { return id % kHTTRxBuffersPerChunk; }
+// 链式 MPDU 的第 part 段需要从 DMA Buffer 复制到拼装区的字节数。
+// 只在“已知 MPDU 长度且不是 raw/defrag（status != 1）路径”时裁剪：
+//   - 第一段始终整段复制，因为解码器会读取 300 字节描述符与 802.11 头
+//     （含 QoS/HT 控制字段），即使指示长度很短；
+//   - 其余段按 300 + indicated 的实际用量裁剪，用不到的段返回 0（连 DMA
+//     sync 都不需要），避免为几百字节的有效载荷复制和同步整个 2 KiB；
+//   - indicated == 0 或 status == 1 时无法安全裁剪，保持整段复制。
+inline UInt32 rxAssemblyPartBytes(UInt32 part, UInt32 status, UInt32 indicated, UInt32 available)
+{
+    const UInt32 partStart = part * kHTTRxBufferBytes;
+    if (partStart >= available)
+        return 0;
+    UInt32 copyBytes = kHTTRxBufferBytes;
+    if (copyBytes > available - partStart)
+        copyBytes = available - partStart;
+    if (!part || status == 1 || !indicated)
+        return copyBytes;
+    UInt32 needed = indicated + 300u;
+    if (needed > available)
+        needed = available;
+    if (partStart >= needed)
+        return 0;
+    if (needed - partStart < copyBytes)
+        copyBytes = needed - partStart;
+    return copyBytes;
+}
 struct RxSetupState {
     UInt32 stage = 0, txSlot = 0, txNext = 0, wmiNext = 0, httNext = 0;
     // TX source-read index is sampled asynchronously after a CE doorbell.

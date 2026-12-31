@@ -162,6 +162,10 @@ echo 'RX reorder memory budget passed (global 1 MiB bound, per-BA-session fairne
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/rx-address-lookup"
 echo 'RX DMA address lookup passed (reverse index after per-buffer migration, bounded probes, stale/unknown/unaligned rejection, rebuild and parser integration).'
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_rx_copy_sync_bytes.cpp -o "$test_tmp_dir/rx-copy-sync-bytes"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/rx-copy-sync-bytes"
+echo 'RX assembly copy accounting passed (per-part byte counts, raw/unknown-length paths untrimmed, advertised-span clamp, saved bytes pinned).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_rx_security_diagnostics.cpp -o "$test_tmp_dir/rx-security"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/rx-security"
 echo 'RX security diagnostics passed (all 65536 first-header FC values preserve acceptance; FIRST-only metadata, categorized rejection, no PN commit and no IV export).'

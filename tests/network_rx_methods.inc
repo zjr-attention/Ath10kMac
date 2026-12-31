@@ -33,6 +33,9 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         availableBytes = normalized;
         indicatedLength = 0;
     }
+#if ATH10K_PERF_COUNTERS
+    const UInt32 stagedFrames = _rxBatch.count, stagedBytes = _rxBatch.used;
+#endif
     if (!Ath10k::appendRXBatch(_connection, _rxBatch, data, availableBytes, status, peer, indicatedLength, discardFlagSource)) {
         // 这 6 个属性由对端完全控制的内容触发。每个失败帧都写注册表会被
         // 空口速率放大（每拍最多 64 帧 × 6 次 setProperty），因此只保留
@@ -46,6 +49,12 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         _rxServiceScratch.lastPeer = peer;
         _rxServiceScratch.lastStatus = status;
     }
+#if ATH10K_PERF_COUNTERS
+    // appendRXBatch 逐帧复制到 RXBatch.data：用批次增量度量真实复制字节。
+    // 校验失败时已发生的复制同样计入（字节确实被复制过）。
+    _perf.rxFrameCopies += _rxBatch.count - stagedFrames;
+    _perf.rxFrameCopyBytes += _rxBatch.used - stagedBytes;
+#endif
 }
 void Ath10kPCIDevice::releaseRXFrames(const Ath10k::RXFrames &f)
 {
@@ -126,6 +135,11 @@ void Ath10kPCIDevice::releaseRXFrames(const Ath10k::RXFrames &f)
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::Allocation);
                 continue;
             }
+#if ATH10K_PERF_COUNTERS
+            // 交付拷贝：mbuf 必须拥有自己的存储，这一份复制无法省略。
+            ++_perf.rxMbufCopies;
+            _perf.rxMbufCopyBytes += length;
+#endif
             const UInt64 started = Ath10k::uptimeNS();
             _networkInterface->inputPacket(packet, length, _ethernetAdapter.rxBatchEnabled() ? IONetworkInterface::kInputOptionQueuePacket : 0);
             _perf.delivery.add(Ath10k::uptimeNS() - started);

@@ -1342,19 +1342,32 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
         UInt32 base = 0;
         for (UInt32 prior = 0; prior < n; ++prior)
             base += 1u + chainCounts[prior];
-        const UInt8 *assembled = _rxServiceData[base];
+        const UInt32 available = fragments * Ath10k::kHTTRxBufferBytes;
+        const UInt8 *firstPart = _rxServiceData[base];
+        const UInt8 *assembled = firstPart;
         if (fragments == 1)
             ++_rxServiceScratch.rxDirect;
         else {
             ++_rxServiceScratch.rxAssembly;
             assembled = _rxAssembly;
+            // 每段复制多少字节由 Ath10k::rxAssemblyPartBytes() 决定：第一段整段
+            // 复制（描述符/802.11 头），已知长度的后续段按实际用量裁剪。
             for (UInt32 part = 0; part < fragments; ++part) {
-                const UInt8 *data = bufferData(ids[base + part]);
-                if (!data) {
-                    abortRXStage();
-                    return "htt-rx-buffer-sync";
+                const UInt32 copyBytes = Ath10k::rxAssemblyPartBytes(part, statuses[n], lengths[n], available);
+                if (copyBytes) {
+                    // 第一段的 CPU 视图在探测循环里已经同步过，直接复用；
+                    // 否则会对同一 2 KiB Buffer 重复 syncFromDevice。
+                    const UInt8 *data = part ? bufferData(ids[base + part]) : firstPart;
+                    if (!data) {
+                        abortRXStage();
+                        return "htt-rx-buffer-sync";
+                    }
+                    bcopy(data, _rxAssembly + part * Ath10k::kHTTRxBufferBytes, copyBytes);
+#if ATH10K_PERF_COUNTERS
+                    ++_perf.rxAssemblyCopyCalls;
+                    _perf.rxAssemblyCopyBytes += copyBytes;
+#endif
                 }
-                bcopy(data, _rxAssembly + part * Ath10k::kHTTRxBufferBytes, Ath10k::kHTTRxBufferBytes);
                 const UInt32 copied = (part + 1) * Ath10k::kHTTRxBufferBytes;
                 if (copied > assemblyBytesUsed)
                     assemblyBytesUsed = copied;
@@ -1368,7 +1381,6 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
             _rxServiceScratch.firstDescriptorBytes = fragments * Ath10k::kHTTRxBufferBytes;
             _rxServiceScratch.firstDescriptorValid = true;
         }
-        const UInt32 available = fragments * Ath10k::kHTTRxBufferBytes;
         // Only PADDR and FRAG synthesize status 8 from FW_RX_DESC_INFO0_DISCARD.
         deliverNetworkRX(assembled, statuses[n], peers[n], lengths[n], available,
                          s.rxMode == 2 || _rxBatch.fragment);
