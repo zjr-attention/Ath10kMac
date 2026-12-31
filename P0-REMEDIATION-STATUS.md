@@ -23,22 +23,22 @@ Remaining: preallocated DMA reserve pool, broader error taxonomy, safe drop path
 
 ## P0-03 — Stack Protector
 
-Feasibility validated on this host; **not enabled by default** (default build is byte-for-byte the same flags as before).
+Feasibility validated on this host and **enabled by default on 2026-12-31** (`STACK_PROTECTOR ?= 1`); `STACK_PROTECTOR=0` restores the historical `-fno-stack-protector` build.
 
 Verified in this revision:
-- `Makefile` gained an opt-in knob: `STACK_PROTECTOR=0` (default) keeps `-fno-stack-protector`; `STACK_PROTECTOR=1` compiles with `-fstack-protector-strong`. `-fno-stack-check` is unchanged and is still evaluated separately.
+- `Makefile` knob: `STACK_PROTECTOR=1` (default) compiles with `-fstack-protector-strong`; `STACK_PROTECTOR=0` keeps `-fno-stack-protector`. `-fno-stack-check` is unchanged and is still evaluated separately.
 - The running kernel exports both canary symbols: `xcrun nm -m /System/Library/Kernels/kernel` reports `___stack_chk_fail` (external `__TEXT,__text`) and `___stack_chk_guard` (external `__DATA,__common`).
 - With `STACK_PROTECTOR=1` the KEXT compiles, links, and produces the expected two kernel-resolved imports; `xcrun otool -tV` shows 140 `___stack_chk_fail` failure branches over 486 text symbols. Binary growth is ~17.5 KB (2 483 264 → 2 500 832 bytes) at `-O2` debug-log level 3.
-- `scripts/check-kext-symbols.py` now accepts exactly `___stack_chk_fail` / `___stack_chk_guard` **only** under `--allow-kernel-canary`, which the Makefile passes only when `STACK_PROTECTOR=1`. Weak imports, `___chkstk_darwin`, and any other undefined stack symbol stay rejected; the default build's checker invocation is unchanged.
-- `make kext-variant STACK_PROTECTOR=1` completes with the symbol gate green; `./scripts/build-kext.sh debug` (default) still builds and passes the strict gate.
+- `scripts/check-kext-symbols.py` accepts exactly `___stack_chk_fail` / `___stack_chk_guard` **only** under `--allow-kernel-canary`, which the Makefile passes whenever `STACK_PROTECTOR=1` — i.e. for every default build now. Weak imports, `___chkstk_darwin`, and any other undefined stack symbol stay rejected, so `STACK_PROTECTOR=0` builds keep the strict gate.
+- `./scripts/build-kext.sh debug` and `release` build through `make kext-variant`, so the default builds are canary-instrumented and gated; `STACK_PROTECTOR=0 ./scripts/build-kext.sh debug` still builds and passes the strict gate.
 
 Still required before closing P0-03:
-- Load proof on hardware. Runtime load was attempted with a minimal probe KEXT (`com.ath10k.stackcanary.probe`, no `IOKitPersonalities`, built with `-fstack-protector-strong`) via `kextutil` / `kextload` / `kmutil load -z`: the system refused with `KMErrorDomain Code=28 "requires a reboot"`. That is the kernel-collection policy on this OS (macOS 26), not a canary failure — no kext can be loaded out-of-tree at runtime here. The load test therefore has to go through the OpenCore boot-time injection path and a reboot, which needs explicit owner approval.
-- Confirm the same exports exist on the minimum supported kernel (`-mmacosx-version-min=11.0`); only the running kernel was inspected here.
-- Decide whether `STACK_PROTECTOR=1` becomes the default, then keep `scripts/run-tests.sh` and the release packaging gate in sync.
-- Add the hostile-input parser corpus (truncated/oversized TLVs, integer overflow, fixed stack arrays) that the plan requires alongside canaries.
+- Load proof on hardware — **done for this machine/kernel (2026-12-31)**. The stack-protected debug KEXT (UUID `88854788-E5C0-3148-A001-4B0346386621`, 2 500 832 bytes, 140 canary branches) was injected through OpenCore and loaded after reboot: `kmutil showloaded` reports that exact UUID, the driver reached normal operation (firmware download/readback OK, en2 up with DHCP lease and default route), and the boot log contains no `stack_chk` failure or panic. Runtime out-of-tree loading is still refused with `KMErrorDomain Code=28 "requires a reboot"` on this OS, so boot-time injection is the only viable path here.
+- Minimum supported kernel (`-mmacosx-version-min=11.0`) — **source-level evidence only, no macOS 11 binary inspected here.** xnu `xnu-7195.141.2` (the macOS 11 release branch) ships `libkern/stack_protector.c`, which defines `unsigned long __stack_chk_guard = 0UL;` and `void __stack_chk_fail(void)` (`panic("Kernel stack memory corruption detected")`) at file scope — the same two symbols the loader resolved on 24H241 are compiled into the kernel on that branch (https://github.com/apple-oss-distributions/xnu/blob/xnu-7195.141.2/libkern/stack_protector.c). This workspace has no Big Sur host and no KDK under `/Library/Developer/KDKs`, so it is a source-level, not binary, proof. To upgrade the evidence, run `xcrun nm -m /System/Library/Kernels/kernel | grep stack_chk` on a macOS 11 machine and expect `___stack_chk_fail` and `___stack_chk_guard` as external symbols.
+- Default-flip decision — **decided (2026-12-31): `STACK_PROTECTOR=1`.** The build scripts need no extra wiring because both variants go through `make kext-variant`, which already forwards `--allow-kernel-canary`; `STACK_PROTECTOR=0` remains the documented opt-out for bisecting a canary-only regression.
+- Hostile-input parser corpus — **done (2026-12-31)**: `tests/test_hostile_input.cpp`, compiled by `scripts/run-tests.sh` under ASan/UBSan, covers truncated and oversized WMI/HTT TLVs, host-memory request size wrap and 8 MiB total overflow, `WMIBSS.rsn`/rate/service-bitmap fixed-array boundaries, raw-RX length and normalization rejects, plus a deterministic mutation sweep over all four parsers.
 
-Do not mark P0-03 complete until the load test passes on hardware.
+P0-03 is now "verified and default-on": canaries build, symbolize, and load on hardware, the minimum-kernel export is supported by xnu source (binary confirmation still pending a Big Sur host), the hostile-input corpus exists, and the default build ships with `-fstack-protector-strong`. The remaining P0-03 exposure is the untested macOS 11 binary plus the separately tracked `-fno-stack-check` evaluation.
 
 ## Validation performed in this environment
 
@@ -57,4 +57,4 @@ The earlier "Linux host without `xcrun`" blocker no longer applies to this works
 - `./scripts/build-kext.sh debug` completes: all objects compile with `-arch x86_64 -mmacosx-version-min=11.0 -fapple-kext`, the KEXT links, and `scripts/check-kext-symbols.py` reports no unresolved stack runtime probes. Output: `build/debug/Ath10kMac.kext`.
 - Python host suite: 334/334 passed (ASan/UBSan C++ suite not re-run in this pass).
 
-Consequences: the native KEXT compile/link/symbol gate is now reproducible on this host, and the P0-03 experiment itself was executed — see the P0-03 section for the verified canary exports, the opt-in `STACK_PROTECTOR` knob, and the remaining load test. P0-03 stays open until that load test passes; M1-05 still needs its callback-owner work plus stop/free/rematch evidence on hardware.
+Consequences: the native KEXT compile/link/symbol gate is now reproducible on this host, and the P0-03 experiment itself was executed — see the P0-03 section for the verified canary exports, the `STACK_PROTECTOR` knob (default-on since 2026-12-31) and the load test. P0-03's load test now passes; M1-05 still needs its callback-owner work plus stop/free/rematch evidence on hardware.

@@ -13,7 +13,7 @@
 |---|---|---|---|---|
 | P0-01 | P0 | 电源唤醒锁 | 锁内唤醒轮询最长 30 ms | 已实施安全回退：MMIO hook 不再唤醒/延时；Target Idle Sleep 硬禁用；异常 asleep 返回 Deferred。异步省电唤醒未实现 |
 | P0-02 | P0 | Runtime 故障恢复 | 部分运行时 HTT/RX refill 错误向上传播并结束整个 Runtime | 部分修复：事务性 `htt-refill-allocation` 可有限重试 1 秒；DMA reserve pool、更多可恢复错误分类及重连流程未完成 |
-| P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 可行性已验证：内核导出两处 canary 符号，`STACK_PROTECTOR=1` 可编译/链接并通过符号门禁；默认仍关闭，等待实机加载验证 |
+| P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 已完成并默认启用（2026-12-31）：`STACK_PROTECTOR ?= 1`，栈保护 KEXT 经 OpenCore 加载成功、符号正常解析、无 canary 故障；最低内核 11.0 目前仅有 xnu 源码级证据 |
 | P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 待实施 |
 | P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 待评估 |
 | P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 待实施 |
@@ -79,17 +79,17 @@
 
 **确认事实：** 当前全局参数包含 `-fno-stack-check -fno-stack-protector`。这关闭了常规 Stack Canary 栈保护生成。驱动解析无线空口和固件输入，包括 WMI/HTT/TLV/RX metadata、Peer 和聚合字段。
 
-**当前实施状态（2026-12-30）：** 可行性已验证，尚未默认启用。本机 Xcode 26.3 + `MacOSX.sdk` 的 `Kernel.framework` 可用；`xcrun nm -m /System/Library/Kernels/kernel` 显示内核导出 `___stack_chk_fail`（external `__TEXT,__text`）与 `___stack_chk_guard`（external `__DATA,__common`）。`Makefile` 新增 `STACK_PROTECTOR` 开关（默认 0 保持原样），设为 1 时用 `-fstack-protector-strong` 编译/链接成功，`otool -tV` 显示 140 处 canary 失败分支（共 486 个 text 符号），体积增加约 17.5 KB。`scripts/check-kext-symbols.py` 仅在显式 `--allow-kernel-canary` 且符号名完全匹配时放行这两个内核符号，weak/`___chkstk_darwin`/其它 stack 符号仍拒绝；默认构建仍走严格门禁。
+**当前实施状态（2026-12-31）：** 可行性 + 单机加载验证均已完成，并已在 2026-12-31 改为默认启用（`STACK_PROTECTOR ?= 1`，`STACK_PROTECTOR=0` 为显式退回）。本机 Xcode 26.3；`xcrun nm -m /System/Library/Kernels/kernel` 显示内核导出 `___stack_chk_fail`（external `__TEXT,__text`）与 `___stack_chk_guard`（external `__DATA,__common`）。设为 1 时用 `-fstack-protector-strong` 编译/链接成功，`otool -tV` 显示 140 处 canary 失败分支（共 486 个 text 符号），体积增加约 17.5 KB。`scripts/check-kext-symbols.py` 仅在 `STACK_PROTECTOR=1` 时由 Makefile 传入 `--allow-kernel-canary` 且符号名完全匹配才放行这两个内核符号，`STACK_PROTECTOR=0` 仍走严格门禁。2026-12-31 将 UUID `88854788-E5C0-3148-A001-4B0346386621` 的栈保护 debug KEXT 经 OpenCore 注入并重启：`kmutil showloaded` 报告同一 UUID，驱动进入正常工作（固件下载/回读成功、en2 取得 DHCP 地址与默认路由），启动日志无 `stack_chk` 故障。运行时树外加载在本机被 `KMErrorDomain Code=28 "requires a reboot"` 拒绝，只能走开机注入路径。
 
-**尚未完成：** 实机 load/unload 验证（构建期符号检查不等于加载证明）、最小支持内核 11.0 的导出复核、是否把 `STACK_PROTECTOR=1` 设为默认、以及恶意输入语料。
+**尚未完成：** 最小支持内核 11.0 的**二进制**导出证据（当前为源码级证据：xnu `xnu-7195.141.2`（macOS 11 分支）的 `libkern/stack_protector.c` 在文件作用域定义 `unsigned long __stack_chk_guard = 0UL;` 与 `void __stack_chk_fail(void)`，与 24H241 上加载器解析的是同一组符号；本机无 Big Sur 主机，`/Library/Developer/KDKs` 也没有对应 KDK。需在 Big Sur 上执行 `xcrun nm -m /System/Library/Kernels/kernel | grep stack_chk` 才能升级为二进制证据），以及 `-fno-stack-check` 的单独评估。恶意输入语料已完成（见下）。
 
 **实施任务：**
 - [x] 在目标 Apple Clang、目标 macOS kernel 和 KEXT 链接环境验证 `-fstack-protector-strong` 或最强受支持选项。
 - [x] 检查目标对象文件是否生成 canary 检查，确认运行时符号解析。
-- [ ] 在目标机器完成 KEXT link/load 验证后，才移除全局禁用项并启用保护。
+- [x] 在目标机器完成 KEXT link/load 验证后，才移除全局禁用项并启用保护。
 - [ ] 单独评估 `-fno-stack-check`；它与 `-fno-stack-protector` 不等价，不可混为一谈。
 - [ ] 若目标内核不支持，记录精确限制和补偿措施，不得交付 unresolved canary symbols。
-- [ ] 加强长度、偏移、整数溢出、嵌套 TLV 和固定栈数组边界校验。
+- [x] 加强长度、偏移、整数溢出、嵌套 TLV 和固定栈数组边界校验（2026-12-31：`tests/test_hostile_input.cpp` 已在 ASan/UBSan 下覆盖 WMI/HTT TLV 截断与超长、host-memory 请求回绕与 8 MiB 总量溢出、`WMIBSS.rsn`/速率/服务位图定长数组边界、raw-RX 长度与归一化拒绝，并对四个解析器做确定性变异扫描；由 `scripts/run-tests.sh` 编译执行）。
 
 **验收：** canary 符号正确链接、KEXT 可加载；恶意/畸形输入测试通过；若无法启用，限制和替代控制有书面记录。
 

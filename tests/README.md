@@ -16,7 +16,7 @@ tests/
 └── generators/                                  # 中间数据生成脚本
 ```
 
-### C++ 测试（61 个，host 侧编译运行，ASan/UBSan）
+### C++ 测试（62 个，host 侧编译运行，ASan/UBSan）
 
 多数测试通过 `#include "test_xxx.cpp"` 复用夹具（如 `test_wmi_bss.cpp` 包含 `test_wmi_scan.cpp`），这是共享生产代码片段的刻意设计；include 链的根由入口脚本编译。按领域分组：
 
@@ -25,7 +25,7 @@ tests/
 - **RX/安全**：rx_setup、rx_refill、rx_pipeline、network_rx、rx_security_diagnostics、rx_reserve、rx_rate、security（独立密码学向量）、security_disconnect
 - **连接/TX**：connection（16/32/64 槽位三档）、tx_watchdog、channel_switch、station_maintenance、ap_maintenance
 - **监管/硬件能力**：regulatory、dma_radio、dma_policy、capability_limits（宽度/NSS/HT-VHT 矩阵）、pll、pll_memory、irq_fallback、target_init_irq、runtime_irq、firmware_memory、firmware_stats、linux_parity
-- **诊断与审查**：debug_log（开关×级别矩阵）、review_regressions（R01–R07 审查回归）、kernel_stack（栈深预算）
+- **诊断与审查**：debug_log（开关×级别矩阵）、review_regressions（R01–R07 审查回归）、kernel_stack（栈深预算）、hostile_input（WMI/HTT/beacon/raw-RX 解析器的截断、超长 TLV、整数回绕与定长数组边界语料）
 - **App 侧**：app_wire（控制通道协议）、traffic_rate（速率采样）、app_ssid.mm（Foundation/Keychain 新旧服务迁移模拟与 `Ath10kPassword.h` 口令缓冲区清零）
 
 ### Python 测试（`run-tests.sh` 经 `unittest discover` 全量执行，下列为分类索引）
@@ -62,9 +62,9 @@ Unit tests and their dedicated assets. **Entry points live in `scripts/`**: `scr
 - `fixtures/` — compile stubs, host mocks and fixed vectors (`mock_iolib.h`, `wmi_worker_mocks.hpp`, `security_vectors.inc`, `rekey_vectors.inc`).
 - `generators/` — intermediate-data scripts (`extract-production.py`, `security-vectors.py`), not tests.
 
-### C++ tests (61, compiled and run on the host under ASan/UBSan)
+### C++ tests (62, compiled and run on the host under ASan/UBSan)
 
-Many tests `#include "test_xxx.cpp"` to reuse production snippets (e.g. `test_wmi_bss.cpp` includes `test_wmi_scan.cpp`); the include-chain roots are what the entry scripts compile. Domains: boot/lifecycle (board_flow, boot_flow, otp_flow, firmware_flow, qca9377_flow, bmi_*, htc_*, wmi_bootstrap/init/runtime, wake, power, pm_registration, runtime_power, recovery, control), WMI protocol (echo/vdev/channels/scan/bss/radio/channel_info/notifications/reg_caps), RX/security (rx_setup/refill/pipeline, network_rx, rx_security_diagnostics, rx_reserve, rx_rate, security, security_disconnect), connection/TX (connection 16/32/64, tx_watchdog, channel_switch, station/ap_maintenance), regulatory/hardware (regulatory, dma_*, capability_limits, pll*, irq_fallback, target_init_irq, runtime_irq, firmware_memory, firmware_stats, linux_parity), diagnostics (debug_log, review_regressions, kernel_stack), and app-side (app_wire, traffic_rate, app_ssid.mm including Keychain identity migration and `Ath10kPassword.h` wiping).
+Many tests `#include "test_xxx.cpp"` to reuse production snippets (e.g. `test_wmi_bss.cpp` includes `test_wmi_scan.cpp`); the include-chain roots are what the entry scripts compile. Domains: boot/lifecycle (board_flow, boot_flow, otp_flow, firmware_flow, qca9377_flow, bmi_*, htc_*, wmi_bootstrap/init/runtime, wake, power, pm_registration, runtime_power, recovery, control), WMI protocol (echo/vdev/channels/scan/bss/radio/channel_info/notifications/reg_caps), RX/security (rx_setup/refill/pipeline, network_rx, rx_security_diagnostics, rx_reserve, rx_rate, security, security_disconnect), connection/TX (connection 16/32/64, tx_watchdog, channel_switch, station/ap_maintenance), regulatory/hardware (regulatory, dma_*, capability_limits, pll*, irq_fallback, target_init_irq, runtime_irq, firmware_memory, firmware_stats, linux_parity), diagnostics (debug_log, review_regressions, kernel_stack, hostile_input covering truncated/oversized WMI and HTT TLVs, integer wrap and fixed-array bounds in the beacon and raw-RX decoders), and app-side (app_wire, traffic_rate, app_ssid.mm including Keychain identity migration and `Ath10kPassword.h` wiping).
 
 ### Python tests (discovered by `run-tests.sh`, grouped by domain)
 

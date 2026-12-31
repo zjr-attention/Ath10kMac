@@ -195,6 +195,10 @@ echo 'HTC READY parser tests passed (bounds, trailers, invalid resources, ASan/U
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/htc-service"
 echo 'HTC service ABI tests passed (frame builders, responses, endpoint bounds, ASan/UBSan).'
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_hostile_input.cpp -o "$test_tmp_dir/hostile-input"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/hostile-input"
+echo 'Hostile-input parser corpus passed (truncated/oversized WMI and HTT TLVs, IE bounds, raw RX normalization, mutation sweep).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_boot_flow.cpp -o "$test_tmp_dir/boot"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/boot"
 echo 'Boot tests passed (actual methods; simulated CE1/firmware/reset, no hardware).'

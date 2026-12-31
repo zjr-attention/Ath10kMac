@@ -41,9 +41,9 @@ PAYLOAD_CACHE ?= 1
 RUNTIME_IRQ ?= 1
 RX_BATCH ?= 1
 RX_RESERVE ?= 1
-# P0-03 实验开关：默认 0 保持既有构建完全不变。设为 1 时启用
-# -fstack-protector-strong；canary 运行时符号由内核导出（见 P0-REMEDIATION-STATUS.md）。
-STACK_PROTECTOR ?= 0
+# P0-03：默认启用 -fstack-protector-strong；canary 运行时符号由内核导出
+# （见 P0-REMEDIATION-STATUS.md）。设为 0 退回历史行为 -fno-stack-protector。
+STACK_PROTECTOR ?= 1
 ifeq ($(STACK_PROTECTOR),1)
 STACK_PROTECTOR_FLAGS := -fstack-protector-strong
 STACK_PROTECTOR_SYMBOL_ARGS := --allow-kernel-canary
