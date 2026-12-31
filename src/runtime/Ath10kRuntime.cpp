@@ -481,17 +481,44 @@ void Ath10kPCIDevice::runtimeIRQAction(OSObject *owner, IOInterruptEventSource *
     }
     // Recheck after processing to close the MSI lost-wakeup window. Defer
     // remaining work to the next bounded timer action (yield to output).
+    // P1-04: a truncated service pass (time budget/quota) counts as remaining
+    // work even when the CE cause snapshot is already clear.
     self->_runtimeIRQDeferred = mmioDeferred || self->_wmiLive.ce1RepostPending || self->_wmiLive.ce2RepostPending ||
-                                self->_rxSetup.pendingMPDUs || ((summary >> 8) & 0x0e);
+                                self->_rxSetup.pendingMPDUs || self->_service.truncated || ((summary >> 8) & 0x0e);
     if (self->_runtimeIRQDeferred) {
         ++self->_runtimeIRQReschedules;
         if (self->_wmiTimer->setTimeoutMS(1) != kIOReturnSuccess) {
             self->endWMIRuntime("runtime-timer-failed");
             return;
         }
-    } else if (!self->unmaskRuntimeWorkerIRQ()) {
-        self->endWMIRuntime("runtime-irq-unmask");
-        return;
+    } else {
+        if (!self->unmaskRuntimeWorkerIRQ()) {
+            self->endWMIRuntime("runtime-irq-unmask");
+            return;
+        }
+        // Lost Wakeup 收尾：MSI 是边沿通知，masked 期间到达的一次事件不会
+        // 被重放。unmask 之后必须重查一次 cause，把该事件转成一次 1 ms
+        // 续调度（单次重读，不构成无界循环）。
+        UInt32 recheck = 0;
+        const auto recheckResult = self->_regs.read32Result(
+            Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress, recheck);
+        if (recheckResult == Ath10kRegisterIO::AccessResult::Deferred) {
+            self->_runtimeIRQDeferred = true;
+        } else if (recheckResult != Ath10kRegisterIO::AccessResult::Granted) {
+            self->endWMIRuntime(recheckResult == Ath10kRegisterIO::AccessResult::Denied
+                                    ? "runtime-irq-summary-denied"
+                                    : "runtime-irq-summary-fault");
+            return;
+        } else if (((recheck >> 8) & 0x0e) != 0) {
+            self->_runtimeIRQDeferred = true;
+        }
+        if (self->_runtimeIRQDeferred) {
+            ++self->_runtimeIRQReschedules;
+            if (self->_wmiTimer->setTimeoutMS(1) != kIOReturnSuccess) {
+                self->endWMIRuntime("runtime-timer-failed");
+                return;
+            }
+        }
     }
     bool asleep = false;
     error = self->idleRuntimePower(self->_runtimeIRQDeferred, asleep);

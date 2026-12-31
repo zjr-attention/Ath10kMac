@@ -1,7 +1,7 @@
 # Ath10k QCA9377 Performance, Reliability & Security Plan
 
 **Revision:** 2026-12-29  
-**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. P1-B (TX hot-path MMIO) is implemented: the per-packet CE4 path now reads two indices and runs the full snapshot on a bounded cadence, keeping the doorbell readback. P1-C (TX software slot window) is implemented: 128 slots is the default, 16/32/64 stay as regression configurations and 256 is configurable for evaluation only; the throughput benefit still needs hardware measurements. This is not a claim that all P0 items are complete.
+**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. P1-B (TX hot-path MMIO) is implemented: the per-packet CE4 path now reads two indices and runs the full snapshot on a bounded cadence, keeping the doorbell readback. P1-C (TX software slot window) is implemented: 128 slots is the default, 16/32/64 stay as regression configurations and 256 is configurable for evaluation only; the throughput benefit still needs hardware measurements. P1-D (Runtime scheduling fairness) is implemented: per-pass time budget with weighted class slices (WMI 25% / RX 75% / TX 100%), explicit per-class item quotas, and a post-unmask cause recheck that closes the MSI lost-wakeup window; per-pass duration, per-class service counts, truncations and starvation are recorded (diagnostic builds only). This is not a claim that all P0 items are complete.
 
 ## Goals and priorities
 
@@ -13,7 +13,7 @@
 | P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Implemented (2026-12-31): 64-buffer independent pool, batched repost, lifecycle + counters; CE2 review keeps the single reusable buffer; the 64-vs-128 comparison still needs hardware measurements |
 | P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Implemented (2026-12-31): per-packet CE4 hot path reduced to two index reads, full snapshot on a bounded 64-packet cadence, doorbell readback retained; MMIO counters added (debug only) |
 | P1 | TX window | Raise software slot window, test 128 then 256 | Implemented 128 as the default (16/32/64 remain regression configs); 256 is configurable for evaluation only, throughput still needs hardware measurement |
-| P1 | Runtime fairness | Time-bounded RX/TX/WMI service and lost-wakeup protection | Not started |
+| P1 | Runtime fairness | Time-bounded RX/TX/WMI service and lost-wakeup protection | Implemented (2026-12-31): 3 ms default pass budget (`ATH10K_RUNTIME_SERVICE_BUDGET_US`), weighted class slices, per-class quotas, post-unmask cause recheck and 1 ms continuation; mixed-load p99 still needs hardware measurement |
 | P1 | RX efficiency | Compact reorder storage, faster DMA-address lookup, measured copy/sync reduction | Not started |
 | P2 | HT/VHT negotiation | Advertise only verified QCA9377 capabilities and correct peer intersection | Not started |
 
@@ -93,13 +93,18 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 
 ## P1-D — Runtime scheduling fairness
 
-**Finding:** IRQ/timer processing shares a WorkLoop; RX draining uses `kHTTRxBudget = 64`. A fixed packet budget can still be unfair when packet/service costs vary.
+**Finding:** IRQ/timer processing shares a WorkLoop; RX draining used `kHTTRxBudget = 64`. A fixed packet budget cannot bound service duration when packet/service costs vary, and it gives RX no fair share relative to WMI or TX completion.
 
-**Plan:** use a bounded time budget per service pass and explicit per-class quotas/weighted round-robin for RX, TX completion and WMI. Recheck pending IRQ/cause state at handoff and order unmask/recheck to prevent lost wakeups. Avoid unbounded `while (pending)` loops; do not simply raise the RX budget without latency measurements. Keep deferred/timer continuation bounded and observable.
+**Status (2026-12-31): implemented.**
+- `src/kext/Ath10kRuntimeScheduler.hpp` defines a bounded `RuntimeServicePass`: total budget `ATH10K_RUNTIME_SERVICE_BUDGET_US` (default 3000, compile-time checked to 500..20000) and cumulative class deadlines (WMI 25%, RX 75%, TX 100%, weights 1:2:1). Per-class item quotas are 32 WMI messages, 64 RX MPDUs (statically tied to `kHTTRxBudget`), and 256 TX completion slots (statically checked to cover the whole software window so a full-window completion still drains in one pass).
+- `drainWMIRuntime()`, `serviceHTTRx()` and `serviceDataTX()` take one absolute deadline before entering their loop and then only compare timestamps; exhausting quota or the class slice sets `remaining`/`truncated` and returns, leaving the rest to a 1 ms continuation. A truncated TX scan does not advance `dataRead`, otherwise CE-consumed slots skipped by the scan would never be marked `ceConsumed` and would raise a false 5 s timeout.
+- Lost wakeup: both the IRQ action and the timer recheck the CE wrapper cause once after a verified unmask. Remaining work becomes a single 1 ms continuation instead of an unbounded `while (pending)` loop; `_service.truncated` also counts as pending at handoff.
+- Observability: `RuntimeServiceStats` records per-pass duration (last/max), per-class served counts (last/max), truncations per class, reschedules and longest starvation; published as `Ath10kRuntimeService*` properties only under `ATH10K_DIAGNOSTICS`.
+- Unchanged: RX quota stays 64 (the budget was not simply raised), service order stays WMI → RX → TX, and the existing fault deferral/quarantine semantics are untouched.
 
-**Tests:** `test_runtime_irq_timer_interleave.py`, `test_runtime_irq.cpp`, `test_rx_pipeline.cpp`, `test_runtime_budget_fairness.cpp`, `test_runtime_lost_wakeup.cpp`.
+**Tests:** `tests/test_runtime_budget_fairness.cpp` (weighted slices, quotas, truncation and starvation stats), `tests/test_runtime_irq.cpp` (lost-wakeup recheck after unmask), `tests/test_runtime_irq_timer_interleave.py` (mask → service → unmask → recheck ordering and budget checks in all three loops), `tests/test_rx_pipeline.cpp`, `tests/test_wmi_runtime.cpp`, `tests/test_connection.cpp`, `tests/test_tx_window.cpp`.
 
-**Acceptance:** bounded service duration, no starvation/lost work, stable p99 latency under mixed RX/TX/WMI load.
+**Acceptance:** bounded service duration and no starvation/lost work are verified on the host; stable p99 latency under mixed RX/TX/WMI load still requires hardware measurement.
 
 ## P1-E — RX copy, reorder memory and DMA-address lookup
 

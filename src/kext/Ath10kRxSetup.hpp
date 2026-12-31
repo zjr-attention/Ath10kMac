@@ -1,5 +1,6 @@
 #pragma once
 #include "Ath10kWMI.hpp"
+#include "Ath10kRuntimeScheduler.hpp"
 namespace Ath10k {
 #ifndef ATH10K_AMPDU_LIMIT
 #define ATH10K_AMPDU_LIMIT 64
@@ -14,6 +15,9 @@ static constexpr UInt8 kAMPDULimit = ATH10K_AMPDU_LIMIT, kAMSDULimit = ATH10K_AM
 // Linux v6.12 QCA6174 PCI htt_rx_desc_v1 / ring32 ABI.
 static constexpr UInt32 kHTTRingEntries = 2048, kHTTRxPosted = 1023, kHTTRxBufferBytes = 2048;
 static constexpr UInt32 kHTTRxBudget = 64;
+// RX 的单轮条目配额与 P1-04 的调度器必须保持一致；时间片才是真正的时长上限。
+static_assert(kHTTRxBudget == kRuntimeServiceQuota[runtimeServiceIndex(RuntimeServiceClass::RX)],
+              "HTT RX budget must match the runtime service RX quota");
 static constexpr UInt32 kHTTRxDoneRetryLimit = 100;
 static constexpr UInt32 kHTTSetupCookie = 0xa7100044;
 // The HTT RX pool is posted as 1023 independent 2 KiB buffers. Splitting it

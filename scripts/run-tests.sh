@@ -69,6 +69,10 @@ echo 'Wake ownership regression passed (actual wake/release methods; already-awa
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/runtime-power"
 echo 'Runtime PCIe power regression passed (idle sleep default-off, wake lock ordering, PM cleanup and bounded wake failure).'
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_runtime_budget_fairness.cpp -o "$test_tmp_dir/runtime-budget"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/runtime-budget"
+echo 'Runtime service scheduling passed (weighted class slices, per-class quotas, bounded pass, truncation and starvation stats).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_control.cpp -o "$test_tmp_dir/control"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/control"
 echo 'Control API tests passed (production gated handler, lengths, ownership, key reinstall denial and port authorization).'

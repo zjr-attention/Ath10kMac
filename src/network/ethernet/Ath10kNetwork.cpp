@@ -2312,10 +2312,28 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
                           snap.currentSrcRead, snap.srcWriteIndex, s.txPauseMask, !_wmiScan.completed,
                           static_cast<UInt32>(s.stage), static_cast<UInt32>(s.disconnect), s.operatingChannel);
     };
+    // P1-04：TX completion 也有明确配额与时间片。同一轮内可能被调用两次
+    // （serviceConnection 与 serviceRuntime 末尾），配额按整轮累计。单次
+    // 独立调用（无服务轮）没有竞争类别，允许扫描完整窗口。
+    const UInt32 txClass = Ath10k::runtimeServiceIndex(Ath10k::RuntimeServiceClass::TX);
+    const UInt32 txServedBefore = _service.active() ? _service.pass.served[txClass] : 0;
+    const UInt32 txQuota = !_service.active() ? Ath10k::kDataTxSlots
+                                              : (txServedBefore < Ath10k::kRuntimeServiceQuota[txClass]
+                                                     ? Ath10k::kRuntimeServiceQuota[txClass] - txServedBefore
+                                                     : 0);
+    UInt32 txServed = 0;
+    bool truncated = false;
+    const UInt64 txDeadlineNS = _service.deadlineFor(Ath10k::RuntimeServiceClass::TX, Ath10k::uptimeNS());
     for (UInt32 i = 0; i < Ath10k::kDataTxSlots; ++i) {
+        if (txServed >= txQuota ||
+            ((i & 15) == 0 && Ath10k::RuntimeServiceState::expiredAt(txDeadlineNS, Ath10k::uptimeNS()))) {
+            truncated = true;
+            break;
+        }
         auto &slot = s.dataTX[i];
         if (!slot.owned)
             continue;
+        ++txServed;
         if (!slot.ceConsumed) {
             const UInt32 distance = (slot.ceNext - s.dataRead) & mask;
             if (distance && distance <= moved) {
@@ -2385,6 +2403,14 @@ const char *Ath10kPCIDevice::serviceDataTX(UInt64 nowMs)
                 report("firmware-retained", i, age);
             }
         }
+    }
+    _service.pass.served[txClass] = txServedBefore + txServed;
+    if (truncated) {
+        // 只扫描了部分 slot 时绝不能推进 dataRead：被跳过的、CE 已消费的
+        // slot 将永远得不到 ceConsumed 标记，最终误报 5 s 超时。剩余工作
+        // 由下一轮（1 ms 续调度）继续。
+        _service.truncate(Ath10k::RuntimeServiceClass::TX);
+        return nullptr;
     }
     s.dataRead = snap.currentSrcRead;
     if (s.dataPending && oldest == Ath10k::kDataTxSlots)

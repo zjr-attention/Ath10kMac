@@ -240,6 +240,10 @@ IOReturn Ath10kPCIDevice::controlWMIRuntime(OSObject *owner, void *reason,
 
 const char *Ath10kPCIDevice::serviceRuntime()
 {
+    const UInt64 passStartNS = Ath10k::uptimeNS();
+    // P1-04：每轮服务有界。三类工作各自有时间片与条目配额，任何一类达到
+    // 上限都必须让出，剩余工作由 IRQ/timer handoff 的 1 ms 续调度完成。
+    _service.begin(passStartNS);
     uint64_t tick = 0, tickNS = 0;
     clock_get_uptime(&tick);
     absolutetime_to_nanoseconds(tick, &tickNS);
@@ -334,6 +338,9 @@ const char *Ath10kPCIDevice::serviceRuntime()
         publishConnection();
         error = nullptr;
     }
+    // 记录本轮耗时/各类处理量/让出次数/最长饥饿；truncated 保留到下一次
+    // begin()，供 IRQ/timer handoff 判断是否安排续调度。
+    _service.end(Ath10k::uptimeNS(), tickMs);
     return error;
 }
 
@@ -365,7 +372,8 @@ void Ath10kPCIDevice::wmiTimerFired(OSObject *owner, IOTimerEventSource *timer)
     }
     Ath10k::clearRetryableRuntimeState(self->_wmiLive);
     bool pending = self->_rxSetup.pendingMPDUs != 0 || self->_wmiLive.mmioDeferred ||
-                   self->_wmiLive.ce1RepostPending || self->_wmiLive.ce2RepostPending;
+                   self->_wmiLive.ce1RepostPending || self->_wmiLive.ce2RepostPending ||
+                   self->_service.truncated;
     self->_wmiLive.mmioDeferred = false;
     if (self->_runtimeIRQArmed) {
         UInt32 summary = 0;
@@ -383,11 +391,30 @@ void Ath10kPCIDevice::wmiTimerFired(OSObject *owner, IOTimerEventSource *timer)
         } else {
             pending |= ((summary >> 8) & 0x0e) != 0;
         }
-        self->_runtimeIRQDeferred = pending;
-        if (!pending && !self->unmaskRuntimeWorkerIRQ()) {
-            self->endWMIRuntime("runtime-irq-unmask");
-            return;
+        if (!pending) {
+            if (!self->unmaskRuntimeWorkerIRQ()) {
+                self->endWMIRuntime("runtime-irq-unmask");
+                return;
+            }
+            // Lost Wakeup 收尾：masked 期间到达的 MSI 没有可重放的边沿。
+            // unmask 之后必须重查 cause，只剩这一处一次性重读（不再循环）。
+            UInt32 recheck = 0;
+            const auto recheckResult = self->_regs.read32Result(
+                Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress, recheck);
+            if (recheckResult == Ath10kRegisterIO::AccessResult::Deferred) {
+                pending = true;
+            } else if (recheckResult != Ath10kRegisterIO::AccessResult::Granted) {
+                self->endWMIRuntime(recheckResult == Ath10kRegisterIO::AccessResult::Denied
+                                        ? "runtime-irq-summary-denied"
+                                        : "runtime-irq-summary-fault");
+                return;
+            } else {
+                pending = ((recheck >> 8) & 0x0e) != 0;
+            }
+            if (pending)
+                ++self->_runtimeIRQReschedules;
         }
+        self->_runtimeIRQDeferred = pending;
     }
     bool asleep = false;
     error = self->idleRuntimePower(pending, asleep);
@@ -772,6 +799,25 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kHTTRxBatchMax", _rxSetup.batchMax, 32);
     setProperty("Ath10kHTTRxBatchCalls", _rxSetup.batchCalls, 32);
     setProperty("Ath10kHTTRxBudgetHits", _rxSetup.budgetHits, 32);
+    // P1-04：每轮服务的时间预算、按类处理量、让出次数与最长饥饿时间。
+    setProperty("Ath10kRuntimeServiceBudgetUs", Ath10k::kRuntimeServiceBudgetUs, 32);
+    setProperty("Ath10kRuntimeServicePasses", _service.stats.passes, 32);
+    setProperty("Ath10kRuntimeServiceLastPassUs", _service.stats.lastPassUs, 32);
+    setProperty("Ath10kRuntimeServiceMaxPassUs", _service.stats.maxPassUs, 32);
+    setProperty("Ath10kRuntimeServiceTruncatedPasses", _service.stats.truncatedPasses, 32);
+    setProperty("Ath10kRuntimeServiceTruncationsWMI", _service.stats.truncations[0], 32);
+    setProperty("Ath10kRuntimeServiceTruncationsRX", _service.stats.truncations[1], 32);
+    setProperty("Ath10kRuntimeServiceTruncationsTX", _service.stats.truncations[2], 32);
+    setProperty("Ath10kRuntimeServiceServedWMI", _service.stats.lastServed[0], 32);
+    setProperty("Ath10kRuntimeServiceServedRX", _service.stats.lastServed[1], 32);
+    setProperty("Ath10kRuntimeServiceServedTX", _service.stats.lastServed[2], 32);
+    setProperty("Ath10kRuntimeServiceMaxServedWMI", _service.stats.maxServed[0], 32);
+    setProperty("Ath10kRuntimeServiceMaxServedRX", _service.stats.maxServed[1], 32);
+    setProperty("Ath10kRuntimeServiceMaxServedTX", _service.stats.maxServed[2], 32);
+    setProperty("Ath10kRuntimeServiceMaxStarvedMsWMI", _service.stats.maxStarvedMs[0], 32);
+    setProperty("Ath10kRuntimeServiceMaxStarvedMsRX", _service.stats.maxStarvedMs[1], 32);
+    setProperty("Ath10kRuntimeServiceMaxStarvedMsTX", _service.stats.maxStarvedMs[2], 32);
+    setProperty("Ath10kRuntimeServiceReschedules", _runtimeIRQReschedules, 32);
     setProperty("Ath10kHTTRxPendingHigh", _rxSetup.pendingHigh, 32);
     setProperty("Ath10kWMIRuntimePollIntervalMs", _wmiLive.pollIntervalMs, 32);
     setProperty("Ath10kHTTRxPendingMPDUs", _rxSetup.pendingMPDUs, 32);

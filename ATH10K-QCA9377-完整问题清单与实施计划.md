@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -18,7 +18,7 @@
 | P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 已评估（2026-12-31）：WMI 事件低速率且同批解析后立即重投递，维持单 Buffer（见 P1-01 任务） |
 | P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 已实施（2026-12-31）：每包只读 CE4 producer/consumer 两个索引，完整 snapshot 降为 64 包有界周期，doorbell readback 暂保留；诊断计数已加 |
 | P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 已实施 128 并设为默认（16/32/64 保留为回归配置），256 可配置但仅作评估；窗口收益待硬件实测 |
-| P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 待实施 |
+| P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 已实施（2026-12-31）：时间预算（默认 3 ms）+ 加权时间片（WMI 25%/RX 75%/TX 100%）+ 每类条目配额；unmask 后重查 cause 消除 Lost Wakeup；耗时/处理量/让出/饥饿统计已加，混合负载 p99 待硬件实测 |
 | P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 待实施 |
 | P1-07 | P1 | RX DMA 地址查找 | 每个返回 DMA 地址可能在线性数组中查找最多 1023 项 | 待实施 |
 | P1-08 | P1 | RX copy/sync 成本 | 需要实测逐帧 copy、DMA sync 和分配成本，不能沿用未经证实的“三次复制”说法 | 待测量 |
@@ -165,18 +165,25 @@
 
 **源码位置：** `src/runtime/Ath10kRuntime.cpp:192–232,429–480`；`src/kext/Ath10kPCIDevice.cpp:1332–1373,2879–2896`。
 
-**确认事实：** IRQ 与 Timer 路径在 WorkLoop 中处理 Runtime 工作；RX drain 当前使用 `kHTTRxBudget = 64`。固定 packet budget 不代表服务时间固定，因为每包处理成本不同。
+**确认事实：** IRQ 与 Timer 路径在 WorkLoop 中处理 Runtime 工作；RX drain 原来使用 `kHTTRxBudget = 64`。固定 packet budget 不代表服务时间固定，因为每包处理成本不同。
+
+**当前实施状态（2026-12-31）：** 已实施时间预算 + 加权时间片 + 按类配额。
+- 新增 `src/kext/Ath10kRuntimeScheduler.hpp`：`ATH10K_RUNTIME_SERVICE_BUDGET_US`（默认 3000，允许 500..20000，编译期 `static_assert`），每轮 `RuntimeServicePass` 计算累计时间片（WMI 25% / RX 75% / TX 100%）；条目配额 `kRuntimeServiceQuota` 为 WMI 32、RX 64（在 `Ath10kRxSetup.hpp` 与 `kHTTRxBudget` 双向校验）、TX 256（在 `Ath10kConnection.hpp` 校验覆盖整个软件窗口，保证整窗完成仍在同一轮回收）。
+- 三个批量循环（`drainWMIRuntime()`、`serviceHTTRx()`、`serviceDataTX()`）都在进入循环前取**一次**绝对截止时间，循环内只比较时间戳；用尽配额或时间片时置 `remaining`/`truncated` 并立即返回，剩余工作交给 1 ms 续调度。TX 若在扫描中途让出**不推进** `dataRead`，避免被跳过的 CE 已消费 slot 永远得不到 `ceConsumed` 而误报 5 s 超时。
+- Lost Wakeup 收尾：`runtimeIRQAction()` 与 `wmiTimerFired()` 在 `unmaskRuntimeWorkerIRQ()` 成功之后**重查一次** CE wrapper cause；若仍有 pending 则只安排一次 1 ms 续调度，不回到 `while (pending)` 循环。`_service.truncated` 也计入 handoff 的 pending 判定。
+- 观测：`RuntimeServiceStats` 记录每轮耗时（last/max）、各类处理量（last/max）、时间片/配额让出次数、续调度次数与各类最长饥饿时间；仅在 `ATH10K_DIAGNOSTICS=1` 时通过 `Ath10kRuntimeService*` 属性发布，release 不含属性发布开销。
+- 未改变：RX 条目配额仍为 64（没有把 budget 提到 256），处理顺序仍是 WMI → RX → TX，既有错误分级/Deferred/quarantine 语义不变。
 
 **实施任务：**
-- [ ] 改为时间预算驱动的 bounded service pass。
-- [ ] 对 RX、TX completion、WMI 采用明确配额或 weighted round-robin，防止互相饿死。
-- [ ] handoff 时重新检查 pending IRQ/cause；验证 unmask/recheck 顺序，消除 Lost Wakeup。
-- [ ] 禁止无界 `while(pending)`；不要简单把 RX budget 从 64 提到 256。
-- [ ] 记录每轮耗时、每类处理量、续调度次数和最长饥饿时间。
+- [x] 改为时间预算驱动的 bounded service pass。（`Ath10kRuntimeScheduler.hpp` + 三处循环内的 `expiredAt()` 检查）
+- [x] 对 RX、TX completion、WMI 采用明确配额或 weighted round-robin，防止互相饿死。（累计时间片 1:2:1 + 每类条目配额；前一类提前结束的空闲时间可以被后一类使用）
+- [x] handoff 时重新检查 pending IRQ/cause；验证 unmask/recheck 顺序，消除 Lost Wakeup。（unmask 后单次重查 + 1 ms 续调度）
+- [x] 禁止无界 `while(pending)`；不要简单把 RX budget 从 64 提到 256。（RX 配额保持 64）
+- [x] 记录每轮耗时、每类处理量、续调度次数和最长饥饿时间。（`RuntimeServiceStats`，诊断属性可读）
 
-**验收：** 每轮服务时间有界；无 starvation/lost work；混合 RX/TX/WMI 压力下 p99 latency 稳定。
+**验收：** 每轮服务时间有界；无 starvation/lost work；混合 RX/TX/WMI 压力下 p99 latency 稳定。主机侧已验证“预算/时间片/配额/让出/饥饿统计”的确定性与 handoff 重查顺序；混合负载下的 p99 仍需硬件测量。
 
-**回归：** `test_runtime_irq_timer_interleave.py`、`test_runtime_irq.cpp`、`test_rx_pipeline.cpp`、`test_runtime_budget_fairness.cpp`、`test_runtime_lost_wakeup.cpp`。
+**回归：** `tests/test_runtime_budget_fairness.cpp`（加权时间片、配额、让出与饥饿统计）、`tests/test_runtime_irq.cpp`（unmask 后重查 cause 的 Lost Wakeup 场景）、`tests/test_runtime_irq_timer_interleave.py`（timer/action 的 mask → service → unmask → recheck 顺序，三处循环均有预算检查）、`tests/test_rx_pipeline.cpp`、`tests/test_wmi_runtime.cpp`、`tests/test_connection.cpp`、`tests/test_tx_window.cpp`。
 
 ### P1-05 RX reorder 内存与整块复制
 
@@ -267,16 +274,16 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）。
-3. 下一步 P1-04 Runtime 公平性与 Lost Wakeup。
-4. P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
-5. P2-01 HT/VHT 能力协商。
-6. 完成跨平台构建、目标硬件回归和长时间稳定性测试后再发布。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）。
+3. 下一步 P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
+4. P2-01 HT/VHT 能力协商。
+5. 完成跨平台构建、目标硬件回归和长时间稳定性测试后再发布。
 
 ## 7. 需要用户确认的实施参数
 
 - CE1 Buffer Pool：先 64，再按测量决定是否扩至 128。
 - TX Window：源码默认已改为 128；256 需按完成延迟、内存和吞吐实测数据决定是否切换默认。
+- Runtime 服务预算：`ATH10K_RUNTIME_SERVICE_BUDGET_US` 默认 3000（3 ms），可在 500..20000 内整体调整；时间片权重固定 1:2:1（WMI:RX:TX），调整预算不会改变各类的相对份额。
 - 交付方式：建议独立 Patch，保留原始源码和可回滚差异；也可同时提供完整源码包。
 
 ## 8. 本次审计边界声明

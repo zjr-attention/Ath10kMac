@@ -56,11 +56,15 @@ class RuntimeIRQTimerInterleaveTests(unittest.TestCase):
     def test_timer_checks_remaining_ce_work_before_unmask(self):
         timer = body(DEVICE, "void Ath10kPCIDevice::wmiTimerFired(")
         summary = timer.index("ceWrapperBaseAddress")
-        deferred = timer.index("_runtimeIRQDeferred = pending")
         unmask = timer.index("unmaskRuntimeWorkerIRQ()")
+        # 先读 cause；无剩余工作才 unmask，随后立即重查一次（P1-04）。
+        self.assertLess(summary, unmask)
+        recheck = timer.index("recheck", unmask)
+        self.assertLess(unmask, recheck)
+        deferred = timer.index("_runtimeIRQDeferred = pending")
         self.assertLess(summary, deferred)
-        self.assertLess(deferred, unmask)
-        self.assertIn("if (!pending && !self->unmaskRuntimeWorkerIRQ())", timer)
+        idle = timer.index("idleRuntimePower(", recheck)
+        self.assertLess(recheck, idle)
 
     def test_pending_wake_is_cleared_only_after_verified_unmask_or_stop(self):
         unmask = body(RUNTIME, "bool Ath10kPCIDevice::unmaskRuntimeWorkerIRQ()")
@@ -80,6 +84,38 @@ class RuntimeIRQTimerInterleaveTests(unittest.TestCase):
         action = body(RUNTIME, "void Ath10kPCIDevice::runtimeIRQAction(")
         self.assertIn("AccessResult::Deferred", action)
         self.assertIn('setTimeoutMS(1)', action)
+
+    def test_irq_action_rechecks_cause_after_unmask(self):
+        action = body(RUNTIME, "void Ath10kPCIDevice::runtimeIRQAction(")
+        unmask = action.index("unmaskRuntimeWorkerIRQ()")
+        recheck = action.index("recheck", unmask)
+        self.assertLess(unmask, recheck)
+        # 单次重读 + 1 ms 续调度，不构成无界 while(pending) 循环。
+        self.assertNotIn("while (pending", action)
+        self.assertLess(recheck, action.index("idleRuntimePower("))
+
+    def test_service_pass_is_time_budgeted_for_every_class(self):
+        device = body(DEVICE, "const char *Ath10kPCIDevice::drainWMIRuntime()")
+        htt = body(DEVICE, "const char *Ath10kPCIDevice::serviceHTTRx()")
+        runtime = body(DEVICE, "const char *Ath10kPCIDevice::serviceRuntime()")
+        network = (ROOT / "src/network/ethernet/Ath10kNetwork.cpp").read_text()
+        tx = body(network, "const char *Ath10kPCIDevice::serviceDataTX(")
+        # 每轮开始/结束时建立预算，并记录耗时与让出统计。
+        self.assertIn("_service.begin(", runtime)
+        self.assertIn("_service.end(", runtime)
+        # WMI / RX / TX 三个循环都必须有绝对截止时间检查，禁止无界服务。
+        for source, marker in ((device, "RuntimeServiceClass::WMI"),
+                               (htt, "RuntimeServiceClass::RX"),
+                               (tx, "RuntimeServiceClass::TX")):
+            self.assertIn("expiredAt(", source)
+            self.assertIn(marker, source)
+        self.assertIn("kRuntimeServiceQuota", device)
+        self.assertIn("kHTTRxBudget", htt)
+        self.assertNotIn("while (pending", runtime)
+        # 预算与配额头文件被生产代码与测试镜像共同依赖。
+        header = (ROOT / "src/kext/Ath10kRuntimeScheduler.hpp").read_text()
+        self.assertIn("kRuntimeServiceBudgetUs", header)
+        self.assertIn("truncate(", header)
 
     def test_deferred_flag_is_not_misrepresented_as_a_lock_free_event_queue(self):
         self.assertIn("bool _runtimeIRQDeferred = false", HEADER)

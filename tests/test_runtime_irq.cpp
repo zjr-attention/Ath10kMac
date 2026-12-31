@@ -8,6 +8,7 @@
 #include <thread>
 #include "Ath10kTarget.hpp"
 #include "Ath10kPerformance.hpp"
+#include "Ath10kRuntimeScheduler.hpp"
 namespace Ath10k {
 UInt64 mockUptimeNS = 0;
 UInt64 uptimeNS() { return mockUptimeNS; }
@@ -171,6 +172,8 @@ public:
     SInt32 _runtimeIRQProviderType = -1;
     volatile bool _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false, _runtimeIRQWakePending = false;
     UInt32 _runtimeIRQWorkers = 0, _runtimeIRQReschedules = 0, services = 0;
+    // P1-04：runtimeIRQAction 读取“上一轮是否因预算/配额提前结束”。
+    Ath10k::RuntimeServiceState _service {};
     struct {
         bool active = true;
         bool mmioDeferred = false, ce1RepostPending = false, ce2RepostPending = false;
@@ -318,6 +321,24 @@ int main()
     Ath10kPCIDevice::runtimeIRQAction(&deferred, deferred._runtimeIRQ, 1);
     assert(deferred.stopped.empty() && deferred.services == 1 && !deferred._runtimeIRQWakePending);
     assert(deferred._regs.words[irqEnable] != 0);
+
+    // Lost Wakeup：MSI 是边沿通知，masked 期间到达的事件没有可重放的边沿。
+    // unmask 之后必须重查一次 CE cause，并把它转成 1 ms 续调度，不能丢弃。
+    Ath10kPCIDevice lostWakeup;
+    assert(!lostWakeup.startRuntimeWorkerIRQ());
+    const UInt32 wrapper = Ath10k::kQca6174RegisterLayout.ceWrapperBaseAddress;
+    lostWakeup._regs.words[wrapper] = 0;
+    bool summaryRaised = false;
+    lostWakeup._regs.afterWrite = [&](UInt32 address, UInt32) {
+        if (address != irqEnable || summaryRaised)
+            return;
+        summaryRaised = true;
+        lostWakeup._regs.words[wrapper] = 0x0e00; // CE1..CE3 copy-complete pending
+    };
+    Ath10kPCIDevice::runtimeIRQAction(&lostWakeup, lostWakeup._runtimeIRQ, 1);
+    assert(summaryRaised && lostWakeup.stopped.empty());
+    assert(lostWakeup._runtimeIRQDeferred && lostWakeup._runtimeIRQReschedules == 1);
+    assert(lostWakeup.timer.armed == 1);
 
     // A normally granted MSI mask has no deferred-wake latch. Two distinct
     // Filter invocations before the WorkLoop Action are therefore both

@@ -3,6 +3,7 @@
 #include "Ath10kHTC.hpp"
 #include "Ath10kBSS.hpp"
 #include "Ath10kMulticast.hpp"
+#include "Ath10kRuntimeScheduler.hpp"
 
 namespace Ath10k {
 // Ethernet MTU excludes headers. Permit at most two in-band VLAN tags, not jumbo payloads.
@@ -82,6 +83,10 @@ static_assert(kDataTxSlots >= 16 && kDataTxSlots <= 256 && (kDataTxSlots & (kDat
 // HTT TX ID/MSDU 描述符数由驱动在 WMI TLV INIT 中配置为 1056（cfg[28]）。
 // 窗口必须严格小于它，txId 轮转才保证能在有限步内找到空闲 ID；1024 是保守上界。
 static_assert(kDataTxSlots <= 1024, "TX window must stay below the 1056-ID HTT namespace");
+// P1-04：TX completion 的单轮配额必须覆盖整个软件窗口，否则同一轮的 slot
+// 扫描会在窗口中途让出，CE 已消费的 slot 只能等下一轮 1 ms 续调度。
+static_assert(kDataTxSlots <= kRuntimeServiceQuota[runtimeServiceIndex(RuntimeServiceClass::TX)],
+              "TX window must fit within one bounded service pass");
 // P1-02：数据热路径每包只读 CE4 的 producer/consumer 两个索引；环结构
 // （srcBase/srcSize/ctrl1/字节序）改为按此包数的完整 snapshot 有界复验，
 // 把每包的 14 次 snapshot MMIO 读取降到 2 次。64 包约等于一次完整校验。

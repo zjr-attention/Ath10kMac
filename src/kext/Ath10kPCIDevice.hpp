@@ -32,6 +32,7 @@
 #include "Ath10kBoot.hpp"
 #include "Ath10kWMI.hpp"
 #include "Ath10kRxSetup.hpp"
+#include "Ath10kRuntimeScheduler.hpp"
 #include "Ath10kRX.hpp"
 #include "Ath10kRecoveryPolicy.hpp"
 #include <IOKit/IOUserClient.h>
@@ -292,6 +293,8 @@ private:
     IOTimerEventSource *_wmiTimer = nullptr;
     bool _wmiTimerAdded = false, _powerManaged = false;
     Ath10k::WMIRuntimeState _wmiLive {};
+    // P1-04：每轮服务的时间预算/配额与观测统计（耗时、处理量、续调度、饥饿）。
+    Ath10k::RuntimeServiceState _service {};
     Ath10k::WMIInitState _wmiEvents {};
 
     bool probeTarget();

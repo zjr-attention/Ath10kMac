@@ -7,6 +7,7 @@
 #include "Ath10kWMI.hpp"
 #include "Ath10kCERxPool.hpp"
 #include "Ath10kRxSetup.hpp"
+#include "Ath10kRuntimeScheduler.hpp"
 #include "Ath10kRX.hpp"
 #include "Ath10kPayload.hpp"
 #include "Ath10kHw.hpp"
@@ -422,6 +423,8 @@ public:
     IOFilterInterruptEventSource *_runtimeIRQ = nullptr;
     bool _irqEnabled = false, _irqMessaged = true;
     bool _runtimeIRQAdded = false, _runtimeIRQArmed = false, _runtimeIRQMaskFailed = false, _runtimeIRQDeferred = false, _systemSuspended = false;
+    // P1-04：IRQ/timer handoff 的续调度计数（诊断属性也读取它）。
+    UInt32 _runtimeIRQReschedules = 0;
     bool runtimeIRQMaskFailure() { return _runtimeIRQMaskFailed; }
     UInt64 _nextRxDoneRetryMs = 0;
     UInt32 _lastMaintenanceRxPackets = 0, _lastMaintenanceTxPackets = 0;
@@ -579,6 +582,9 @@ public:
     Ath10k::WMIEchoState _wmiEcho {};
     const char *drainWMIRuntime();
     Ath10k::WMIRuntimeState _wmiLive {};
+    // P1-04：生产 serviceRuntime/drainWMIRuntime/serviceHTTRx/serviceDataTX
+    // 共用的每轮时间预算与配额状态。
+    Ath10k::RuntimeServiceState _service {};
     Ath10k::WMIInitState _wmiEvents {};
     Buffer _wmiTxBuffer;
     Ath10k::WMIInitState _wmiInit {};
