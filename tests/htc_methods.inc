@@ -1012,11 +1012,14 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
                 if (!chunk.syncForDevice())
                     return "htt-rx-sync";
             }
+            // 初次填 ring 时同步重建地址反向索引；refill 换映射时逐条插入。
+            Ath10k::rxAddressIndexClear(s);
             for (UInt32 i = 0; i < Ath10k::kHTTRxPosted; ++i) {
                 const auto &chunk = _httRxPool[Ath10k::httRxChunkOf(i)];
                 const UInt64 address = chunk.dmaAddress() + UInt64(Ath10k::httRxChunkOffset(i)) * Ath10k::kHTTRxBufferBytes;
                 s.bufferIds[i] = static_cast<UInt16>(i);
                 s.addresses[i] = static_cast<UInt32>(address);
+                Ath10k::rxAddressIndexInsert(s, i);
                 Ath10k::htcWriteLE32(ring + 4 * i, static_cast<UInt32>(address));
             }
             Ath10k::htcWriteLE32(static_cast<UInt8 *>(_httRxIndex.virtualAddress()), Ath10k::kHTTRxPosted);
@@ -1416,6 +1419,8 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool (&poolSynced)[Ath10k::kHTTRxCh
     s.statusRead = (s.statusRead + metadataConsumed) & (Ath10k::kHTTRingEntries - 1);
     for (UInt32 n = 0; n < count; ++n) {
         s.addresses[ids[n]] = static_cast<UInt32>(_httRecycled[ids[n]].dmaAddress());
+        // 地址已迁移到独立映射：反向索引必须同步，否则合法 RX 会被判成未知地址。
+        Ath10k::rxAddressIndexInsert(s, ids[n]);
         s.addressPending[ids[n]] = false;
     }
     s.recycled += count;

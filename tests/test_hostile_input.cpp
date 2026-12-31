@@ -195,6 +195,8 @@ void resetHTT(Ath10k::RxSetupState &state)
     state.addresses[0] = 0x1000;
     state.addresses[1] = 0x2000;
     state.addresses[2] = 0x3000;
+    // 地址反向索引是解析器的前置条件：手工构造 addresses[] 后必须重建索引。
+    Ath10k::rxAddressIndexRebuild(state);
 }
 const char *htt(const std::vector<UInt8> &f, Ath10k::RxSetupState &state)
 {

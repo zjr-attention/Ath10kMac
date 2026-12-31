@@ -29,6 +29,16 @@ static constexpr UInt32 kHTTRxBuffersPerChunk = kHTTRxChunkBytes / kHTTRxBufferB
 static constexpr UInt32 kHTTRxChunks = (kHTTRxPosted + kHTTRxBuffersPerChunk - 1) / kHTTRxBuffersPerChunk;
 static constexpr UInt32 kHTTRxAllocationAttempts = 5;
 static constexpr UInt32 kHTTRxAllocationRetryMs = 200;
+// DMA 地址 → Buffer ID 的反向索引。缓冲区在第一次显式完成后会迁移到各自
+// 独立的 DMA 映射（见 serviceHTTRxOne 的 refill 提交），地址不再与 chunk
+// 基址保持算术关系，所以不能用 address - chunkBase 推算 ID。索引只作提示，
+// 命中后必须用 addresses[id] 精确确认；探测长度与负载都有硬上限，避免对端
+// 用任意地址把查找放大成 O(1023)。
+static constexpr UInt32 kRxAddressHashBits = 12, kRxAddressSlots = 1u << kRxAddressHashBits;
+static constexpr UInt32 kRxAddressProbeLimit = 32, kRxAddressLoadLimit = kRxAddressSlots / 2;
+static_assert(kRxAddressSlots >= 4 * kHTTRxPosted, "address index needs at least 4x the posted buffers for a 50% load limit");
+static_assert((kRxAddressSlots & (kRxAddressSlots - 1)) == 0, "address index size must be a power of two");
+static_assert(kRxAddressProbeLimit < kRxAddressSlots, "probe limit must stay inside the table");
 inline UInt32 httRxChunkOf(UInt32 id) { return id / kHTTRxBuffersPerChunk; }
 inline UInt32 httRxChunkOffset(UInt32 id) { return id % kHTTRxBuffersPerChunk; }
 struct RxSetupState {
@@ -44,6 +54,13 @@ struct RxSetupState {
     UInt32 rxMode = 0; // 1: ordered RX_IND, 2: explicit paddr ownership.
     UInt32 addresses[kHTTRxPosted] {};
     bool addressPending[kHTTRxPosted] {};
+    // DMA 地址反向索引（只作提示，最终以 addresses[id] 为准）。id+1 存入槽位，
+    // 0 表示空；旧映射条目不做物理删除，命中后地址不匹配就继续探测，负载达到
+    // kRxAddressLoadLimit 时整体按 addresses[] 重建。
+    UInt16 addressIndex[kRxAddressSlots] {};
+    UInt32 addressIndexUsed = 0, addressIndexRebuilds = 0;
+    UInt32 paddrAddressLookups = 0, paddrAddressLookupSteps = 0;
+    UInt32 paddrAddressLookupWorst = 0, paddrAddressLookupMisses = 0, paddrAddressLookupFallbacks = 0;
     UInt16 completionIds[kHTTRingEntries] {}, completionLengths[kHTTRingEntries] {};
     bool completionFragment[kHTTRingEntries] {};
     UInt32 fragIndications = 0, pnIndications = 0, rxChainWaits = 0;
@@ -83,6 +100,83 @@ struct RxSetupState {
 inline bool dmaSpan32(UInt64 address, UInt64 length)
 {
     return address && length && address <= 0xffffffffULL && length - 1 <= 0xffffffffULL - address;
+}
+// 2 KiB 对齐的 DMA 地址先丢掉恒为 0 的低 11 位，再做乘法混合。
+inline UInt32 rxAddressHash(UInt32 address)
+{
+    UInt32 mixed = address >> 11;
+    mixed *= 2654435761u;
+    return mixed >> (32 - kRxAddressHashBits);
+}
+inline void rxAddressIndexClear(RxSetupState &state)
+{
+    for (auto &slot : state.addressIndex)
+        slot = 0;
+    state.addressIndexUsed = 0;
+}
+inline void rxAddressIndexInsertRaw(RxSetupState &state, UInt32 id)
+{
+    const UInt32 address = state.addresses[id];
+    if (!address)
+        return;
+    UInt32 slot = rxAddressHash(address);
+    for (UInt32 probe = 0; probe < kRxAddressSlots; ++probe, slot = (slot + 1) & (kRxAddressSlots - 1)) {
+        if (state.addressIndex[slot]) {
+            // 同一 id 的旧地址条目也在表里：它们只是提示，命中后用
+            // addresses[id] 复核即可，因此这里不做删除，直接找空槽。
+            continue;
+        }
+        state.addressIndex[slot] = static_cast<UInt16>(id + 1);
+        ++state.addressIndexUsed;
+        return;
+    }
+}
+inline void rxAddressIndexRebuild(RxSetupState &state)
+{
+    rxAddressIndexClear(state);
+    ++state.addressIndexRebuilds;
+    for (UInt32 id = 0; id < kHTTRxPosted; ++id)
+        rxAddressIndexInsertRaw(state, id);
+}
+// addresses[id] 每次变更（初次填 ring、refill 换映射）都必须调用一次。
+inline void rxAddressIndexInsert(RxSetupState &state, UInt32 id)
+{
+    if (state.addressIndexUsed + 1 >= kRxAddressLoadLimit)
+        rxAddressIndexRebuild(state);
+    rxAddressIndexInsertRaw(state, id);
+}
+// 有界查找：命中必须与 addresses[id] 完全相等，否则继续探测。线性探测从不
+// 物理删除，因此遇到空槽即“确定不存在”；探测上限用尽时回退到精确线性扫描并
+// 计数——宁可回退，也绝不让合法地址被误判成未知地址。
+inline bool rxBufferIdForAddress(RxSetupState &state, UInt32 address, UInt32 &id)
+{
+    ++state.paddrAddressLookups;
+    UInt32 slot = rxAddressHash(address), probes = 0;
+    for (; probes < kRxAddressProbeLimit; ++probes, slot = (slot + 1) & (kRxAddressSlots - 1)) {
+        const UInt16 current = state.addressIndex[slot];
+        if (!current)
+            break;
+        const UInt32 candidate = static_cast<UInt32>(current) - 1;
+        if (state.addresses[candidate] != address)
+            continue;
+        state.paddrAddressLookupSteps += probes + 1;
+        if (probes + 1 > state.paddrAddressLookupWorst)
+            state.paddrAddressLookupWorst = probes + 1;
+        id = candidate;
+        return true;
+    }
+    if (probes == kRxAddressProbeLimit) {
+        ++state.paddrAddressLookupFallbacks;
+        for (UInt32 candidate = 0; candidate < kHTTRxPosted; ++candidate)
+            if (state.addresses[candidate] == address) {
+                state.paddrAddressLookupSteps += probes + 1;
+                id = candidate;
+                return true;
+            }
+    }
+    state.paddrAddressLookupSteps += probes;
+    ++state.paddrAddressLookupMisses;
+    return false;
 }
 inline UInt32 buildRxSetup(UInt8 *f, UInt32 capacity, UInt32 stage,
                            UInt8 wmiEndpoint, UInt8 httEndpoint, const UInt8 *mac,
@@ -167,6 +261,7 @@ inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
     UInt32 mpdus = 0;
     UInt16 addressIds[256] {};
     UInt32 addressCount = 0;
+    UInt8 addressSeen[(kHTTRxPosted + 7) / 8] {};
     if (type == 1 && state.rxMode == 2)
         return "htt-rx-mode-change";
     if (type == 1) { // TLV HTT RX_IND: hdr(8), PPDU(36), prefix(4), FW desc, ranges.
@@ -201,15 +296,16 @@ inline const char *parseHTTSetup(const UInt8 *f, UInt32 bytes, UInt8 endpoint,
             const UInt32 address = wmiReadLE32(f + 16 + 8 * n), length = htcReadLE16(f + 20 + 8 * n);
             if (!address || length > 16384)
                 return "htt-paddr-span";
+            // 反向索引 + 精确确认替代逐地址 1023 项线性扫描。
             UInt32 id = 0;
-            for (; id < kHTTRxPosted; ++id)
-                if (state.addresses[id] == address)
-                    break;
-            if (id == kHTTRxPosted || state.addressPending[id])
+            if (!rxBufferIdForAddress(state, address, id))
                 return "htt-paddr-ownership";
-            for (UInt32 k = 0; k < n; ++k)
-                if (addressIds[k] == id)
-                    return "htt-paddr-duplicate";
+            if (state.addressPending[id])
+                return "htt-paddr-ownership";
+            const UInt32 seenWord = id >> 3, seenMask = 1u << (id & 7);
+            if (addressSeen[seenWord] & seenMask)
+                return "htt-paddr-duplicate";
+            addressSeen[seenWord] |= static_cast<UInt8>(seenMask);
             addressIds[n] = static_cast<UInt16>(id);
         }
     }

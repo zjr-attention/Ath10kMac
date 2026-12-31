@@ -548,6 +548,13 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kHTTRxChainWaits", _rxSetup.rxChainWaits, 32);
     setProperty("Ath10kHTTRxFragmentIndications", _rxSetup.fragIndications, 32);
     setProperty("Ath10kHTTRxPNIndications", _rxSetup.pnIndications, 32);
+    setProperty("Ath10kHTTRxAddressLookups", _rxSetup.paddrAddressLookups, 32);
+    setProperty("Ath10kHTTRxAddressLookupSteps", _rxSetup.paddrAddressLookupSteps, 32);
+    setProperty("Ath10kHTTRxAddressLookupWorst", _rxSetup.paddrAddressLookupWorst, 32);
+    setProperty("Ath10kHTTRxAddressLookupMisses", _rxSetup.paddrAddressLookupMisses, 32);
+    setProperty("Ath10kHTTRxAddressLookupFallbacks", _rxSetup.paddrAddressLookupFallbacks, 32);
+    setProperty("Ath10kHTTRxAddressIndexRebuilds", _rxSetup.addressIndexRebuilds, 32);
+    setProperty("Ath10kHTTRxAddressIndexUsed", _rxSetup.addressIndexUsed, 32);
     setProperty("Ath10kDataTxCompletions", _connection.dataCompleted, 32);
     setProperty("Ath10kDataTxNoAck", _connection.dataNoAck, 32);
     setProperty("Ath10kDataTxDiscard", _connection.dataDiscard, 32);

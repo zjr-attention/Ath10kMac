@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布；P1-05 RX reorder 内存已实施（2026-12-31）：固定尺寸 RXBatch 整块复制改为紧凑变长条目（按实际 payload 计费），保留全局 1 MiB 上限并新增每 BA 会话 256 KiB 公平配额，交付统一走 RXFrames 视图，序号/重复/超时/DELBA 语义不变，硬件峰值与耗时待实测。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布；P1-05 RX reorder 内存已实施（2026-12-31）：固定尺寸 RXBatch 整块复制改为紧凑变长条目（按实际 payload 计费），保留全局 1 MiB 上限并新增每 BA 会话 256 KiB 公平配额，交付统一走 RXFrames 视图，序号/重复/超时/DELBA 语义不变，硬件峰值与耗时待实测；P1-06 RX DMA 地址反查已实施（2026-12-31）：确认算术映射不可行（Buffer 完成后迁移到独立映射），改为 4096 槽反向索引 + 32 次探测上限 + `addresses[id]` 精确确认（越界时回退线性扫描避免误拒），重复地址改位图，索引维护点两处并由静态契约守护，硬件耗时待实测。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -20,7 +20,7 @@
 | P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 已实施 128 并设为默认（16/32/64 保留为回归配置），256 可配置但仅作评估；窗口收益待硬件实测 |
 | P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 已实施（2026-12-31）：时间预算（默认 3 ms）+ 加权时间片（WMI 25%/RX 75%/TX 100%）+ 每类条目配额；unmask 后重查 cause 消除 Lost Wakeup；耗时/处理量/让出/饥饿统计已加，混合负载 p99 待硬件实测 |
 | P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 已实施（2026-12-31，见 §3 P1-05）：紧凑变长条目按实际 payload 计费、全局 1 MiB 上限保留、新增每 BA 会话 256 KiB 公平配额、交付统一走 RXFrames 视图；序号/重复/超时/DELBA 语义不变，硬件内存峰值与复制耗时待实测 |
-| P1-07 | P1 | RX DMA 地址查找 | 每个返回 DMA 地址可能在线性数组中查找最多 1023 项 | 待实施 |
+| P1-07 | P1 | RX DMA 地址查找 | 每个返回 DMA 地址可能在线性数组中查找最多 1023 项 | 已实施（2026-12-31，见 §3 P1-06）：算术映射不可行（Buffer 完成后迁移到独立映射），改为 4096 槽反向索引 + 32 次探测上限 + `addresses[id]` 精确确认 + 越界回退；重复地址改为位图，8 KiB 常量内存，硬件耗时待实测 |
 | P1-08 | P1 | RX copy/sync 成本 | 需要实测逐帧 copy、DMA sync 和分配成本，不能沿用未经证实的“三次复制”说法 | 待测量 |
 | P2-01 | P2 | HT/VHT 能力协商 | 本机能力较保守，需按芯片/固件能力及 peer 交集正确协商 | 待实施 |
 
@@ -211,19 +211,28 @@
 
 ### P1-06 RX DMA address 反查优化
 
-**源码位置：** `src/kext/Ath10kRxSetup.hpp:201–205`。
+**源码位置：** `src/kext/Ath10kRxSetup.hpp:31–45,55–63,104–180,295–310`（反向索引常量、`RxSetupState::addressIndex`、`rxAddressHash()`/`rxAddressIndex*()`/`rxBufferIdForAddress()`、PADDR 解析分支）；`src/kext/Ath10kPCIDevice.cpp:3055–3064,3484–3489`（建立/维护索引的两处 `addresses[]` 写入）。
 
-**确认事实：** 对每个返回 DMA address 进行最多 1023 项线性查找；单条消息可包含多个地址，最坏比较次数可能很高。
+**确认事实：** 对每个返回 DMA address 进行最多 1023 项线性查找；单条消息可包含多个地址（上限 256），最坏比较次数约 256×1023。
+
+**当前实施状态（2026-12-31）：** 已改为显式反向索引 + 有界探测。
+- 算术映射已排除并记录原因：`addresses[]` 只在初次填 ring 时满足 `chunkBase + offset*2 KiB`；每个 Buffer 的第一次显式完成会把映射迁移到**独立**的 `_httRecycled[id]` DMA Buffer（`serviceRxRefill` 提交阶段），之后地址与 chunk 基址没有算术关系。因此不能用 `address >> 11` 或 `address - chunkBase` 推算 ID。
+- 索引：`RxSetupState::addressIndex[4096]` 存 `id+1`（0 为空），`rxAddressHash()` 先丢掉 2 KiB 对齐产生的低 11 位再乘法混合。`rtxAddressIndexInsert()` 在负载达到 `kRxAddressLoadLimit`（50%）时按 `addresses[]` 整体重建。旧映射条目不做物理删除：命中后用 `addresses[id]` 精确复核，不匹配就继续探测；空槽是“确定不存在”，因此删除语义不需要墓碑，也不会误报。
+- 查找：`rxBufferIdForAddress()` 最多探测 `kRxAddressProbeLimit = 32` 个槽位；正常负载下命中只需 1–3 次。为保持改造前的语义（合法地址绝不能被拒），探测上限用尽时回退到精确线性扫描并计入 `paddrAddressLookupFallbacks`——最坏情况退化为改造前的成本，而不是引入误拒。
+- 重复地址检测：由 256 项 O(n²) 的 `addressIds` 比较改为 `kHTTRxPosted` 位图（`addressSeen[128]`），单条指示的重复检查降为 O(1)/地址。
+- 维护点只有两处（初次填 ring、refill 迁移提交），都由 `tests/test_rx_address_index_contract.py` 静态保证“每个 `addresses[]` 写入后必须有一次插入”。
+- 诊断：新增 `paddrAddressLookups`/`paddrAddressLookupSteps`/`paddrAddressLookupWorst`/`paddrAddressLookupMisses`/`paddrAddressLookupFallbacks`/`addressIndexRebuilds`/`addressIndexUsed`，发布为 `Ath10kHTTRxAddress*` 属性（诊断构建）。内存成本为 8 KiB 固定数组，无动态分配。
+- **尚未完成：** 真实硬件上的查找耗时占比（主机侧只验证了探测次数与上界）。
 
 **实施任务：**
-- [ ] 验证 DMA 地址布局是否允许可靠地从地址计算 Buffer ID。
-- [ ] 若不能安全算术映射，建立 reverse map/hash，避免逐地址扫描整个 Buffer 数组。
-- [ ] 检查重复地址、未知地址、过期 generation、重启后 stale mapping 和 quarantine。
-- [ ] 比较 lookup CPU 时间和内存成本。
+- [x] 验证 DMA 地址布局是否允许可靠地从地址计算 Buffer ID。（结论：**不能**。初次填充后地址仍是 chunk 连续的，但每个 Buffer 在第一次显式完成后迁移到独立映射，长期运行后全部不再满足算术关系。）
+- [x] 若不能安全算术映射，建立 reverse map/hash，避免逐地址扫描整个 Buffer 数组。（`addressIndex[4096]` + 50% 负载上限 + 32 次探测上限 + 精确确认 + 越界回退。）
+- [x] 检查重复地址、未知地址、过期 generation、重启后 stale mapping 和 quarantine。（未知/未对齐/已迁移走的旧地址一律 `htt-paddr-ownership`；重复地址走 `htt-paddr-duplicate` 位图；pending 仍按 ownership 拒绝；重启会重建整个 `_rxSetup`，索引随状态清零。）
+- [x] 比较 lookup CPU 时间和内存成本。（主机侧：单地址命中探测 1–3 次，精确上界 32 次；256 地址指示的总探测次数 ≤ 256×32，而改造前最坏约 262k 次地址比较。内存为 8 KiB 常量。硬件占比待实测。）
 
-**验收：** 查询复杂度下降；非法/重复/过期地址仍被可靠拒绝；无错误映射。
+**验收：** 查询复杂度下降（1023 项线性扫描 → 有界探测）；非法/重复/过期地址仍被可靠拒绝；无错误映射（命中必须与 `addresses[id]` 完全相等）。
 
-**回归：** `test_rx_address_lookup.cpp`、`test_rx_refill.cpp`、DMA quarantine/restart tests。
+**回归：** `test_rx_address_lookup.cpp`（初始池、迁移后、未知/未对齐/旧地址、重建、解析器 256 地址指示与步骤上界）、`test_rx_address_index_contract.py`（索引维护点与有界查找的源码契约）、`test_connection.cpp`（真实 RX 服务 2200 次 PADDR 迁移循环）、`test_rx_refill.cpp`、`test_hostile_input.cpp`、DMA quarantine/restart tests。
 
 ### P1-07 RX copy、DMA sync 与 allocation 成本审计（先测量再优化）
 
@@ -282,8 +291,8 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）；P1-05 RX reorder 内存已实施（紧凑变长条目、全局 1 MiB + 每会话 256 KiB 配额、RXFrames 统一交付）。
-3. 下一步 P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）；P1-05 RX reorder 内存已实施（紧凑变长条目、全局 1 MiB + 每会话 256 KiB 配额、RXFrames 统一交付）；P1-06 RX DMA 地址反查已实施（4096 槽反向索引、50% 负载上限、32 次探测上限、精确确认 + 越界回退、重复地址位图）。
+3. 下一步 P1-07 copy/sync 测量和优化。
 4. P2-01 HT/VHT 能力协商。
 5. 完成跨平台构建、目标硬件回归和长时间稳定性测试后再发布。
 
@@ -293,6 +302,7 @@
 - TX Window：源码默认已改为 128；256 需按完成延迟、内存和吞吐实测数据决定是否切换默认。
 - Runtime 服务预算：`ATH10K_RUNTIME_SERVICE_BUDGET_US` 默认 3000（3 ms），可在 500..20000 内整体调整；时间片权重固定 1:2:1（WMI:RX:TX），调整预算不会改变各类的相对份额。
 - RX reorder 预算：全局 `kReorderBudgetBytes = 1 MiB` 与每会话 `kReorderSessionBudgetBytes = kReorderBudgetBytes/4 = 256 KiB` 都是编译期常量，按条目实际 `allocBytes` 计费；如需放宽/收紧必须同时修改两个常量并保持 `static_assert`（会话配额 ≤ 全局预算、且能容纳多个满尺寸批次）。
+- RX 地址反向索引：`kRxAddressSlots = 4096`（8 KiB 常量内存）与 `kRxAddressProbeLimit = 32` 是编译期常量，负载上限 `kRxAddressLoadLimit = 2048`；调小槽位会让 1023 个 Buffer 超过 50% 负载并频繁整体重建，调大探测上限只会增加最坏比较次数，两者都必须保持 `static_assert` 成立。
 - 交付方式：建议独立 Patch，保留原始源码和可回滚差异；也可同时提供完整源码包。
 
 ## 8. 本次审计边界声明

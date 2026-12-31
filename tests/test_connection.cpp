@@ -615,6 +615,7 @@ static void paddrTests()
         Ath10k::RxSetupState rx {};
         rx.ringOwned = true;
         rx.addresses[7] = 0x254c4800;
+        Ath10k::rxAddressIndexInsert(rx, 7);
         rx.addressPending[7] = pending;
         Ath10k::HTCCreditState c {};
         c.initialize(2, 256, 2);
@@ -645,6 +646,7 @@ static void paddrTests()
         Ath10k::RxSetupState queued {};
         queued.ringOwned = true;
         queued.addresses[7] = 0x254c4800;
+        Ath10k::rxAddressIndexInsert(queued, 7);
         Ath10k::HTCCreditState queuedCredits {};
         queuedCredits.initialize(2, 256, 2);
         assert(!Ath10k::parseHTTSetup(captured.data(), captured.size(), 1,
@@ -699,6 +701,7 @@ static void paddrTests()
     Ath10k::RxSetupState seen {};
     seen.ringOwned = true;
     seen.addresses[17] = 0x370dc800;
+    Ath10k::rxAddressIndexInsert(seen, 17);
     Ath10k::HTCCreditState credits {};
     credits.initialize(2, 256, 2);
     assert(!Ath10k::parseHTTSetup(observed.data(), observed.size(), 1, credits, seen));
