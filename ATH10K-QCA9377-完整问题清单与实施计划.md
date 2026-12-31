@@ -87,7 +87,7 @@
 - [x] 在目标 Apple Clang、目标 macOS kernel 和 KEXT 链接环境验证 `-fstack-protector-strong` 或最强受支持选项。
 - [x] 检查目标对象文件是否生成 canary 检查，确认运行时符号解析。
 - [x] 在目标机器完成 KEXT link/load 验证后，才移除全局禁用项并启用保护。
-- [ ] 单独评估 `-fno-stack-check`；它与 `-fno-stack-protector` 不等价，不可混为一谈。
+- [x] 单独评估 `-fno-stack-check`；它与 `-fno-stack-protector` 不等价，不可混为一谈。（2026-12-31 结论：**必须保留**。Apple clang 驱动默认向 cc1 传 `-fstack-check`，开启时任何达到 4 KiB 预算的栈帧都会生成 `___chkstk_darwin`/`___chkstk_darwin_llvm_probe` 并引入 weak `____chkstk_darwin`，正是 `scripts/check-kext-symbols.py` 拒绝的导入。实测 8192 字节数组 → 3 处 `chkstk` 引用；3900 字节数组 → 0 处；阈值即 Makefile 已有的 4096 帧预算。`tests/test_kernel_stack.py` 已加入“退出开关必须与帧预算成对存在”的契约。）
 - [ ] 若目标内核不支持，记录精确限制和补偿措施，不得交付 unresolved canary symbols。
 - [x] 加强长度、偏移、整数溢出、嵌套 TLV 和固定栈数组边界校验（2026-12-31：`tests/test_hostile_input.cpp` 已在 ASan/UBSan 下覆盖 WMI/HTT TLV 截断与超长、host-memory 请求回绕与 8 MiB 总量溢出、`WMIBSS.rsn`/速率/服务位图定长数组边界、raw-RX 长度与归一化拒绝，并对四个解析器做确定性变异扫描；由 `scripts/run-tests.sh` 编译执行）。
 

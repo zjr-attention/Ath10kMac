@@ -11,6 +11,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class KernelStackTests(unittest.TestCase):
+    def test_stack_check_probes_stay_disabled_within_the_frame_budget(self):
+        # Apple clang's driver forwards -fstack-check to cc1 by default for KEXT
+        # translation units. With it enabled, any frame that reaches the 4 KiB
+        # budget emits ___chkstk_darwin / ___chkstk_darwin_llvm_probe plus a weak
+        # ____chkstk_darwin import, which check-kext-symbols.py rejects. The
+        # opt-out must stay paired with the frame budget.
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("-fno-stack-check", makefile)
+        self.assertIn("-Wframe-larger-than=4096", makefile)
+        self.assertIn("-Werror=frame-larger-than", makefile)
+
     def test_control_and_resets_have_bounded_frames(self):
         source = (ROOT / "src/control/Ath10kUserClient.cpp").read_text()
         with tempfile.TemporaryDirectory() as temp:
