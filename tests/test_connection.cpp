@@ -1160,8 +1160,19 @@ static void secureConnectionTests()
     oldRX.pending = 2;
     oldRX.gapSince = 1900;
     d._rxReorder.held = 2;
-    oldRX.slots[4095 & 63] = static_cast<Ath10k::RXBatch *>(calloc(1, sizeof(Ath10k::RXBatch)));
-    oldRX.slots[1] = static_cast<Ath10k::RXBatch *>(calloc(1, sizeof(Ath10k::RXBatch)));
+    // 重排序条目是变长分配：diagnostics/预算按 allocBytes 计费，因此这里
+    // 用最小几何构造两个条目，并同步 heldBytes/session.bytes。
+    const UInt32 oldSlotBytes = Ath10k::rxReorderEntryBytes(0, 0);
+    auto oldSlot = [&]() {
+        auto *entry = static_cast<Ath10k::RXReorderEntry *>(calloc(1, oldSlotBytes));
+        if (entry)
+            entry->allocBytes = oldSlotBytes;
+        return entry;
+    };
+    oldRX.bytes = 2 * oldSlotBytes;
+    d._rxReorder.heldBytes = 2 * oldSlotBytes;
+    oldRX.slots[4095 & 63] = oldSlot();
+    oldRX.slots[1] = oldSlot();
     assert(oldRX.slots[4095 & 63] && oldRX.slots[1]);
     d._rxDefrag.entries[0].active = true;
     d._rxBatch.count = 1;
@@ -1187,7 +1198,7 @@ static void secureConnectionTests()
     assert(s.portAuthorized && s.securityPhase == 5 && s.securityGeneration == 2 && s.pairPN[0] == 42 && s.groupPN[0] == 5);
     assert(s.groupInstalled[2] && s.installedGroups[2][0] == 100);
     assert(oldRX.initialized && oldRX.head == 2 && oldRX.peer == 7 && oldRX.tid == 3 && oldRX.generation == 9);
-    assert(!oldRX.pending && !d._rxReorder.held && !oldRX.gapSince && !d._rxReorder.released);
+    assert(!oldRX.pending && !d._rxReorder.held && !d._rxReorder.heldBytes && !oldRX.bytes && !oldRX.gapSince && !d._rxReorder.released);
     for (auto *slot : oldRX.slots)
         assert(!slot);
     assert(!d._rxDefrag.entries[0].active && !d._rxBatch.count);

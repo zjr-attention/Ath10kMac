@@ -2685,7 +2685,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         if (s.securityPhase == 5) {
             if (s.rekeyKind) {
                 flushNetworkRX();
-                _rxReorder.discardForKeyChange([](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
+                _rxReorder.discardForKeyChange([](Ath10k::RXReorderEntry *entry, UInt32 bytes) { IOFree(entry, bytes); });
                 _rxDefrag.reset();
                 _rxBatch.wipe();
                 if (s.rekeyKind == 2) {

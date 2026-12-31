@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件；P1-02 TX 热路径 MMIO 收敛已实施（2026-12-31）：每包只读两个索引，完整 snapshot 降为有界周期，doorbell readback 暂保留；P1-03 软件 TX 窗口已由 64 扩至 128 并作为默认值（2026-12-31），256 作为可配置评估项保留，窗口收益仍待硬件测量；P1-04 Runtime 调度公平性已实施（2026-12-31）：每轮时间预算 3 ms + 加权时间片（WMI 25%/RX 75%/TX 100%）+ 按类条目配额，unmask 后重查 CE cause 消除 Lost Wakeup，耗时/处理量/让出/饥饿统计仅在诊断构建发布；P1-05 RX reorder 内存已实施（2026-12-31）：固定尺寸 RXBatch 整块复制改为紧凑变长条目（按实际 payload 计费），保留全局 1 MiB 上限并新增每 BA 会话 256 KiB 公平配额，交付统一走 RXFrames 视图，序号/重复/超时/DELBA 语义不变，硬件峰值与耗时待实测。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -19,7 +19,7 @@
 | P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 已实施（2026-12-31）：每包只读 CE4 producer/consumer 两个索引，完整 snapshot 降为 64 包有界周期，doorbell readback 暂保留；诊断计数已加 |
 | P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 已实施 128 并设为默认（16/32/64 保留为回归配置），256 可配置但仅作评估；窗口收益待硬件实测 |
 | P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 已实施（2026-12-31）：时间预算（默认 3 ms）+ 加权时间片（WMI 25%/RX 75%/TX 100%）+ 每类条目配额；unmask 后重查 cause 消除 Lost Wakeup；耗时/处理量/让出/饥饿统计已加，混合负载 p99 待硬件实测 |
-| P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 待实施 |
+| P1-06 | P1 | RX Reorder 内存 | reorder 保存固定尺寸 RXBatch 并复制整块结构，受全局 held 数限制 | 已实施（2026-12-31，见 §3 P1-05）：紧凑变长条目按实际 payload 计费、全局 1 MiB 上限保留、新增每 BA 会话 256 KiB 公平配额、交付统一走 RXFrames 视图；序号/重复/超时/DELBA 语义不变，硬件内存峰值与复制耗时待实测 |
 | P1-07 | P1 | RX DMA 地址查找 | 每个返回 DMA 地址可能在线性数组中查找最多 1023 项 | 待实施 |
 | P1-08 | P1 | RX copy/sync 成本 | 需要实测逐帧 copy、DMA sync 和分配成本，不能沿用未经证实的“三次复制”说法 | 待测量 |
 | P2-01 | P2 | HT/VHT 能力协商 | 本机能力较保守，需按芯片/固件能力及 peer 交集正确协商 | 待实施 |
@@ -187,19 +187,27 @@
 
 ### P1-05 RX reorder 内存与整块复制
 
-**源码位置：** `src/kext/Ath10kRX.hpp:5–9,568–580`；`src/kext/Ath10kPCIDevice.cpp:854–857`。
+**源码位置：** `src/kext/Ath10kRX.hpp:5–17,77–108,496–606`（`kReorderBudgetBytes`/`kReorderSessionBudgetBytes`、`RXFrames`、`RXReorderEntry`、`rxReorderPack()`）；`src/kext/Ath10kRX.hpp` 的 `RXReorder::receive()`/`step()`；`src/network/ethernet/Ath10kNetwork.cpp` 的 `releaseRXFrames()`、`finishNetworkRX()`、`serviceRXReorder()`。
 
-**确认事实：** reorder 当前复制固定尺寸 `RXBatch`；全局 reorder budget 为 1 MiB，按固定 batch 估算 held cap 为 62。BA window 为 64 不代表必然丢包，但多 Peer/TID 乱序压力下可能更早触发全局 held allocation/drop。
+**确认事实：** 改动前 reorder 保存固定尺寸 `RXBatch`（约 16.6 KB），`clone()` 用 `IOMalloc(sizeof(RXBatch))` + 整块 `bcopy`；全局 reorder budget 为 1 MiB，按固定 batch 估算 held cap 为 62。BA window 为 64 不代表必然丢包，但多 Peer/TID 乱序压力下可能更早触发全局 held allocation/drop，且单个会话可以吃光全局预算。
+
+**当前实施状态（2026-12-31）：** 已改为紧凑变长存储 + 双层字节预算。
+- 存储：新增 `RXReorderEntry`（descriptor 300B + native header 24B + 元数据 + `offsets[count]`/`lengths[count]` + `data[used]`），`rxReorderEntryBytes()` 给出真实分配长度，`rxReorderPack()` 只复制实际 payload 与有效子帧表；条目用 `allocBytes` 记录分配长度，擦除/释放都以它为准（`destroy(entry, bytes)`）。
+- 交付路径统一：新增借用型视图 `RXFrames`，`releaseRXBatch(RXBatch&)` 改为 `releaseRXFrames(const RXFrames&)`，立即交付用 `rxBatchFrames()`、保存交付用 `RXReorder::framesOf()`，避免为了统一路径再复制 payload；交付前的 `acceptSecureRX`/PN/Key epoch/EAPOL 顺序完全不变。
+- 预算：全局上限仍是 `kReorderBudgetBytes = 1 MiB`，但按 `allocBytes` 计费；新增 `kReorderSessionBudgetBytes = kReorderBudgetBytes/4`（256 KiB）作为 per-BA-session 公平配额，保证至少 4 个会话可同时推进，任一超限只丢当前帧（`Allocation`）。编译期断言保证会话配额能容纳多个满尺寸批次且不超过全局预算。
+- 语义不变：序号窗口推进、重复帧、迟到（≥2048）、100 ms 空洞超时、DELBA 顺序排空、Peer/generation 失效、rekey 丢弃（`discardForKeyChange`）逻辑均未修改，仅把条目类型和计费换掉。
+- 观测：新增 `heldBytes`/`peakHeldBytes`/`copiedBytes`/`maxHoldMs`/`sessionOverflow`，与既有 `held/queued/released/duplicates/late/timeouts/holes/overflow` 一起发布为 `Ath10kRxReorder*` 属性（`Ath10kRxReorderHeldBytes`/`PeakHeldBytes`/`CopiedBytes`/`MaxHoldMs`/`SessionOverflow`）。
+- 已确认的量化效果（主机侧）：单个小批次条目约为固定 `RXBatch` 的 1/40；副本字节数从 `sizeof(RXBatch)` 降为实际 `used`。**尚未完成：** 真实硬件上的 reorder 内存峰值、复制耗时与 drop 原因分布测量。
 
 **实施任务：**
-- [ ] 评估紧凑变长 reorder storage，按实际 payload bytes 计费。
-- [ ] 保留全局内存上限，增加 per-BA-session 公平配额，避免单个会话耗尽全局预算。
-- [ ] 保留序号窗口、超时、重复帧、BAR 和交付顺序语义。
-- [ ] 测量分配、复制、保留时长及 drop 原因。
+- [x] 评估紧凑变长 reorder storage，按实际 payload bytes 计费。（2026-12-31：`RXReorderEntry` + `rxReorderEntryBytes()`，`clone` 只分配 metadata + offsets/lengths + `used` 字节。）
+- [x] 保留全局内存上限，增加 per-BA-session 公平配额，避免单个会话耗尽全局预算。（全局 1 MiB + 会话 256 KiB，两个方向都在 `receive()` 内检查，超限只丢当前帧。）
+- [x] 保留序号窗口、超时、重复帧、BAR 和交付顺序语义。（`test_rx_pipeline.cpp`、`test_rx_compact_reorder.cpp` 覆盖；`test_connection.cpp` 的 rekey 丢弃断言增加 `heldBytes`/`session.bytes` 归零检查。）
+- [x] 记录分配字节、复制字节、保留时长及 drop 原因。（`heldBytes`/`peakHeldBytes`/`copiedBytes`/`maxHoldMs`/`sessionOverflow` + 既有 `overflow`，drop 仍统一计入 `Allocation`。硬件侧数值待实测。）
 
-**验收：** 内存有界；无乱序/重复/漏交付；多 Peer/TID 之间公平；CPU copy 成本下降。
+**验收：** 内存有界（`heldBytes <= 1 MiB`、单会话 `<= 256 KiB`）；无乱序/重复/漏交付；多 Peer/TID 之间公平；CPU copy 成本下降。主机侧以上四项均已有断言；硬件峰值与耗时仍需实测。
 
-**回归：** `test_rx_pipeline.cpp`、`test_rx_reorder_delivery_contract.py`、`test_rx_compact_reorder.cpp`、`test_rx_memory_budget.cpp`。
+**回归：** `test_rx_pipeline.cpp`、`test_rx_reorder_delivery_contract.py`（容器边界、紧凑计费、view 语义、擦除契约）、`test_rx_compact_reorder.cpp`（紧凑存储、几何 fail-closed、序号/重复/迟到/超时/DELBA）、`test_rx_memory_budget.cpp`（全局上界、会话配额公平性、超限丢帧计数、排空/重置归零）、`test_network_rx.cpp`（生产方法整合）、`test_connection.cpp`（rekey 丢弃与预算归零）、`test_rx_secret_lifecycle.py`（变长擦除在释放之前）。
 
 ### P1-06 RX DMA address 反查优化
 
@@ -274,8 +282,8 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）。
-3. 下一步 P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；P1-02 TX MMIO 已实施（每包 2 索引快路径 + 64 包有界 snapshot，doorbell readback 暂保留，实测待硬件）；P1-03 TX window 已实施（默认 128，16/32/64 保留为回归配置，256 可配置待实测评估）；P1-04 Runtime 公平性已实施（时间预算 + 加权时间片 + 按类配额，unmask 后重查 cause）；P1-05 RX reorder 内存已实施（紧凑变长条目、全局 1 MiB + 每会话 256 KiB 配额、RXFrames 统一交付）。
+3. 下一步 P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
 4. P2-01 HT/VHT 能力协商。
 5. 完成跨平台构建、目标硬件回归和长时间稳定性测试后再发布。
 
@@ -284,6 +292,7 @@
 - CE1 Buffer Pool：先 64，再按测量决定是否扩至 128。
 - TX Window：源码默认已改为 128；256 需按完成延迟、内存和吞吐实测数据决定是否切换默认。
 - Runtime 服务预算：`ATH10K_RUNTIME_SERVICE_BUDGET_US` 默认 3000（3 ms），可在 500..20000 内整体调整；时间片权重固定 1:2:1（WMI:RX:TX），调整预算不会改变各类的相对份额。
+- RX reorder 预算：全局 `kReorderBudgetBytes = 1 MiB` 与每会话 `kReorderSessionBudgetBytes = kReorderBudgetBytes/4 = 256 KiB` 都是编译期常量，按条目实际 `allocBytes` 计费；如需放宽/收紧必须同时修改两个常量并保持 `static_assert`（会话配额 ≤ 全局预算、且能容纳多个满尺寸批次）。
 - 交付方式：建议独立 Patch，保留原始源码和可回滚差异；也可同时提供完整源码包。
 
 ## 8. 本次审计边界声明

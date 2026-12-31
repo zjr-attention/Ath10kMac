@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include "Ath10kRX.hpp"
@@ -141,14 +142,27 @@ static void reorder()
     RXReorder q;
     std::vector<UInt16> received;
     unsigned allocations = 0;
-    auto clone = [&](const RXBatch &b) {++allocations;return new RXBatch(b); };
-    auto destroy = [&](RXBatch *p) {
-        const auto *raw = reinterpret_cast<const UInt8 *>(p);
-        for (UInt32 i = 0; i < sizeof(*p); ++i) assert(raw[i] == 0);
-        --allocations;
-        delete p;
+    // 紧凑条目：只分配 metadata + offsets/lengths + 实际 payload。
+    auto clone = [&](const RXBatch &b) {
+        ++allocations;
+        const UInt32 bytes = rxReorderEntryBytes(b.count, b.used);
+        auto *entry = static_cast<RXReorderEntry *>(malloc(bytes));
+        if (!entry)
+            return entry;
+        memset(entry, 0, bytes);
+        if (!rxReorderPack(*entry, b)) {
+            free(entry);
+            return static_cast<RXReorderEntry *>(nullptr);
+        }
+        return entry;
     };
-    auto release = [&](RXBatch &b) {assert(acceptSecureRX(s,b.descriptor,b.data,b.lengths[0]));received.push_back(b.sequence); };
+    auto destroy = [&](RXReorderEntry *p, UInt32 bytes) {
+        const auto *raw = reinterpret_cast<const UInt8 *>(p);
+        for (UInt32 i = 0; i < bytes; ++i) assert(raw[i] == 0);
+        --allocations;
+        free(p);
+    };
+    auto release = [&](const RXFrames &f) {assert(acceptSecureRX(s,f.descriptor,f.data + f.offsets[0],f.lengths[0]));received.push_back(f.sequence); };
     auto send = [&](UInt16 seq, UInt64 pn, UInt64 now) {auto b=batch(s,seq,pn);q.receive(s,b,now,clone,release,destroy); };
     send(10, 10, 0);
     send(12, 12, 1);
@@ -173,7 +187,7 @@ static void reorder()
     s.ba[0].peer = 7;
     s.ba[0].window = 8;
     received.clear();
-    auto openRelease = [&](RXBatch &b) { received.push_back(b.sequence); };
+    auto openRelease = [&](const RXFrames &f) { received.push_back(f.sequence); };
     for (UInt16 seq : { UInt16(4095), UInt16(1), UInt16(0) }) {
         auto b = batch(s, seq);
         q.receive(s, b, 0, clone, openRelease, destroy);

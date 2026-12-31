@@ -150,6 +150,14 @@ echo 'VHT Basic-NSS strict mode passed (ATH10K_VHT_RELAX_BASIC_STREAMS=0 restore
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/network-rx"
 echo 'Network RX integration passed (actual production methods, FIRST-only Native WiFi metadata, aggregate security/integrity, replay, firmware and host ordering, EAPOL and allocation failure).'
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_rx_compact_reorder.cpp -o "$test_tmp_dir/rx-compact-reorder"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/rx-compact-reorder"
+echo 'Compact RX reorder storage passed (payload-billed variable entries, frame view round-trip, geometry fail-closed, wipe contract, ordering/timeout semantics).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_rx_memory_budget.cpp -o "$test_tmp_dir/rx-memory-budget"
+ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/rx-memory-budget"
+echo 'RX reorder memory budget passed (global 1 MiB bound, per-BA-session fairness quota, allocation drop accounting, full release on drain/reset).'
+"${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_rx_security_diagnostics.cpp -o "$test_tmp_dir/rx-security"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/rx-security"
 echo 'RX security diagnostics passed (all 65536 first-header FC values preserve acceptance; FIRST-only metadata, categorized rejection, no PN commit and no IV export).'

@@ -88,11 +88,11 @@ public:
     } _rxServiceScratch;
     void deliverNetworkRX(const UInt8 *, UInt8, UInt16, UInt16, UInt32, bool discardFlagSource = false);
     void finishNetworkRX();
-    void releaseRXBatch(RXBatch &);
+    void releaseRXFrames(const RXFrames &);
     void serviceRXReorder(UInt64);
     ~Ath10kPCIDevice()
     {
-        _rxReorder.reset([](RXBatch *b) { IOFree(b, sizeof(*b)); });
+        _rxReorder.reset([](RXReorderEntry *entry, UInt32 bytes) { IOFree(entry, bytes); });
     }
 };
 using IONetworkInterface = Ath10kPCIDevice::Interface;

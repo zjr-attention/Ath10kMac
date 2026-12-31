@@ -53,8 +53,10 @@ class RXSecretLifecycleTests(unittest.TestCase):
     def test_reorder_batches_are_wiped_before_destroy(self):
         step = body(RX, "void step(Session &q, bool discard")
         clear = body(RX, "void clear(Session &q, bool discard")
-        self.assertLess(step.index("AthSecurity::wipe(b"), step.index("destroy(b)"))
-        self.assertLess(clear.index("AthSecurity::wipe(b"), clear.index("destroy(b)"))
+        # 紧凑条目是变长分配：擦除范围是 allocBytes，并把该长度交给 destroy。
+        self.assertIn("const UInt32 bytes = e->allocBytes", step)
+        self.assertLess(step.index("AthSecurity::wipe(e, bytes)"), step.index("destroy(e, bytes)"))
+        self.assertLess(clear.index("AthSecurity::wipe(e, bytes)"), clear.index("destroy(e, bytes)"))
 
     def test_peer_unmap_discards_reorder_queue_but_delba_drains(self):
         clear_peer = body((ROOT / "src/kext/Ath10kConnection.hpp").read_text(), "inline void clearPeerBA(")

@@ -126,7 +126,7 @@ void Ath10kPCIDevice::networkLink(bool up)
     if (!up) {
         _dataTXStalled = false;
         flushNetworkRX();
-        _rxReorder.reset([](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
+        _rxReorder.reset([](Ath10k::RXReorderEntry *entry, UInt32 bytes) { IOFree(entry, bytes); });
         _rxDefrag.reset();
         _rxBatch.wipe();
     }
@@ -536,6 +536,11 @@ void Ath10kPCIDevice::publishConnection()
     setProperty("Ath10kRxReorderLate", _rxReorder.late, 32);
     setProperty("Ath10kRxReorderHoles", _rxReorder.holes, 32);
     setProperty("Ath10kRxReorderOverflow", _rxReorder.overflow, 32);
+    setProperty("Ath10kRxReorderSessionOverflow", _rxReorder.sessionOverflow, 32);
+    setProperty("Ath10kRxReorderHeldBytes", _rxReorder.heldBytes, 32);
+    setProperty("Ath10kRxReorderPeakHeldBytes", _rxReorder.peakHeldBytes, 32);
+    setProperty("Ath10kRxReorderCopiedBytes", _rxReorder.copiedBytes, 32);
+    setProperty("Ath10kRxReorderMaxHoldMs", _rxReorder.maxHoldMs, 64);
     setProperty("Ath10kRxFragmentCompleted", _rxDefrag.completed, 32);
     setProperty("Ath10kRxFragmentWaiting", _rxDefrag.waiting, 32);
     setProperty("Ath10kRxFragmentRejected", _rxDefrag.rejected, 32);
@@ -746,54 +751,54 @@ void Ath10kPCIDevice::deliverNetworkRX(const UInt8 *data, UInt8 status, UInt16 p
         _rxServiceScratch.lastStatus = status;
     }
 }
-void Ath10kPCIDevice::releaseRXBatch(Ath10k::RXBatch &b)
+void Ath10kPCIDevice::releaseRXFrames(const Ath10k::RXFrames &f)
 {
     auto &s = _connection;
-    if (b.failed || !b.count || s.cancelRequested || !networkEnabled() || !_networkInterface || s.stage != Ath10k::LinkStage::Connected || s.disconnect != Ath10k::DisconnectStage::None)
+    if (!f.count || s.cancelRequested || !networkEnabled() || !_networkInterface || s.stage != Ath10k::LinkStage::Connected || s.disconnect != Ath10k::DisconnectStage::None)
         return;
-    if (s.secure && b.rxKeyEpoch != s.rxKeyEpoch) {
+    if (s.secure && f.rxKeyEpoch != s.rxKeyEpoch) {
         Ath10k::rxDrop(s, Ath10k::ConnectionState::Key);
         return;
     }
     if (s.secure)
-        for (UInt32 i = 0; i < b.count; ++i) {
-            const UInt8 *frame = b.data + b.offsets[i];
+        for (UInt32 i = 0; i < f.count; ++i) {
+            const UInt8 *frame = f.data + f.offsets[i];
             if (frame[12] == 0x88 && frame[13] == 0x8e) {
-                if (b.lengths[i] > 512 || !Ath10k::sameMAC(frame + 6, s.bssid)) {
+                if (f.lengths[i] > 512 || !Ath10k::sameMAC(frame + 6, s.bssid)) {
                     ATH10K_LOG_WARN_RL("rx", 32, "eapol-invalid length=%u batch=%u index=%u stage=%u",
-                                       b.lengths[i], b.count, i, static_cast<UInt32>(s.stage));
+                                       f.lengths[i], f.count, i, static_cast<UInt32>(s.stage));
                     Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                     return;
                 }
             } else if (!s.portAuthorized) {
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::Port);
                 return;
-            } else if (!(Ath10k::connLE32(b.descriptor + 12) & (1u << 13))) {
+            } else if (!(Ath10k::connLE32(f.descriptor + 12) & (1u << 13))) {
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::Plaintext);
                 return;
             }
         }
     // 队列满时只丢该帧（下面的逐帧分支已经处理），不再整批丢弃：同批次的
     // 普通数据帧不应因为握手报文拥塞被一起丢掉。
-    if (!Ath10k::acceptSecureRX(s, b.descriptor, b.data + b.offsets[0], b.lengths[0], b.peer)) {
+    if (!Ath10k::acceptSecureRX(s, f.descriptor, f.data + f.offsets[0], f.lengths[0], f.peer)) {
         if (s.rxLastReason == Ath10k::ConnectionState::Security) {
-            s.rxSecurity.msduCount = b.count;
-            s.rxSecurity.nativeValid = b.nativeHeaderValid;
+            s.rxSecurity.msduCount = f.count;
+            s.rxSecurity.nativeValid = f.nativeHeaderValid;
             for (UInt32 i = 0; i < 24; ++i)
-                s.rxSecurity.nativeHeader[i] = b.nativeHeaderValid ? b.nativeHeader[i] : 0;
+                s.rxSecurity.nativeHeader[i] = f.nativeHeaderValid ? f.nativeHeader[i] : 0;
         }
         Ath10k::rxDrop(s, s.rxLastReason);
         return;
     }
-    if (b.count > 1)
-        s.rxAmsduSubframes += b.count;
-    for (UInt32 i = 0; i < b.count; ++i) {
-        const UInt8 *frame = b.data + b.offsets[i];
-        const UInt32 length = b.lengths[i];
+    if (f.count > 1)
+        s.rxAmsduSubframes += f.count;
+    for (UInt32 i = 0; i < f.count; ++i) {
+        const UInt8 *frame = f.data + f.offsets[i];
+        const UInt32 length = f.lengths[i];
         if (s.secure && frame[12] == 0x88 && frame[13] == 0x8e) {
             if (length > 512 || s.eapolCount == 4 || !Ath10k::sameMAC(frame + 6, s.bssid)) {
                 ATH10K_LOG_WARN_RL("rx", 32, "eapol-drop length=%u queued=%u stage=%u peer=%u",
-                                   length, s.eapolCount, static_cast<UInt32>(s.stage), b.peer);
+                                   length, s.eapolCount, static_cast<UInt32>(s.stage), f.peer);
                 Ath10k::rxDrop(s, Ath10k::ConnectionState::EAPOL);
                 continue;
             }
@@ -858,15 +863,30 @@ void Ath10kPCIDevice::finishNetworkRX()
     uint64_t tick = 0, ns = 0;
     clock_get_uptime(&tick);
     absolutetime_to_nanoseconds(tick, &ns);
-    _rxReorder.receive(_connection, _rxBatch, ns / 1000000u, [](const Ath10k::RXBatch &b) {
-        auto *copy=static_cast<Ath10k::RXBatch *>(IOMalloc(sizeof(b)));
-        if(copy)bcopy(&b,copy,sizeof(b));
-        return copy; }, [this](Ath10k::RXBatch &b) { releaseRXBatch(b); }, [](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
+    // 紧凑条目只复制实际 payload；destroy 必须在擦除前读取 allocBytes，
+    // 否则擦除后无法得到变长分配的真实长度。
+    _rxReorder.receive(_connection, _rxBatch, ns / 1000000u,
+        [](const Ath10k::RXBatch &b) -> Ath10k::RXReorderEntry * {
+            if (!b.count || b.count > Ath10k::kRXSubframes || b.used > Ath10k::kRXBatchBytes)
+                return nullptr;
+            const UInt32 bytes = Ath10k::rxReorderEntryBytes(b.count, b.used);
+            auto *entry = static_cast<Ath10k::RXReorderEntry *>(IOMalloc(bytes));
+            if (!entry)
+                return nullptr;
+            if (!Ath10k::rxReorderPack(*entry, b)) {
+                IOFree(entry, bytes);
+                return nullptr;
+            }
+            return entry;
+        },
+        [this](const Ath10k::RXFrames &frames) { releaseRXFrames(frames); },
+        [](Ath10k::RXReorderEntry *entry, UInt32 bytes) { IOFree(entry, bytes); });
 }
 void Ath10kPCIDevice::serviceRXReorder(UInt64 nowMs)
 {
     _rxDefrag.poll(nowMs);
-    _rxReorder.poll(_connection, nowMs, [this](Ath10k::RXBatch &b) { releaseRXBatch(b); }, [](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
+    _rxReorder.poll(_connection, nowMs, [this](const Ath10k::RXFrames &frames) { releaseRXFrames(frames); },
+                    [](Ath10k::RXReorderEntry *entry, UInt32 bytes) { IOFree(entry, bytes); });
 }
 
 // All methods below run under the shared IONetworkController/work-loop gate.
@@ -1336,7 +1356,7 @@ const char *Ath10kPCIDevice::serviceConnection(UInt64 nowMs)
         if (s.securityPhase == 5) {
             if (s.rekeyKind) {
                 flushNetworkRX();
-                _rxReorder.discardForKeyChange([](Ath10k::RXBatch *b) { IOFree(b, sizeof(*b)); });
+                _rxReorder.discardForKeyChange([](Ath10k::RXReorderEntry *entry, UInt32 bytes) { IOFree(entry, bytes); });
                 _rxDefrag.reset();
                 _rxBatch.wipe();
                 if (s.rekeyKind == 2) {

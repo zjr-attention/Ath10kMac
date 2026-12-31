@@ -3,10 +3,16 @@
 
 namespace Ath10k {
 static constexpr UInt32 kRXAssemblyBytes = 16384 + 300, kRXBatchBytes = 16384, kRXSubframes = 192;
-// 重排序队列按字节预算限流：单批 sizeof(RXBatch) 约 16.6 KB，128 批接近
-// 2 MB 且可由对端通过制造序列号空洞长期占满。上限固定为约 1 MB。
+// 重排序队列按字节预算限流：对端可以通过制造序列号空洞长期占用队列，
+// 因此全局上限固定为约 1 MB。计费单位是紧凑条目的实际分配字节数
+// （metadata + offsets/lengths + 实际 payload），不再是固定 16.6 KB 的 RXBatch。
 static constexpr UInt32 kReorderBudgetBytes = 1u << 20;
-static constexpr UInt32 kReorderMaxHeld = kReorderBudgetBytes / (kRXBatchBytes + 512);
+// 单个 BA 会话最多占用全局预算的 1/4，保证至少 4 个会话可同时推进，
+// 一个会话无法把全局预算吃光（公平配额）。64 个窗口槽位 × 4 KB 典型
+// A-MSDU 约 256 KB，与配额同量级，因此正常单会话乱序不会被提前丢弃。
+static constexpr UInt32 kReorderSessionBudgetBytes = kReorderBudgetBytes / 4;
+static_assert(kReorderSessionBudgetBytes >= 8 * kRXBatchBytes, "per-session reorder quota must hold several full batches");
+static_assert(kReorderSessionBudgetBytes <= kReorderBudgetBytes, "per-session quota cannot exceed the global budget");
 inline const char *rxDropName(ConnectionState::RxDrop reason)
 {
     const char *names[] = { "status", "integrity", "length", "peer", "decap", "aggregate",
@@ -71,6 +77,34 @@ inline void rxBatchDrop(ConnectionState &s, RXBatch &b, ConnectionState::RxDrop 
         ++b.stagedDrops[reason];
     else
         rxDrop(s, reason);
+}
+// 交付视图：一个已完成验证、可按序交付的批次。既可指向调用栈上的 RXBatch
+// （立即交付），也可指向 reorder 中的紧凑条目（顺序到达后交付）。视图只
+// 借用指针，生命周期由调用者保证，避免为了统一交付路径而复制整块 payload。
+struct RXFrames {
+    const UInt8 *descriptor = nullptr;
+    const UInt8 *data = nullptr;
+    const UInt16 *offsets = nullptr;
+    const UInt16 *lengths = nullptr;
+    const UInt8 *nativeHeader = nullptr;
+    UInt32 count = 0, rxKeyEpoch = 0;
+    UInt16 peer = 0, sequence = 0;
+    bool nativeHeaderValid = false;
+};
+inline RXFrames rxBatchFrames(const RXBatch &b)
+{
+    RXFrames f;
+    f.descriptor = b.descriptor;
+    f.data = b.data;
+    f.offsets = b.offsets;
+    f.lengths = b.lengths;
+    f.nativeHeader = b.nativeHeader;
+    f.count = b.count;
+    f.rxKeyEpoch = b.rxKeyEpoch;
+    f.peer = b.peer;
+    f.sequence = b.sequence;
+    f.nativeHeaderValid = b.nativeHeaderValid;
+    return f;
 }
 // 802.11 fragmentation is separate from DMA buffer chaining. A station only
 // accepts unicast fragments from its AP. CCMP fragments must have consecutive
@@ -460,34 +494,118 @@ inline bool appendRXBatch(ConnectionState &s, RXBatch &b, const UInt8 *d, UInt32
     return true;
 }
 
+// 紧凑重排序条目：descriptor 与 native header 之后紧跟 offsets[count]、
+// lengths[count] 与 data[used]，只复制实际 payload。不再把固定 16.6 KB 的
+// RXBatch 整块 bcopy 到堆上，全局与单会话预算都按 allocBytes 计费。
+// 该结构是可平凡构造的 POD：生产路径在 IOMalloc 得到的原始内存上直接
+// 布局，由 rxReorderPack() 逐字段写入，不需要 placement new。
+struct RXReorderEntry {
+    UInt8 descriptor[300];
+    UInt8 nativeHeader[24];
+    UInt16 peer, sequence;
+    UInt32 used, count, allocBytes, rxKeyEpoch;
+    UInt64 queuedAt;
+    UInt8 tid;
+    bool nativeHeaderValid;
+    UInt16 *offsets() { return reinterpret_cast<UInt16 *>(this + 1); }
+    const UInt16 *offsets() const { return reinterpret_cast<const UInt16 *>(this + 1); }
+    UInt16 *lengths() { return offsets() + count; }
+    const UInt16 *lengths() const { return offsets() + count; }
+    UInt8 *payload() { return reinterpret_cast<UInt8 *>(lengths() + count); }
+    const UInt8 *payload() const { return reinterpret_cast<const UInt8 *>(lengths() + count); }
+};
+inline UInt32 rxReorderEntryBytes(UInt32 count, UInt32 used)
+{
+    return static_cast<UInt32>(sizeof(RXReorderEntry)) + 4u * count + used;
+}
+// 把已通过校验的批次压缩进 e。返回 false 表示几何不合法，调用者必须按
+// 分配失败处理（丢帧并计数），不得登记槽位。
+inline bool rxReorderPack(RXReorderEntry &e, const RXBatch &b)
+{
+    if (!b.count || b.count > kRXSubframes || b.used > kRXBatchBytes)
+        return false;
+    const UInt32 lastEnd = static_cast<UInt32>(b.offsets[b.count - 1]) + b.lengths[b.count - 1];
+    if (lastEnd > b.used)
+        return false;
+    e.allocBytes = rxReorderEntryBytes(b.count, b.used);
+    e.count = b.count;
+    e.used = b.used;
+    e.peer = b.peer;
+    e.sequence = b.sequence;
+    e.rxKeyEpoch = b.rxKeyEpoch;
+    e.queuedAt = 0;
+    e.tid = b.tid;
+    e.nativeHeaderValid = b.nativeHeaderValid;
+    UInt16 *offsets = e.offsets(), *lengths = e.lengths();
+    UInt8 *payload = e.payload();
+    for (UInt32 i = 0; i < b.count; ++i) {
+        offsets[i] = b.offsets[i];
+        lengths[i] = b.lengths[i];
+    }
+    for (UInt32 i = 0; i < 300; ++i)
+        e.descriptor[i] = b.descriptor[i];
+    for (UInt32 i = 0; i < 24; ++i)
+        e.nativeHeader[i] = b.nativeHeader[i];
+    for (UInt32 i = 0; i < b.used; ++i)
+        payload[i] = b.data[i];
+    return true;
+}
+
 // Bounded host reorder used for RX_IND only. Explicit IN_ORD_PADDR ownership
 // already implies firmware ordering and is never re-reordered here.
 struct RXReorder {
     struct Session {
-        RXBatch *slots[64] {};
+        RXReorderEntry *slots[64] {};
         UInt16 peer = 0, head = 0;
         UInt8 tid = 0;
-        UInt32 generation = 0, pending = 0;
+        UInt32 generation = 0, pending = 0, bytes = 0;
         bool initialized = false;
         UInt64 gapSince = 0;
     } sessions[64] {};
     UInt32 held = 0, queued = 0, released = 0, duplicates = 0, late = 0, timeouts = 0, holes = 0, overflow = 0;
+    // 诊断：heldBytes/peakHeldBytes 是紧凑存储的真实占用，copiedBytes 是
+    // 实际复制的 payload 字节数，sessionOverflow 是因单会话配额被拒的帧数，
+    // maxHoldMs 是最长保留时长。
+    UInt32 heldBytes = 0, peakHeldBytes = 0, copiedBytes = 0, sessionOverflow = 0;
+    UInt64 maxHoldMs = 0;
     static UInt16 distance(UInt16 a, UInt16 b) { return static_cast<UInt16>((a - b) & 4095); }
-    template <class Release, class Destroy>
-    void step(Session &q, bool discard, Release release, Destroy destroy)
+    static RXFrames framesOf(const RXReorderEntry &e)
     {
-        RXBatch *&p = q.slots[q.head & 63];
+        RXFrames f;
+        f.descriptor = e.descriptor;
+        f.data = e.payload();
+        f.offsets = e.offsets();
+        f.lengths = e.lengths();
+        f.nativeHeader = e.nativeHeader;
+        f.count = e.count;
+        f.rxKeyEpoch = e.rxKeyEpoch;
+        f.peer = e.peer;
+        f.sequence = e.sequence;
+        f.nativeHeaderValid = e.nativeHeaderValid;
+        return f;
+    }
+    // destroy 负责按变长长度（allocBytes）释放；reorder 在释放前统一擦除整个
+    // 条目，因此 destroy 只拿到已清零的内存与该块的字节数。
+    template <class Release, class Destroy>
+    void step(Session &q, bool discard, UInt64 now, Release release, Destroy destroy)
+    {
+        RXReorderEntry *&p = q.slots[q.head & 63];
         if (p) {
-            RXBatch *b = p;
+            RXReorderEntry *e = p;
             p = nullptr;
+            const UInt32 bytes = e->allocBytes;
             --held;
             --q.pending;
+            q.bytes -= bytes;
+            heldBytes -= bytes;
             if (!discard) {
-                release(*b);
+                if (now > e->queuedAt && now - e->queuedAt > maxHoldMs)
+                    maxHoldMs = now - e->queuedAt;
+                release(framesOf(*e));
                 ++released;
             }
-            AthSecurity::wipe(b, sizeof(*b));
-            destroy(b);
+            AthSecurity::wipe(e, bytes);
+            destroy(e, bytes);
         } else if (q.pending)
             ++holes;
         q.head = static_cast<UInt16>((q.head + 1) & 4095);
@@ -496,7 +614,7 @@ struct RXReorder {
     void ready(Session &q, UInt64 now, Release release, Destroy destroy)
     {
         while (q.slots[q.head & 63])
-            step(q, false, release, destroy);
+            step(q, false, now, release, destroy);
         q.gapSince = now;
     }
     template <class Clone, class Release, class Destroy>
@@ -530,7 +648,7 @@ struct RXReorder {
                 last = b.sequence;
                 valid = true;
             }
-            release(b);
+            release(rxBatchFrames(b));
             return;
         }
         auto &q = sessions[index];
@@ -551,11 +669,11 @@ struct RXReorder {
         }
         const UInt32 window = s.ba[index].window;
         while (delta >= window) {
-            step(q, false, release, destroy);
+            step(q, false, now, release, destroy);
             --delta;
         }
         if (!delta) {
-            release(b);
+            release(rxBatchFrames(b));
             q.head = static_cast<UInt16>((q.head + 1) & 4095);
             ready(q, now, release, destroy);
             return;
@@ -565,21 +683,35 @@ struct RXReorder {
             rxDrop(s, ConnectionState::Duplicate);
             return;
         }
-        if (held >= kReorderMaxHeld) {
+        // 按实际 payload 计费：全局预算限制总内存，单会话配额保证多 Peer/TID
+        // 之间的公平性，任何一项超限都只丢当前帧。
+        const UInt32 cost = rxReorderEntryBytes(b.count, b.used);
+        if (cost > kReorderBudgetBytes || heldBytes + cost > kReorderBudgetBytes) {
             ++overflow;
             rxDrop(s, ConnectionState::Allocation);
             return;
         }
-        RXBatch *copy = clone(b);
+        if (cost > kReorderSessionBudgetBytes || q.bytes + cost > kReorderSessionBudgetBytes) {
+            ++sessionOverflow;
+            rxDrop(s, ConnectionState::Allocation);
+            return;
+        }
+        RXReorderEntry *copy = clone(b);
         if (!copy) {
             rxDrop(s, ConnectionState::Allocation);
             return;
         }
+        copy->queuedAt = now;
         if (!q.pending)
             q.gapSince = now;
         q.slots[b.sequence & 63] = copy;
         ++held;
         ++q.pending;
+        q.bytes += copy->allocBytes;
+        heldBytes += copy->allocBytes;
+        copiedBytes += b.used;
+        if (heldBytes > peakHeldBytes)
+            peakHeldBytes = heldBytes;
         ++queued;
     }
     template <class Release, class Destroy>
@@ -587,15 +719,19 @@ struct RXReorder {
     {
         for (UInt32 n = 0; n < 64; ++n)
             if (q.slots[n]) {
-                RXBatch *b = q.slots[n];
+                RXReorderEntry *e = q.slots[n];
                 q.slots[n] = nullptr;
+                const UInt32 bytes = e->allocBytes;
                 --held;
                 --q.pending;
+                q.bytes -= bytes;
+                heldBytes -= bytes;
                 if (!discard)
-                    release(*b);
-                AthSecurity::wipe(b, sizeof(*b));
-                destroy(b);
+                    release(framesOf(*e));
+                AthSecurity::wipe(e, bytes);
+                destroy(e, bytes);
             }
+        q.bytes = 0;
         q.initialized = false;
     }
     template <class Release, class Destroy>
@@ -615,7 +751,7 @@ struct RXReorder {
             if (s.firmwareReorder || !s.ba[i].window || s.ba[i].peer != q.peer || s.ba[i].tid != q.tid) {
                 // DELBA: drain in sequence order, then forget the session.
                 for (UInt32 n = 0; n < 64; ++n)
-                    step(q, false, release, destroy);
+                    step(q, false, now, release, destroy);
                 q.initialized = false;
                 continue;
             }
@@ -631,7 +767,7 @@ struct RXReorder {
                 continue;
             ++timeouts;
             for (UInt32 n = 0; n < skip; ++n)
-                step(q, false, release, destroy);
+                step(q, false, now, release, destroy);
             ready(q, now, release, destroy);
         }
     }
@@ -643,7 +779,7 @@ struct RXReorder {
         // from the original ADDBA SSN after a rekey.
         for (auto &q : sessions) {
             for (UInt32 n = 0; n < 64 && q.pending; ++n)
-                step(q, true, [](RXBatch &) { }, destroy);
+                step(q, true, 0, [](const RXFrames &) { }, destroy);
             q.gapSince = 0;
         }
     }
@@ -651,7 +787,7 @@ struct RXReorder {
     void reset(Destroy destroy)
     {
         for (auto &q : sessions)
-            clear(q, true, [](RXBatch &) { }, destroy);
+            clear(q, true, [](const RXFrames &) { }, destroy);
     }
 };
 } // namespace Ath10k

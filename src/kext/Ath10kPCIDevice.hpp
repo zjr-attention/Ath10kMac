@@ -379,7 +379,7 @@ private:
     // whose bool-returning implementation must remain inherited.
     void publishDiagnosticProperties();
     void finishNetworkRX();
-    void releaseRXBatch(Ath10k::RXBatch &batch);
+    void releaseRXFrames(const Ath10k::RXFrames &frames);
     void serviceRXReorder(UInt64 nowMs);
     Ath10k::RXBatch _rxBatch {};
     Ath10k::RXReorder _rxReorder {};

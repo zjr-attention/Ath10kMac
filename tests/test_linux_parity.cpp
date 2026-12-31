@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cassert>
 #include <initializer_list>
@@ -151,9 +152,20 @@ int main()
     RXBatch b;
     RXReorder q;
     unsigned delivered = 0;
-    auto release = [&](RXBatch &) { ++delivered; };
-    auto clone = [](const RXBatch &x) { return new RXBatch(x); };
-    auto destroy = [](RXBatch *x) { delete x; };
+    auto release = [&](const RXFrames &) { ++delivered; };
+    auto clone = [](const RXBatch &x) -> RXReorderEntry * {
+        const UInt32 bytes = rxReorderEntryBytes(x.count, x.used);
+        auto *entry = static_cast<RXReorderEntry *>(malloc(bytes));
+        if (!entry)
+            return nullptr;
+        memset(entry, 0, bytes);
+        if (!rxReorderPack(*entry, x)) {
+            free(entry);
+            return nullptr;
+        }
+        return entry;
+    };
+    auto destroy = [](RXReorderEntry *x, UInt32) { free(x); };
     native(d, s, 0, false, body, sizeof(body), false);
     b.reset();
     assert(appendRXBatch(s, b, d, 2048, 1, 7));
