@@ -24,6 +24,7 @@
 #include "Ath10kTarget.hpp"
 #include "Ath10kRuntimePower.hpp"
 #include "Ath10kCE.hpp"
+#include "Ath10kCERxPool.hpp"
 #include "Ath10kCERing.hpp"
 #include "Ath10kDMA.hpp"
 #include "Ath10kBMI.hpp"
@@ -626,6 +627,21 @@ private:
     Ath10kDMABuffer _bmiRequestBuffer;
     Ath10kDMABuffer _bmiResponseBuffer;
     Ath10kDMABuffer _htcReadyBuffer;
+    // P1-01：CE1 运行时接收缓冲池。引导阶段的 HTC READY Buffer 就是
+    // descriptor ordinal 0（index 0 映射到 _htcReadyBuffer），因此启动
+    // 缓冲池时不需要改写任何已被设备持有的描述符。
+    static constexpr UInt32 kCE1RxPoolSize = 64;
+    static constexpr UInt32 kCE1RxRepostBatch = 16;
+    Ath10kDMABuffer _ce1RxPoolBuffers[kCE1RxPoolSize] {};
+    Ath10k::CERxPool _ce1RxPool {};
+    Ath10kDMABuffer &ce1RxBuffer(UInt32 index)
+    {
+        return index == 0 ? _htcReadyBuffer : _ce1RxPoolBuffers[index];
+    }
+    // 返回 false 表示 ring 所有权已不确定，运行时必须停止（fail-closed）。
+    // 返回 true 时 _ce1RxPool.active() 才表示批量接收真正启用。
+    bool armCE1RxPool();
+    bool flushCE1RxPool(bool &retryable);
     Ath10kDMABuffer _htcControlBuffer;
     Ath10kDMABuffer _wmiRxBuffer;
     Ath10k::WMIBootstrapState _wmi {};

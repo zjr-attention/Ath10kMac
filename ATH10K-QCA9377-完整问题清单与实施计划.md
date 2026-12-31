@@ -2,7 +2,7 @@
 
 **审计对象：** Ath10kMac / Qualcomm Atheros QCA9377  
 **整理日期：** 2026-12-29  
-**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
+**状态（本次 P0 修复尝试）：** P0-01 已落实“禁止 MMIO hook/清理路径锁内唤醒轮询 + 硬禁用 Target Idle Sleep”的安全回退；P0-02 已实施 RX reserve pool、显式 fail-closed 故障分级表、包级畸形帧丢弃路径验证和受控重建预算（2026-12-31）；P0-03 已默认启用 Stack Protector 并在本机完成加载验证，最低内核 11.0 仍只有 xnu 源码级证据；P1-01 CE1 独立 RX Buffer 池与批量重投递已实施（2026-12-31），64 vs 128 的实测比较仍待硬件。**因此 P0 尚未全部完成，不得作为正式发布完成状态。**  
 **用途：** 本文是本轮性能、稳定性和安全审计的中文主清单；英文技术计划见 [`ATH10K-QCA9377-PERFORMANCE-PLAN.md`](ATH10K-QCA9377-PERFORMANCE-PLAN.md)。
 
 > 本文中的源码行号来自本轮审计时的版本，后续代码变更可能使行号漂移；实施前必须重新定位符号并复核调用链。这里区分“源码已确认”“风险推断”和“尚待测量”，不得把推断写成已证实事实。
@@ -14,8 +14,8 @@
 | P0-01 | P0 | 电源唤醒锁 | 锁内唤醒轮询最长 30 ms | 已实施安全回退：MMIO hook 不再唤醒/延时；Target Idle Sleep 硬禁用；异常 asleep 返回 Deferred。异步省电唤醒未实现 |
 | P0-02 | P0 | Runtime 故障恢复 | 部分运行时 HTT/RX refill 错误向上传播并结束整个 Runtime | 已实施（2026-12-31）：RX reserve pool、`RuntimeFaultEntry` 故障分级表（未登记项 fail-closed）、畸形帧包级丢弃验证、受控重建预算（3 次 / 20 s 冷却 / 60 s 稳定窗口） |
 | P0-03 | P0 | 栈保护 | Makefile 全局使用 `-fno-stack-protector` | 已完成并默认启用（2026-12-31）：`STACK_PROTECTOR ?= 1`，栈保护 KEXT 经 OpenCore 加载成功、符号正常解析、无 canary 故障；最低内核 11.0 目前仅有 xnu 源码级证据 |
-| P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 待实施 |
-| P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 待评估 |
+| P1-01 | P1 | CE1 RX 缓冲 | 512 项目标环与单个可复用运行时接收 Buffer 不匹配 | 已实施（2026-12-31）：64 Buffer 独立池 + 批量重投递 + 生命周期/统计；CE2 审计结论为维持单 Buffer；128 对比待硬件实测 |
+| P1-02 | P1 | CE2 WMI 缓冲 | CE2 也有单个可复用 WMI Buffer，需独立评估 | 已评估（2026-12-31）：WMI 事件低速率且同批解析后立即重投递，维持单 Buffer（见 P1-01 任务） |
 | P1-03 | P1 | TX MMIO | `submitDataPacket()` 热路径读取完整 CE snapshot 并执行 doorbell readback | 待实施 |
 | P1-04 | P1 | TX Window | 软件 TX slot 数量被限制为 16/32/64，目标评估 128/256 | 待实施 |
 | P1-05 | P1 | Runtime 公平性 | IRQ/Timer 共用 WorkLoop，RX 使用固定 packet budget 64 | 待实施 |
@@ -111,15 +111,15 @@
 **纠正项：** 1 ms 是 pending/deferred 情况下的重调度间隔，不代表每个包固定等待 1 ms；IRQ 可立即唤醒。必须测量实际 IRQ 与 deferred latency。
 
 **实施任务：**
-- [ ] 建立独立 Buffer Pool，先实现 64 个 Buffer，再测量比较 128。
-- [ ] 使用 producer/consumer 索引，批量处理 descriptor refill/doorbell（须先验证硬件顺序约束）。
-- [ ] 对 CE2 WMI receive 做单独审计和是否扩池的决定。
-- [ ] 将每个 Buffer 纳入 stop/reset、sleep/wake、firmware crash、restart 和 DMA quarantine 生命周期。
-- [ ] 记录 pool 空闲数、耗尽、重试、drop、repost 延迟和批次大小。
+- [x] 建立独立 Buffer Pool，先实现 64 个 Buffer，再测量比较 128（2026-12-31：`Ath10k::CERxPool`（`src/kext/Ath10kCERxPool.hpp`）负责序号/容量记账，`kCE1RxPoolSize = 64` 在 `prepareWMIRuntime()` 启动；容量必须是 2 的幂且整除 512。128 的对比需要真实硬件吞吐/p99 数据，本机无法测量，因此默认容量暂不变）。
+- [x] 使用 producer/consumer 索引，批量处理 descriptor refill/doorbell（须先验证硬件顺序约束）（描述符按 slot 递增写入，一次 `OSSynchronizeIO` + ring sync 后只写一次 `dst_write_index` 并 readback 校验，与 Linux ath10k CE 的 wmptr 语义一致；运行期每 `kCE1RxRepostBatch = 16` 个完成或每次 drain 末尾合并提交一次）。
+- [x] 对 CE2 WMI receive 做单独审计和是否扩池的决定（结论：维持单 Buffer。CE2 目标环 128 项，但 WMI 事件速率低且在同一 drain 内解析后立即重投递；扩池只增加 63 个 2 KiB 映射而没有可测量收益。保留 `ce2RepostPending/ce2RepostRetryable` 语义）。
+- [x] 将每个 Buffer 纳入 stop/reset、sleep/wake、firmware crash、restart 和 DMA quarantine 生命周期（`endWMIRuntime()`/`startRuntimeCEIRQ()`/`clearTargetProbeState()` 失效池索引；Buffer 只在 `stop()`/`free()` 且 `releaseDMA && !_dmaQuarantine` 时释放；quarantine 只失效索引、保留映射）。
+- [x] 记录 pool 空闲数、耗尽、重试、drop、repost 延迟和批次大小（诊断属性 `Ath10kCE1RxPool{Active,Size,Free,Outstanding,Posted,Batches,LastBatch,MaxBatch,MaxOutstanding,Exhaustion,RepostRetries,RepostFailures,Drops,RepostLatencyLastUs,RepostLatencyMaxUs}`）。
 
-**验收：** descriptor 不引用 free/CPU-owned Buffer；无重复 repost、重启泄漏或 ownership 错乱；吞吐和 p99 latency 改善且丢包不恶化。
+**验收：** descriptor 不引用 free/CPU-owned Buffer；无重复 repost、重启泄漏或 ownership 错乱；吞吐和 p99 latency 改善且丢包不恶化。（源码级已满足：每个描述符地址都逐次校验属主 Buffer，完成必须命中 consumer slot，任何不一致 fail-closed；吞吐/p99 改善与 64 vs 128 对比仍需硬件实测，本次未宣称。）
 
-**回归：** `test_ce1_rx_pool.cpp`、`test_ce1_ring_wrap.cpp`、`test_ce1_batch_repost.cpp`、`test_ce1_quarantine.cpp`，另加 CE2 repost 和 teardown/restart 测试。
+**回归：** `test_ce1_rx_pool.cpp`、`test_ce1_ring_wrap.cpp`、`test_ce1_batch_repost.cpp`、`test_ce1_quarantine.cpp`，另加 CE2 repost 和 teardown/restart 测试（四个新测试已纳入 `scripts/run-tests.sh`；CE2 repost 重试仍由 `test_wmi_runtime.cpp` 的 `repostRetry` 覆盖，teardown/restart 由 `test_ce1_quarantine.cpp` 覆盖）。
 
 ### P1-02 减少 TX 热路径 MMIO 读取
 
@@ -263,7 +263,7 @@
 ## 6. 实施顺序建议
 
 1. P0-01 已改为安全回退：禁止锁内唤醒轮询并硬禁用 Target Idle Sleep；若未来恢复省电，必须先实现锁外异步唤醒状态机。P0-02 已实施 RX reserve pool、显式故障分级表、包级畸形帧丢弃与受控重建预算；驱动仍不会自行发起重建。P0-03 已默认启用栈保护并完成单机加载验证，仍需 macOS 11 二进制符号证据。
-2. P1-01 CE1 pool（先 64 后比较 128）；P1-02 TX MMIO；P1-03 TX window（先 128 后评估 256）。
+2. P1-01 CE1 pool 已实施（64 Buffer + 批量重投递；128 待硬件实测比较）；下一步 P1-02 TX MMIO、P1-03 TX window（先 128 后评估 256）。
 3. P1-04 Runtime 公平性与 Lost Wakeup。
 4. P1-05 reorder 内存、P1-06 DMA 地址 lookup、P1-07 copy/sync 测量和优化。
 5. P2-01 HT/VHT 能力协商。

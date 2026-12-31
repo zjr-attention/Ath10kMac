@@ -3,9 +3,9 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
     const UInt32 ce = Ath10k::kBMICENumToHost;
     const UInt32 entries = Ath10k::kCEHostConfig[ce].dstEntries;
     _wmiLive.ce1RepostRetryable = false;
-    if (!_runtimeActive || !_runtimeCE1Armed || !_htcReadyBuffer.allocated() || !_ceDstRings[ce].allocated() || entries == 0 || _runtimeRxSlot >= entries || _runtimeRxNext >= entries) {
-        ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-repost-prerequisite active=%u armed=%u slot=%u next=%u entries=%u",
-                            _runtimeActive, _runtimeCE1Armed, _runtimeRxSlot, _runtimeRxNext, entries);
+    if (_ce1RxPool.active() || !_runtimeActive || !_runtimeCE1Armed || !_htcReadyBuffer.allocated() || !_ceDstRings[ce].allocated() || entries == 0 || _runtimeRxSlot >= entries || _runtimeRxNext >= entries) {
+        ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-repost-prerequisite pool=%u active=%u armed=%u slot=%u next=%u entries=%u",
+                            _ce1RxPool.active(), _runtimeActive, _runtimeCE1Armed, _runtimeRxSlot, _runtimeRxNext, entries);
         return false;
     }
 
@@ -62,6 +62,135 @@ bool Ath10kPCIDevice::htcRepostRuntimeReceive()
     _runtimeLastCE1Write = writeback;
     ++_runtimeRxPostedCount;
     ++_runtimeRxReplenishedCount;
+    return true;
+}
+
+bool Ath10kPCIDevice::armCE1RxPool()
+{
+    const UInt32 ce = Ath10k::kBMICENumToHost;
+    const UInt32 entries = Ath10k::kCEHostConfig[ce].dstEntries;
+    _ce1RxPool.stop();
+
+    // 只有单 Buffer 路径的持久状态完全一致时才启动池。任何不一致都退回
+    // 已验证的单 Buffer 接收，而不是猜测 ring 状态。
+    if (!_runtimeActive || !_runtimeCE1Armed || !_htcReadyBuffer.allocated() ||
+        !_ceDstRings[ce].allocated() || entries == 0 ||
+        _runtimeRxSlot >= entries ||
+        _runtimeRxNext != Ath10k::ceRingNext(_runtimeRxSlot, entries)) {
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: CE1 RX pool skipped: single-buffer state inconsistent active=%u armed=%u slot=%u next=%u entries=%u\n",
+                          _runtimeActive, _runtimeCE1Armed, _runtimeRxSlot, _runtimeRxNext, entries);
+        return true;
+    }
+
+    bool allocated = true;
+    // index 0 由 _htcReadyBuffer 承担，其余 index 使用独立 Buffer。
+    for (UInt32 i = 1; i < kCE1RxPoolSize; ++i) {
+        if (!_ce1RxPoolBuffers[i].allocated() &&
+            !_ce1RxPoolBuffers[i].allocate(Ath10k::kHTCReadyBufferBytes,
+                                          Ath10k::kCEDescriptorRingAlign,
+                                          _dmaMapper)) {
+            allocated = false;
+            ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Error, "Ath10kMac: CE1 RX pool buffer %u allocation failed (%s); keeping single-buffer receive\n",
+                              i, _ce1RxPoolBuffers[i].allocationFailure());
+            break;
+        }
+    }
+    // ordinal 0 是引导阶段已投递的 HTC READY Buffer，池只需补投其余 Buffer。
+    if (!allocated || !_ce1RxPool.start(entries, kCE1RxPoolSize, _runtimeRxSlot, 1)) {
+        _ce1RxPool.stop();
+        ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Warn, "Ath10kMac: CE1 RX pool unavailable entries=%u capacity=%u; keeping single-buffer receive\n",
+                          entries, kCE1RxPoolSize);
+        return true;
+    }
+
+    bool retryable = false;
+    if (!flushCE1RxPool(retryable)) {
+        // 描述符可能已部分写入；此时继续运行会破坏 CE1 所有权，必须停止。
+        _ce1RxPool.stop();
+        ATH10K_LOG_ERROR("wmi", "ce1-pool-post-failed retryable=%u entries=%u batch=%u",
+                         retryable, entries, kCE1RxPoolSize);
+        return false;
+    }
+    _runtimeRxSlot = _ce1RxPool.consumerSlot();
+    _runtimeRxNext = _ce1RxPool.writeSlot();
+    ATH10K_LOG_RAW_AT(Ath10k::LogLevel::Info, "Ath10kMac: CE1 RX pool ACTIVE buffers=%u entries=%u base-slot=%u write-slot=%u batch=%u\n",
+                      kCE1RxPoolSize, entries, _ce1RxPool.baseSlot(),
+                      _ce1RxPool.writeSlot(), kCE1RxRepostBatch);
+    return true;
+}
+
+bool Ath10kPCIDevice::flushCE1RxPool(bool &retryable)
+{
+    retryable = false;
+    const UInt32 ce = Ath10k::kBMICENumToHost;
+    const UInt32 entries = Ath10k::kCEHostConfig[ce].dstEntries;
+    if (!_ce1RxPool.active() || !_runtimeActive || !_runtimeCE1Armed ||
+        !_ceDstRings[ce].allocated() || entries == 0) {
+        _ce1RxPool.failPost(false);
+        return false;
+    }
+    const UInt32 count = _ce1RxPool.toPost();
+    if (count == 0)
+        return true;
+
+    // 批量投递前必须确认 ring 仍停在上次 doorbell 的位置；否则设备可能
+    // 正在消费我们尚未感知的描述符，此时改写 ring 会破坏所有权。
+    Ath10k::CESnapshot snapshot {};
+    if (!Ath10k::readCESnapshot(_regs, ce, snapshot) ||
+        !validateBMIPipeStructure(ce, snapshot) ||
+        snapshot.dstWriteIndex >= entries || snapshot.currentDstRead >= entries ||
+        snapshot.dstWriteIndex != _ce1RxPool.writeSlot()) {
+        retryable = true;
+        _ce1RxPool.failPost(true);
+        ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-pool-state write=%u expected=%u read=%u entries=%u",
+                            snapshot.dstWriteIndex, _ce1RxPool.writeSlot(),
+                            snapshot.currentDstRead, entries);
+        return false;
+    }
+
+    auto *ring = reinterpret_cast<Ath10k::CEDescriptor32 *>(
+        _ceDstRings[ce].virtualAddress());
+    UInt32 ordinal = _ce1RxPool.postedTotal();
+    UInt32 slot = _ce1RxPool.writeSlot();
+    for (UInt32 i = 0; i < count; ++i) {
+        auto &buffer = ce1RxBuffer(_ce1RxPool.bufferOf(ordinal));
+        bzero(buffer.virtualAddress(), static_cast<size_t>(buffer.length()));
+        if (!buffer.syncForDevice()) {
+            _ce1RxPool.failPost(false);
+            ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-pool-sync ordinal=%u slot=%u", ordinal, slot);
+            return false;
+        }
+        auto *desc = &ring[slot];
+        bzero(desc, sizeof(*desc));
+        desc->address = static_cast<UInt32>(buffer.dmaAddress());
+        slot = Ath10k::ceRingNext(slot, entries);
+        ++ordinal;
+    }
+    OSSynchronizeIO();
+    if (!_ceDstRings[ce].syncForDevice()) {
+        _ce1RxPool.failPost(false);
+        ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-pool-ring-sync count=%u", count);
+        return false;
+    }
+
+    // 一次 doorbell 覆盖整批描述符（与 Linux ath10k CE 的 wmptr 语义一致）。
+    const UInt32 doorbell = Ath10k::ceBaseAddress(ce) + Ath10k::kCEDstWriteIndex;
+    UInt32 writeback = 0xffffffffu;
+    if (!_regs.write32(doorbell, slot) || !_regs.read32(doorbell, writeback) || writeback != slot) {
+        _ce1RxPool.failPost(false);
+        ATH10K_LOG_ERROR_RL("wmi", 64, "ce1-pool-doorbell next=%u writeback=%u count=%u",
+                            slot, writeback, count);
+        return false;
+    }
+    if (!_ce1RxPool.commitPost(count, Ath10k::uptimeNS())) {
+        _ce1RxPool.failPost(false);
+        return false;
+    }
+    _runtimeRxNext = _ce1RxPool.writeSlot();
+    _runtimeLastCE1Write = writeback;
+    _runtimeLastCE1Read = snapshot.currentDstRead;
+    _runtimeRxPostedCount += count;
+    _runtimeRxReplenishedCount += count;
     return true;
 }
 
@@ -1900,13 +2029,19 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
     }
     const UInt64 nowMs = Ath10k::uptimeNS() / 1000000u;
     if (_wmiLive.ce1RepostPending) {
-        if (!htcRepostRuntimeReceive()) {
+        bool retryable = false;
+        const bool reposted = _ce1RxPool.active() ? flushCE1RxPool(retryable)
+                                                  : htcRepostRuntimeReceive();
+        if (!reposted) {
+            if (_ce1RxPool.active())
+                _wmiLive.ce1RepostRetryable = retryable;
             if (_wmiLive.ce1RepostRetryable && nowMs >= _wmiLive.ce1RepostSinceMs && nowMs - _wmiLive.ce1RepostSinceMs < Ath10k::kRuntimeStateRetryMs)
                 return nullptr;
             return "runtime-ce1-repost";
         }
         _wmiLive.ce1RepostPending = false;
         _wmiLive.ce1RepostSinceMs = 0;
+        _wmiLive.ce1RepostRetryable = false;
     }
     if (_wmiLive.ce2RepostPending) {
         if (!repostWMIBuffer()) {
@@ -1918,12 +2053,16 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
         _wmiLive.ce2RepostSinceMs = 0;
     }
     UInt32 consumed = 0;
-    // Two CEs, one reusable DMA buffer each. Fair bounded drain under the gate.
+    UInt32 ce1Batch = 0;
+    // CE1 使用独立接收池（可批量重投递）；CE2 仍是一个可复用 WMI Buffer。
+    // Fair bounded drain under the gate.
     while (consumed < 32) {
         bool progress = false;
         for (UInt32 ce = 1; ce <= 2 && consumed < 32; ++ce) {
-            const UInt32 slot = ce == 1 ? _runtimeRxSlot : _wmi.slot;
-            auto &buffer = ce == 1 ? _htcReadyBuffer : _wmiRxBuffer;
+            const bool pooled = ce == 1 && _ce1RxPool.active();
+            const UInt32 slot = pooled ? _ce1RxPool.consumerSlot() : (ce == 1 ? _runtimeRxSlot : _wmi.slot);
+            auto &buffer = pooled ? ce1RxBuffer(_ce1RxPool.consumerBuffer())
+                                  : (ce == 1 ? _htcReadyBuffer : _wmiRxBuffer);
             if (!buffer.allocated() || !_ceDstRings[ce].allocated() || slot >= Ath10k::kCEHostConfig[ce].dstEntries || !_ceDstRings[ce].syncFromDevice())
                 return "runtime-rx-ring";
             auto *ring = reinterpret_cast<Ath10k::CEDescriptor32 *>(_ceDstRings[ce].virtualAddress());
@@ -1931,8 +2070,11 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
             if (!bytes)
                 continue;
             _wmiLive.lastBytes = bytes;
-            if (ring[slot].address != static_cast<UInt32>(buffer.dmaAddress()) || bytes < 8 || bytes > buffer.length() || !buffer.syncFromDevice())
+            if (ring[slot].address != static_cast<UInt32>(buffer.dmaAddress()) || bytes < 8 || bytes > buffer.length() || !buffer.syncFromDevice()) {
+                if (pooled)
+                    _ce1RxPool.drop();
                 return "runtime-rx-descriptor";
+            }
             const auto *raw = reinterpret_cast<const UInt8 *>(buffer.virtualAddress());
             const UInt32 payload = Ath10k::htcReadLE16(raw + 2);
             const UInt32 trailer = (raw[1] & Ath10k::kHTCTrailerPresent) ? raw[4] : 0;
@@ -2006,7 +2148,25 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
             if (ce == 1) {
                 ++_runtimeRxCompletedCount;
                 _runtimeLastRxBytes = bytes;
-                if (!htcRepostRuntimeReceive()) {
+                if (pooled) {
+                    // 只推进 consumer 索引；描述符与 doorbell 在批末统一提交。
+                    if (!_ce1RxPool.complete(slot, Ath10k::uptimeNS()))
+                        return "runtime-ce1-pool-ownership";
+                    _runtimeRxSlot = _ce1RxPool.consumerSlot();
+                    if (++ce1Batch >= kCE1RxRepostBatch) {
+                        bool retryable = false;
+                        if (!flushCE1RxPool(retryable)) {
+                            if (retryable) {
+                                _wmiLive.ce1RepostPending = true;
+                                _wmiLive.ce1RepostRetryable = true;
+                                _wmiLive.ce1RepostSinceMs = nowMs;
+                                return nullptr;
+                            }
+                            return "runtime-ce1-repost";
+                        }
+                        ce1Batch = 0;
+                    }
+                } else if (!htcRepostRuntimeReceive()) {
                     if (_wmiLive.ce1RepostRetryable) {
                         _wmiLive.ce1RepostPending = true;
                         _wmiLive.ce1RepostSinceMs = nowMs;
@@ -2025,6 +2185,19 @@ const char *Ath10kPCIDevice::drainWMIRuntime()
         }
         if (!progress)
             break;
+    }
+    if (ce1Batch) {
+        bool retryable = false;
+        if (!flushCE1RxPool(retryable)) {
+            if (retryable) {
+                // 已消费的 Buffer 保留在池内待下次投递；事件不会被重复解析。
+                _wmiLive.ce1RepostPending = true;
+                _wmiLive.ce1RepostRetryable = true;
+                _wmiLive.ce1RepostSinceMs = nowMs;
+                return nullptr;
+            }
+            return "runtime-ce1-repost";
+        }
     }
     if (consumed == 32)
         ++_wmiLive.budgetHits;

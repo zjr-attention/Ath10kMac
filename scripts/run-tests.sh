@@ -227,6 +227,14 @@ echo 'WMI INIT tests passed (real CE3 methods, READY and CE1/CE2 credits, reset 
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/wmi-runtime"
 echo 'WMI runtime tests passed (actual receiver/lifecycle methods, simulated CE and worker/PM ordering).'
 
+# P1-01：CE1 独立 RX 池（索引/回绕/批量重投递/quarantine 与重启）。
+for target in ce1_rx_pool ce1_ring_wrap ce1_batch_repost ce1_quarantine; do
+    "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext "tests/test_${target}.cpp" -o "$test_tmp_dir/$target"
+    ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/$target"
+done
+echo 'CE1 RX pool tests passed (64-buffer ownership, 512-slot wrap, batched repost, transient retry and quarantine/restart).'
+
 "${CXX:-c++}" -std=c++17 "${ATH10K_HOST_TEST_OPT:--O2}" -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$test_tmp_dir" -I"$PWD/build" -Isrc/kext tests/test_wmi_echo.cpp -o "$test_tmp_dir/wmi-echo"
 ASAN_OPTIONS=detect_leaks=0 "$test_tmp_dir/wmi-echo"

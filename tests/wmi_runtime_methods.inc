@@ -159,6 +159,15 @@ bool Ath10kPCIDevice::prepareWMIRuntime()
     _runtimeActive = true;
     _runtimeCE1Armed = true;
     _runtimeStatus = "wmi-polling";
+    // P1-01：把单 Buffer 接收扩展成独立 Buffer 池；无法安全启动时退回
+    // 已验证的单 Buffer 路径，只有 ring 所有权不确定才终止运行时。
+    if (!armCE1RxPool()) {
+        _wmiLive.status = "runtime-ce1-pool-arm-failed";
+        ATH10K_LOG_ERROR("wmi", "ce1-pool-arm-failed slot=%u next=%u entries=%u",
+                         _runtimeRxSlot, _runtimeRxNext,
+                         Ath10k::kCEHostConfig[Ath10k::kBMICENumToHost].dstEntries);
+        return false;
+    }
     _wmiLive.status = "runtime-worker-allocation";
     _wmiWorkLoop = getWorkLoop();
     if (_wmiWorkLoop)
@@ -422,6 +431,8 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
     _wmiLive.ce1RepostPending = _wmiLive.ce2RepostPending = false;
     _wmiLive.ce1RepostRetryable = _wmiLive.ce2RepostRetryable = false;
     _wmiLive.ce1RepostSinceMs = _wmiLive.ce2RepostSinceMs = 0;
+    // 池索引随运行时停止失效；Buffer 仍由本对象持有，便于 quarantine 保留映射。
+    _ce1RxPool.stop();
     if (_rxSetup.attempted)
         _rxSetup.status = reason;
     if (_wmiVdevCreate.attempted && !_wmiVdevCreate.completed)

@@ -5,6 +5,7 @@
 #include "Ath10kBMI.hpp"
 #include "Ath10kBoot.hpp"
 #include "Ath10kWMI.hpp"
+#include "Ath10kCERxPool.hpp"
 #include "Ath10kRxSetup.hpp"
 #include "Ath10kRX.hpp"
 #include "Ath10kPayload.hpp"
@@ -716,6 +717,17 @@ public:
     }
     Registers _regs;
     Buffer _bmiRequestBuffer, _bmiResponseBuffer, _htcReadyBuffer;
+    // P1-01 CE1 接收池：与生产类相同的索引结构与 Buffer 映射。
+    static constexpr UInt32 kCE1RxPoolSize = 64;
+    static constexpr UInt32 kCE1RxRepostBatch = 16;
+    Buffer _ce1RxPoolBuffers[kCE1RxPoolSize] {};
+    Ath10k::CERxPool _ce1RxPool {};
+    Buffer &ce1RxBuffer(UInt32 index)
+    {
+        return index == 0 ? _htcReadyBuffer : _ce1RxPoolBuffers[index];
+    }
+    bool armCE1RxPool();
+    bool flushCE1RxPool(bool &retryable);
     RingBuffer _ceSrcRings[5], _ceDstRings[3];
     Ath10k::BootState _boot {};
     bool _bmiQuiesceAttempted = false, _bmiQuiesceSucceeded = false;

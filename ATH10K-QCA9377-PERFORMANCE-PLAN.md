@@ -1,7 +1,7 @@
 # Ath10k QCA9377 Performance, Reliability & Security Plan
 
 **Revision:** 2026-12-29  
-**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. This is not a claim that all P0 items are complete.
+**Status:** P0 remediation in progress (2026-12-31). P0-01 safe fallback is implemented; P0-02 is implemented (RX reserve pool, explicit fail-closed fault taxonomy, verified packet-level drop paths, bounded App-triggered rebuild policy); P0-03 is default-on and load-verified on one machine, with the macOS 11 binary export still source-level only. P1-A (CE1 independent RX pool with batched repost) is implemented; the 128-buffer comparison still needs hardware measurements. This is not a claim that all P0 items are complete.
 
 ## Goals and priorities
 
@@ -10,7 +10,7 @@
 | P0 | Runtime wake locking | No wake polling in MMIO hook/cleanup lock; target idle sleep hard-disabled until lock-free wake exists | Safe fallback implemented; async sleep/wake not implemented |
 | P0 | Runtime fault recovery | Classify drop/retry/rebuild; protect DMA ownership; reserve RX buffers | Implemented (2026-12-31): reserve pool, explicit fault table with fatal default, verified packet-level drops, bounded App-triggered rebuild policy |
 | P0 | Stack protection | Validate kernel support and enable canaries if supported; harden parsers | Enabled by default (2026-12-31, `STACK_PROTECTOR ?= 1`): load-verified on one machine (Darwin 24.6.0), symbols resolve, no canary fault; minimum-kernel export is source-level evidence only |
-| P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Not started |
+| P1 | CE1 receive pool | Multi-buffer DMA pool and batched repost | Implemented (2026-12-31): 64-buffer independent pool, batched repost, lifecycle + counters; CE2 review keeps the single reusable buffer; the 64-vs-128 comparison still needs hardware measurements |
 | P1 | TX MMIO | Reduce hot-path register snapshots/readbacks safely | Not started |
 | P1 | TX window | Raise software slot window, test 128 then 256 | Not started |
 | P1 | Runtime fairness | Time-bounded RX/TX/WMI service and lost-wakeup protection | Not started |
@@ -60,6 +60,8 @@ Recommended order: resolve P0 wake and error-lifecycle contracts first; then CE1
 **Finding:** CE1 has a 512-entry destination ring but runtime receive uses one reusable `_htcReadyBuffer` / runtime RX buffer slot and reposts it. Repost work includes DMA/descriptor synchronization and doorbell activity. CE2 also uses a reusable WMI receive buffer and needs a separate review. The 1-ms deferred reschedule tick is not evidence that every packet waits 1 ms; measure IRQ and deferred latency independently.
 
 **Plan:** introduce independently tracked DMA buffers (initial experiment 64, compare 128); use producer/consumer indices and batch descriptor replenishment/doorbells where ordering permits. Review CE2 separately. Integrate every buffer with stop/reset, firmware crash, sleep/wake, DMA quarantine and restart. Preserve strict ownership transitions.
+
+**Status (2026-12-31):** implemented as `Ath10k::CERxPool` (`src/kext/Ath10kCERxPool.hpp`) plus device glue. `kCE1RxPoolSize = 64` (power of two, divides the 512-entry ring) is armed in `prepareWMIRuntime()`; descriptor ordinal 0 stays the already-posted boot READY buffer, so no device-owned descriptor is ever rewritten. Completion advances only consumer indices; refills write descriptors in ascending slot order, flush the ring once, then issue a single `dst_write_index` doorbell with readback (Linux ath10k CE wmptr semantics). Flushes happen at `kCE1RxRepostBatch = 16` completions or at the end of each drain. Any slot/owner mismatch is fail-closed (`runtime-rx-descriptor`, `runtime-ce1-pool-ownership`, `runtime-ce1-repost`). Pool state dies in `endWMIRuntime()`/`startRuntimeCEIRQ()`/`clearTargetProbeState()`; buffers are released only when `releaseDMA && !_dmaQuarantine`, so quarantine keeps mappings alive. CE2 audit decision: keep the single reusable WMI buffer — WMI event rates are low and each event is parsed and reposted synchronously inside the same drain, so 63 extra 2 KiB mappings buy nothing measurable. Counters are published as `Ath10kCE1RxPool*` diagnostics. The 128-buffer comparison requires hardware throughput/p99 data and is not claimed here.
 
 **Tests:** `test_ce1_rx_pool.cpp`, `test_ce1_ring_wrap.cpp`, `test_ce1_batch_repost.cpp`, `test_ce1_quarantine.cpp`, CE2 repost and teardown/restart tests.
 

@@ -115,10 +115,15 @@ public:
     }
     void deliver(unsigned ce, const std::vector<UInt8> &p)
     {
-        auto &buf = ce == 1 ? _htcReadyBuffer : _wmiRxBuffer;
+        // CE1 运行时可切到独立 Buffer 池：完成必须落在当前 consumer 槽的
+        // 属主 Buffer 上，否则生产端的地址校验会（正确地）拒绝它。
+        auto &buf = ce == 1
+            ? (_ce1RxPool.active() ? ce1RxBuffer(_ce1RxPool.consumerBuffer()) : _htcReadyBuffer)
+            : _wmiRxBuffer;
         memcpy(buf.virtualAddress(), p.data(), p.size());
         auto *ring = static_cast<Ath10k::CEDescriptor32 *>(_ceDstRings[ce].virtualAddress());
         unsigned slot = ce == 1 ? _runtimeRxSlot : _wmi.slot;
+        ring[slot].address = static_cast<UInt32>(buf.dmaAddress());
         ring[slot].nbytes = p.size();
         if (ce == 2)
             _regs.wmiRead = _wmi.next;
